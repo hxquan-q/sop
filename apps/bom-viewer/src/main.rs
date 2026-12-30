@@ -9,6 +9,7 @@ mod panel;
 mod ribbon;
 mod start;
 mod viewer;
+mod viewbook;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
