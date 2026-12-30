@@ -6,6 +6,7 @@ mod display;
 mod import;
 mod lucide;
 mod panel;
+mod review;
 mod ribbon;
 mod start;
 mod viewer;
