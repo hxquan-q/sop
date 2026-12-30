@@ -7,6 +7,72 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 use crate::ids::ObjectId;
 use crate::*;
 
+#[test]
+fn sop_body_keys_are_persistent_monotonic_and_maintained_by_rename() {
+    let mut doc = Document::new("Keys");
+    let keys = doc.ensure_body_keys([("Z".into(), 1), ("A".into(), 2), ("Z".into(), 1)]).unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys["A"], "b1");
+    assert_eq!(keys["Z"], "b2");
+    doc.rename_body_keys("Z", "Name/ (@occ[custom])");
+    let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+    let keys = reopened.ensure_body_keys([("0".into(), 3), ("Name/ (@occ[custom])".into(), 1)]).unwrap();
+    assert_eq!(keys["Name/ (@occ[custom])"], "b2");
+    assert_eq!(keys["0"], "b3", "retired entries and lexical ordering do not recycle keys");
+    assert_eq!(reopened.ensure_body_keys([("A".into(), 2)]).unwrap()["A"], "b1");
+    let before = reopened.clone();
+    reopened.ensure_body_keys([("A".into(), 2)]).unwrap();
+    assert_eq!(reopened, before);
+    assert_eq!(reopened.ensure_body_keys([("A".into(), 99)]).unwrap()["A"], "b4", "a new definition reusing a name has a fresh key");
+}
+
+#[test]
+fn sop_alternative_features_keep_distinct_keys_across_rows_and_native_reopen() {
+    let mut doc = Document::new("Configuration");
+    for (feature, expected) in [(3, "b1"), (7, "b2"), (3, "b1"), (9, "b3"), (7, "b2")] {
+        assert_eq!(doc.ensure_body_keys([("Nut".into(), feature)]).unwrap()["Nut"], expected);
+        doc = Document::from_json(&doc.to_json()).unwrap();
+    }
+    doc.rename_body_keys("Nut", "Fastener");
+    assert_eq!(doc.ensure_body_keys([("Fastener".into(), 7)]).unwrap()["Fastener"], "b2");
+    assert_eq!(doc.metadata.next_body_key(), Some(4));
+}
+
+#[test]
+fn sop_body_keys_refuse_corrupted_registry_without_replacing_it() {
+    let mut doc = Document::new("Keys");
+    doc.metadata.0.insert(
+        "solidcraft.sop.body_keys".into(),
+        serde_json::json!({"next":"3", "definitions":{"A":{"key":"b1","feature":"1"}, "B":{"key":"b1","feature":"2"}}}),
+    );
+    let before = doc.clone();
+    assert!(doc.ensure_body_keys([("C".into(), 3)]).is_err());
+    assert_eq!(doc, before);
+    doc.metadata.0.insert(
+        "solidcraft.sop.body_keys".into(),
+        serde_json::json!({"next":"4", "definitions":{"N":{"key":"b1", "feature":"3", "alternatives":{"7":"b1"}}}}),
+    );
+    assert!(doc.ensure_body_keys([("N".into(), 7)]).is_err());
+    doc.metadata.0.insert("solidcraft.sop.body_keys".into(), serde_json::json!({"next":"18446744073709551615", "definitions":{}}));
+    let before = doc.clone();
+    assert!(doc.ensure_body_keys([("C".into(), 3)]).is_err());
+    assert_eq!(doc, before);
+}
+
+#[test]
+fn sop_body_keys_follow_batch_cycles_and_reject_conflicts_atomically() {
+    let mut doc = Document::new("Assembly");
+    let original = doc.ensure_body_keys([("A".into(), 1), ("B".into(), 1), ("C".into(), 2)]).unwrap();
+    doc.rename_body_keys_batch(&[("A".into(), "B".into()), ("B".into(), "A".into()), ("C".into(), "D".into())]);
+    let after = doc.ensure_body_keys([("B".into(), 1), ("A".into(), 1), ("D".into(), 2)]).unwrap();
+    for (before, now) in [("A", "B"), ("B", "A"), ("C", "D")] {
+        assert_eq!(after[now], original[before]);
+    }
+    let before = doc.clone();
+    assert!(doc.ensure_body_keys([("A".into(), 1), ("A".into(), 7)]).is_err());
+    assert_eq!(doc, before);
+}
+
 /// Face points and stored picks belong to the B-rep, including faces the display planner
 /// leaves out. A holed cap must never acquire its centroid in the hole as its pick point.
 #[test]

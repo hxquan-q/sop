@@ -22,6 +22,159 @@ pub const MAX_PLANE_TRIM_PLANES: usize = 16;
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
 
+/// One complete placement of a body in the evaluated model. `definition` indexes
+/// that model's bodies, even when several imported bodies share a source label.
+pub struct DefinitionPlacement {
+    pub definition: usize,
+    pub world_name: String,
+    pub component: u64,
+    pub path: Vec<u64>,
+    pub world: crate::Mat,
+}
+
+/// Persistent, document-local definition identities, independent of occurrence labels.
+const BODY_KEYS_METADATA: &str = "solidcraft.sop.body_keys";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BodyKeys {
+    // Decimal text keeps the complete counter in JSON consumers too.
+    next: String,
+    definitions: std::collections::BTreeMap<String, BodyKey>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BodyKey {
+    key: String,
+    feature: String,
+    // Mutually exclusive configuration rows may use the same name for different features.
+    // Keep the first record in its original wire format, with any alternatives by feature ID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    alternatives: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for BodyKeys {
+    fn default() -> Self {
+        Self { next: "1".into(), definitions: Default::default() }
+    }
+}
+
+/// The issued part of a design's definition registry, outside undo history.
+pub struct BodyKeyHistory {
+    entries: Vec<IssuedBodyKey>,
+    names: NameLog,
+}
+
+struct IssuedBodyKey {
+    name: String,
+    feature: u64,
+    slot: Option<usize>,
+    number: u64,
+}
+
+impl BodyKey {
+    fn bindings(&self) -> impl Iterator<Item = (&String, &String)> {
+        std::iter::once((&self.feature, &self.key)).chain(&self.alternatives)
+    }
+
+    fn get(&self, feature: &str) -> Option<&String> {
+        if self.feature == feature { Some(&self.key) } else { self.alternatives.get(feature) }
+    }
+}
+
+impl BodyKeys {
+    fn read(metadata: &crate::Metadata) -> Result<(Self, u64)> {
+        let invalid = |why: &str| DocError::Invalid(format!("body identity registry: {why}"));
+        let registry = match metadata.0.get(BODY_KEYS_METADATA) {
+            Some(value) => Self::deserialize(value).map_err(|e| invalid(&e.to_string()))?,
+            None => BodyKeys::default(),
+        };
+        let next = registry.next.parse::<u64>().map_err(|_| invalid("invalid next counter"))?;
+        if next == 0 || registry.next != next.to_string() {
+            return Err(invalid("noncanonical next counter"));
+        }
+        let mut used = std::collections::BTreeSet::new();
+        for entry in registry.definitions.values() {
+            if entry.alternatives.contains_key(&entry.feature) {
+                return Err(invalid("duplicate definition feature"));
+            }
+            for (feature, key) in entry.bindings() {
+                let id = key.strip_prefix('b').and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| invalid("invalid definition key"))?;
+                if id == 0 || *key != format!("b{id}") || id >= next || !used.insert(id) {
+                    return Err(invalid("duplicate, noncanonical or unreserved definition key"));
+                }
+                if feature.parse::<u64>().ok().map(|id| id.to_string()).as_ref() != Some(feature) {
+                    return Err(invalid("invalid definition feature"));
+                }
+            }
+        }
+        Ok((registry, next))
+    }
+
+    fn bind(&mut self, name: &str, feature: &str, key: &str) {
+        if let Some(entry) = self.definitions.get_mut(name) {
+            if entry.feature == feature {
+                entry.key = key.into();
+            } else {
+                entry.alternatives.insert(feature.into(), key.into());
+            }
+        } else {
+            self.definitions.insert(name.into(), BodyKey { key: key.into(), feature: feature.into(), alternatives: Default::default() });
+        }
+    }
+}
+
+impl crate::Metadata {
+    /// The first unused definition ID stored with the model. Registration below validates
+    /// the complete record before issuing any key.
+    pub fn next_body_key(&self) -> Option<u64> {
+        self.0.get(BODY_KEYS_METADATA)?.get("next")?.as_str()?.parse().ok()
+    }
+
+    /// Allocate missing definition keys once and retain retired entries and the counter, so
+    /// deleting or reordering other bodies cannot renumber an existing definition. The registry
+    /// lives in document metadata: it participates in native persistence, undo and comparison
+    /// without becoming a geometry input. A malformed saved registry is refused, never reset.
+    pub fn register_body_keys(
+        &mut self,
+        definitions: impl IntoIterator<Item = (String, u64)>,
+        floor: u64,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let invalid = |why: &str| DocError::Invalid(format!("body identity registry: {why}"));
+        let (mut registry, mut next) = BodyKeys::read(self)?;
+        let mut unique = std::collections::BTreeMap::new();
+        for (name, feature) in definitions {
+            if let Some(previous) = unique.insert(name, feature)
+                && previous != feature
+            {
+                return Err(invalid("conflicting definition names"));
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        let first = next;
+        next = next.max(floor);
+        for (name, feature) in unique {
+            let feature = feature.to_string();
+            // A new feature reusing a retired name must not resurrect that definition's key.
+            if let Some(key) = registry.definitions.get(&name).and_then(|entry| entry.get(&feature)) {
+                out.insert(name, key.clone());
+                continue;
+            }
+            let key = format!("b{next}");
+            next = next.checked_add(1).ok_or_else(|| invalid("definition keys exhausted"))?;
+            registry.bind(&name, &feature, &key);
+            out.insert(name, key);
+        }
+        if next != first {
+            registry.next = next.to_string();
+            let value = serde_json::to_value(registry).map_err(|e| invalid(&e.to_string()))?;
+            self.0.insert(BODY_KEYS_METADATA.into(), value);
+        }
+        Ok(out)
+    }
+}
+
 /// How far (rad) a Plane at Angle may turn from the angle typed before it warns: a point 1 m
 /// (1000 mm) from the axis then moves less than the same-point tolerance `LINEAR_TOL` (1e-6 mm).
 pub const AT_ANGLE_TURN_TOL: f64 = solidcraft_geom::LINEAR_TOL / 1000.0;
@@ -9996,6 +10149,32 @@ impl Document {
                 self.reserved_body_names.insert(old.to_string());
             }
         }
+        // Lift all the old keys before assigning any: a batch may swap two bodies' labels.
+        if self.metadata.0.contains_key(BODY_KEYS_METADATA)
+            && let Ok((mut registry, _)) = BodyKeys::read(&self.metadata)
+        {
+            let moved: Vec<_> = pairs.iter().filter_map(|&(old, new)| registry.definitions.remove(old).map(|entry| (old, new, entry))).collect();
+            if !moved.is_empty() {
+                // A name still pinned by a different configuration stays with that
+                // feature. A name traded by a simultaneous rename follows the trade.
+                let sources: std::collections::HashSet<_> = pairs.iter().map(|p| p.0).collect();
+                let mut pinned = std::collections::HashSet::new();
+                for f in &self.features {
+                    for name in f.body_names.iter().chain(&f.kept_names) {
+                        if sources.contains(name.as_str()) {
+                            pinned.insert((f.id.to_string(), name.as_str()));
+                        }
+                    }
+                }
+                for (old, new, record) in moved {
+                    for (feature, key) in record.bindings() {
+                        let stays = !sources.contains(new) && pinned.contains(&(feature.clone(), old));
+                        registry.bind(if stays { old } else { new }, feature, key);
+                    }
+                }
+                self.metadata.0.insert(BODY_KEYS_METADATA.into(), serde_json::json!(registry));
+            }
+        }
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
@@ -11288,6 +11467,97 @@ impl Document {
             return Err(DocError::Invalid(format!("ambiguous component `{key}`; matching IDs: {ids}; use a numeric component ID")));
         }
         Ok(Some(first.id))
+    }
+
+    /// Unlike a best-effort display walk, a machine-readable export must cover the
+    /// entire assembly. The manifest and its GLB use this same definition index.
+    pub fn definition_placements(&self, state: &crate::ModelState) -> Result<Vec<DefinitionPlacement>> {
+        let placements = self.placements_below(0, &[], crate::IDENTITY).map_err(|e| DocError::Invalid(format!("manifest traversal limits: {e}")))?;
+        let owners: std::collections::HashSet<_> = self.components.iter().map(|c| c.id).collect();
+        let mut by_component = std::collections::HashMap::<_, Vec<_>>::new();
+        for (index, owner) in self.model_body_components(state).into_iter().enumerate() {
+            if owner != 0 && !owners.contains(&owner) {
+                return Err(DocError::Invalid(format!("{}: missing owning component {owner}", state.bodies[index].name)));
+            }
+            by_component.entry(owner).or_default().push(index);
+        }
+        let names = crate::WorldNames::new(self, state);
+        let mut out = Vec::new();
+        for (component, path, world) in placements {
+            let Some(definitions) = by_component.get(&component) else { continue };
+            for &definition in definitions {
+                let world_name = names.name(&state.bodies[definition].name, component, &path);
+                out.push(DefinitionPlacement { definition, world_name, component, path: path.clone(), world });
+            }
+        }
+        Ok(out)
+    }
+
+    /// A checkpoint may outlive the open design. Keep only the bindings, their
+    /// output slots and the shared rename log, never the model or its geometry.
+    pub fn body_key_history(&self) -> Option<BodyKeyHistory> {
+        self.metadata.0.get(BODY_KEYS_METADATA)?;
+        let (registry, _) = BodyKeys::read(&self.metadata).ok()?;
+        let mut slots = std::collections::HashMap::new();
+        for f in &self.features {
+            for (index, name) in f.body_names.iter().enumerate() {
+                slots.insert((f.id, name.as_str()), index);
+            }
+        }
+        let mut entries = Vec::new();
+        for (name, record) in registry.definitions {
+            for (feature, key) in record.bindings() {
+                let feature = feature.parse().ok()?;
+                let slot = slots.get(&(feature, name.as_str())).copied();
+                entries.push(IssuedBodyKey { name: name.clone(), feature, slot, number: key[1..].parse().ok()? });
+            }
+        }
+        Some(BodyKeyHistory { entries, names: self.body_name_log.clone() })
+    }
+
+    /// Restores may be followed immediately by a native save. Carry the counter
+    /// and the registrations of surviving definitions into the restored document.
+    pub fn retain_body_keys(&mut self, previous: Option<&BodyKeyHistory>, floor: u64) {
+        // Keep malformed metadata intact. The next registration reports the error.
+        let Ok((mut registry, original)) = BodyKeys::read(&self.metadata) else { return };
+        if original >= floor {
+            return;
+        }
+        registry.next = floor.to_string();
+        if let Some(previous) = previous {
+            let renames = previous.names.renames_to(&self.body_name_log);
+            let complete = !renames.is_empty()
+                || !(self.body_name_log.truncated || previous.names.truncated)
+                || std::sync::Arc::ptr_eq(&self.body_name_log.entries, &previous.names.entries);
+            let live: std::collections::HashMap<_, _> = self.features.iter().map(|f| (f.id, f)).collect();
+            for entry in &previous.entries {
+                if !(original..floor).contains(&entry.number) {
+                    continue;
+                }
+                let Some(feature) = live.get(&entry.feature) else { continue };
+                // A rename in a different configuration can refer to the same name.
+                // A surviving slot with the same name wins over that global rename.
+                let target = match entry.slot.and_then(|i| feature.body_names.get(i)) {
+                    Some(name) if name == &entry.name || renames.get(&entry.name) == Some(name) => name,
+                    Some(_) if feature.body_names.contains(&entry.name) => &entry.name,
+                    // Two configuration rows renamed separately can both map back to
+                    // the same label. Only the producing feature disambiguates them.
+                    Some(name) if !name.is_empty() => name,
+                    None if entry.slot.is_none() && complete => renames.get(&entry.name).unwrap_or(&entry.name),
+                    _ => continue,
+                };
+                let source = entry.feature.to_string();
+                if registry.definitions.get(target).and_then(|d| d.get(&source)).is_none() {
+                    registry.bind(target, &source, &format!("b{}", entry.number));
+                }
+            }
+        }
+        self.metadata.0.insert(BODY_KEYS_METADATA.into(), serde_json::json!(registry));
+    }
+
+    /// Register evaluated body names and their creating features in this design.
+    pub fn ensure_body_keys(&mut self, definitions: impl IntoIterator<Item = (String, u64)>) -> Result<std::collections::BTreeMap<String, String>> {
+        self.metadata.register_body_keys(definitions, 1)
     }
 
     /// Read a design file's JSON (any format this build knows; older ones are upgraded).
