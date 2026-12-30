@@ -1183,7 +1183,8 @@ fn create_window(
 ) -> Result<(Window, ViewportBuilder), winit::error::OsError> {
     profiling::function_scope!();
 
-    let mut window_settings = epi_integration::load_window_settings(storage);
+    let mut window_settings =
+        epi_integration::load_window_settings(storage, native_options.persist_window);
     let viewport_builder = epi_integration::viewport_builder(
         egui_ctx.zoom_factor(),
         event_loop,

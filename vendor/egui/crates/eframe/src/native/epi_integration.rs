@@ -265,7 +265,7 @@ impl EpiIntegration {
             });
         }
 
-        let restored_window_settings = load_window_settings(frame.storage());
+        let restored_window_settings = load_window_settings(frame.storage(), native_options.persist_window);
         #[cfg(feature = "persistence")]
         let normal_geometry = restored_window_settings
             .map(|settings| settings.normal_geometry())
@@ -521,8 +521,14 @@ const STORAGE_EGUI_MEMORY_KEY: &str = "egui";
 #[cfg(feature = "persistence")]
 const STORAGE_WINDOW_KEY: &str = "window";
 
-pub fn load_window_settings(_storage: Option<&dyn epi::Storage>) -> Option<WindowSettings> {
+pub fn load_window_settings(
+    _storage: Option<&dyn epi::Storage>,
+    persist_window: bool,
+) -> Option<WindowSettings> {
     profiling::function_scope!();
+    if !persist_window {
+        return None;
+    }
     #[cfg(feature = "persistence")]
     {
         epi::get_value(_storage?, STORAGE_WINDOW_KEY)
@@ -539,4 +545,31 @@ pub fn load_egui_memory(_storage: Option<&dyn epi::Storage>) -> Option<egui::Mem
     }
     #[cfg(not(feature = "persistence"))]
     None
+}
+
+#[cfg(all(test, feature = "persistence"))]
+mod tests {
+    use super::*;
+
+    struct FakeStorage {
+        window: String,
+    }
+
+    impl epi::Storage for FakeStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            (key == STORAGE_WINDOW_KEY).then(|| self.window.clone())
+        }
+        fn set_string(&mut self, _key: &str, _value: String) {}
+        fn remove_string(&mut self, _key: &str) {}
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn load_window_settings_skips_storage_when_persist_window_is_false() {
+        let storage = FakeStorage {
+            window: "(normal_geometry:(outer_position_pixels:Some((x:-32000.0,y:-32000.0)),scale_factor:1.0,inner_size_points:(x:0.0,y:0.0)),fullscreen:false,maximized:false)".to_owned(),
+        };
+        assert!(load_window_settings(Some(&storage), false).is_none());
+        assert!(load_window_settings(Some(&storage), true).is_some());
+    }
 }

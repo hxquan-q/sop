@@ -321,15 +321,9 @@ fn main() -> eframe::Result {
     viewer::bench::begin();
     solidcraft_engine::kernel::start();
     solidcraft_engine::kernel::rigor::follow_designs();
-    let mut options = eframe::NativeOptions {
-        viewport: window_chrome::viewport(TITLE, APP_ID, true)
-            .with_icon(art::window_icon().map_err(|error| eframe::Error::AppCreation(error.into()))?)
-            .with_inner_size([1440.0, 900.0]),
-        ..Default::default()
-    };
+    let mut options = native_options().map_err(|error| eframe::Error::AppCreation(error.into()))?;
     #[cfg(feature = "bench-view")]
     if std::env::var_os("BOM_BENCH_DIR").is_some() {
-        options.persist_window = false;
         options.viewport = options.viewport.with_active(false);
         if let Ok(size) = std::env::var("BOM_BENCH_SIZE")
             && let Some((w, h)) = size.split_once('x')
@@ -373,6 +367,19 @@ fn main() -> eframe::Result {
         rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(TITLE).set_description(format!("无法启动：{error}")).show();
     }
     result
+}
+
+// Closing hides the window while checked caches finish writing; persisting window geometry
+// at exit on Windows records the hidden window as (-32000, -32000, 0x0) and shrinks the next launch.
+fn native_options() -> Result<eframe::NativeOptions, String> {
+    Ok(eframe::NativeOptions {
+        viewport: window_chrome::viewport(TITLE, APP_ID, true)
+            .with_icon(art::window_icon()?)
+            .with_inner_size([1440.0, 900.0])
+            .with_maximized(true),
+        persist_window: false,
+        ..Default::default()
+    })
 }
 
 // Keep drawing through the GPU readback and writing the user's PNG. A failed or
@@ -490,4 +497,11 @@ fn closing_keeps_dispatching_until_the_cache_finishes_or_times_out() {
 #[test]
 fn import_cache_has_an_evaluation_source() {
     assert_ne!(env!("SOLIDCRAFT_EVALUATION_SOURCE"), "unknown");
+}
+
+#[test]
+fn native_options_never_persist_hidden_close_geometry() {
+    let options = native_options().unwrap();
+    assert!(!options.persist_window);
+    assert_eq!(options.viewport.maximized, Some(true));
 }
