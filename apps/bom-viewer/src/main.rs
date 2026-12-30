@@ -4,7 +4,6 @@
 mod art;
 mod display;
 mod import;
-mod licenses;
 mod lucide;
 mod panel;
 mod ribbon;

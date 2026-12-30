@@ -145,7 +145,6 @@ enum Action {
     Drawing(usize),
     Remove(usize),
     Forget,
-    Licenses,
     Theme,
 }
 
@@ -227,7 +226,6 @@ impl Viewer {
         if !self.recent.pairs.is_empty() || self.recent.error.is_some() {
             actions.push(rail("forget", "清空最近记录", Action::Forget));
         }
-        actions.push(rail("licenses", "开源许可", Action::Licenses));
         let action = page::show(
             ui,
             page::Page {
@@ -303,7 +301,6 @@ impl Viewer {
                 self.recent.pairs.clear();
                 self.recent.save();
             }
-            Some(Action::Licenses) => self.licenses = true,
             Some(Action::Theme) => self.run_row(app, ui.ctx(), "dark"),
             None if enter => self.load(ui.ctx()),
             None => {}

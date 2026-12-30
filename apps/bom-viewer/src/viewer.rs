@@ -17,7 +17,7 @@ use solidcraft_ui_kit::{self as kit, Container, Item, Menu, MenuAnchor};
 use sop_model::ViewerMaterial;
 
 use crate::panel::{Panel, Picked, ViewRequest};
-use crate::{TITLE, art, import, licenses, ribbon, start};
+use crate::{TITLE, art, import, ribbon, start};
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 
 #[cfg(feature = "bench-view")]
@@ -82,7 +82,6 @@ pub struct Viewer {
     pub loading: Option<Loading>,
     pub error: String,
     pub recent: start::Recent,
-    pub licenses: bool,
     /// Whether an assembly is open behind the start page.
     pub opened: bool,
     query: Option<String>,
@@ -146,7 +145,6 @@ impl Viewer {
             loading: None,
             error: String::new(),
             recent: start::Recent::read(),
-            licenses: false,
             opened: false,
             query: None,
             rows: Vec::new(),
@@ -213,7 +211,6 @@ impl Viewer {
             self.step = None;
             self.bom = None;
         }
-        self.licenses = false;
         app.home.open = true;
         self.choose(files);
         if self.step.is_some() && self.error.is_empty() {
@@ -248,7 +245,6 @@ impl Viewer {
             return;
         }
         let assembly = source.assembly.clone();
-        self.licenses = false;
         self.step = Some(assembly.step.clone());
         self.bom = bom;
         app.home.open = true;
@@ -366,7 +362,6 @@ impl Viewer {
         self.committed = None;
         self.remember_display(app);
         self.opened = true;
-        self.licenses = false;
         if !report.is_null() {
             self.import_warning = timeline::import_warning_status(app, &report);
         }
@@ -434,7 +429,7 @@ impl Viewer {
         }
         if self.loading.is_none() && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O)) {
             self.cancel_picture(app);
-            if app.home.open && !self.licenses {
+            if app.home.open {
                 self.pick_direct(ctx);
             } else {
                 self.run_row(app, ctx, "open");
@@ -878,7 +873,6 @@ impl Viewer {
             "view.locate" => self.locate_selected(app),
             "view.return" => self.return_to_group(app),
             "open" => {
-                self.licenses = false;
                 app.home.open = true;
             }
             "find" => self.panel.find(),
@@ -890,14 +884,9 @@ impl Viewer {
                     app.set_status(format!("界面设置保存失败：{error}"), true);
                 }
             }
-            "licenses" => {
-                self.licenses = true;
-                app.home.open = true;
-            }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {
                 if let Some(pair) = id.strip_prefix("recent:").and_then(|index| index.parse().ok()).and_then(|index: usize| self.recent.pair(index)) {
-                    self.licenses = false;
                     app.home.open = true;
                     self.open_pair(pair, None, ctx);
                 }
@@ -936,12 +925,7 @@ impl viewer::Viewer for Viewer {
     }
 
     fn home(&mut self, app: &mut SolveApp, ui: &mut Ui) {
-        if self.licenses {
-            if licenses::show(ui) {
-                self.licenses = false;
-                app.home.open = !self.opened || self.loading.is_some();
-            }
-        } else if self.loading.is_some() {
+        if self.loading.is_some() {
             self.progress(ui);
         } else {
             self.start(app, ui);
@@ -966,7 +950,6 @@ impl viewer::Viewer for Viewer {
             Item::action("clean", "只看图形", "maximize").key("F11").on_if(!app.home.open),
             Item::action("dark", "深色界面", "contrast").checked(app.ui.dark),
             Item::sep(),
-            Item::action("licenses", "开源许可", "info"),
             Item::action("quit", "退出", "quit"),
         ]);
         rows
