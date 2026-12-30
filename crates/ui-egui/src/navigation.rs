@@ -1419,7 +1419,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         };
         // An open window (Extrude, Fillet, ...) keeps OpenSCAD's left-drag orbit on empty space:
         // its picks are clicks, and Shift+left drag still box-selects for it (#22918).
-        let openscad_orbit = app.preferences.navigation.nav == crate::prefs::OPENSCAD_NAV && app.tool.is_none() && !mods.shift && empty_space(app);
+        let viewer_box = app.viewer.is_some() && app.viewport.viewer_box_mode && !mods.alt;
+        let openscad_orbit =
+            app.preferences.navigation.nav == crate::prefs::OPENSCAD_NAV && app.tool.is_none() && !mods.shift && !viewer_box && empty_space(app);
         let gesture = app.preferences.navigation.nav == crate::prefs::FREECAD_GESTURE_NAV;
         let gesture_orbit = gesture
             && !mods.shift
@@ -1435,7 +1437,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         };
         // Ctrl+left drag from empty space orbits in every preset (Cmd on macOS). A Ctrl+click
         // still selects, and Ctrl on geometry still drags it without snapping.
-        let ctrl_orbit = (mods.ctrl || mods.command) && !mods.shift && !mods.alt && empty_space(app);
+        let ctrl_orbit = (mods.ctrl || mods.command) && !mods.shift && !mods.alt && !viewer_box && empty_space(app);
         // A left press during a middle drag is the preset's chord (NX: zoom), not a pick (#22063).
         let chord = middle.then(|| crate::prefs::nav_chord(app, crate::prefs::NavButton::Left)).flatten();
         app.viewport.primary_nav = chord.or(preset).or(ctrl_orbit.then_some(NavMode::Orbit));

@@ -172,6 +172,9 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     }
     rects.extend(app.shell.status_bar.filter(|_| crate::status_bar::shown(app)));
     rects.extend(app.shell.small_window.buttons);
+    if input {
+        rects.extend(app.viewport.viewer_overlay_rects.iter().copied());
+    }
     rects.retain(|r| r.is_finite() && r.is_positive());
     rects
 }

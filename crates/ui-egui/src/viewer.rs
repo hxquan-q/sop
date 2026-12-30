@@ -10,6 +10,14 @@ use egui::{Painter, Pos2, Rect, Ui};
 
 use crate::{SolveApp, ui_kit::Item};
 
+/// Visible assembly occurrences collected by a viewer marquee drag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewerBoxPick {
+    pub paths: Vec<Vec<u64>>,
+    pub crossing: bool,
+    pub rect: Rect,
+}
+
 /// What the host draws where the CAD application has its own content. It is borrowed while one of
 /// these runs, so none of them may start another frame of the same app.
 pub trait Viewer {
@@ -91,6 +99,8 @@ impl SolveApp {
         self.quick_measure = Default::default();
         self.viewport.boxsel = None;
         self.viewport.boxsel_origin = None;
+        self.viewport.viewer_box_mode = false;
+        self.viewport.viewer_box_pick = None;
         self.viewport.hover_bodies.clear();
         self.viewport.build_ms = 0.0;
         self.frame_ms = 0.0;
@@ -116,6 +126,63 @@ impl SolveApp {
 
     pub fn take_viewer_upload_error(&self) -> Option<String> {
         self.viewport.viewer_upload_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    pub fn viewer_box_mode(&self) -> bool {
+        self.viewport.viewer_box_mode
+    }
+
+    pub fn set_viewer_box_mode(&mut self, on: bool) {
+        self.viewport.viewer_box_mode = on;
+        if on {
+            self.viewport.nav = None;
+            self.viewport.primary_nav = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.viewport.cancel_part_pick();
+        } else {
+            self.viewport.boxsel = None;
+            self.viewport.boxsel_origin = None;
+        }
+    }
+
+    pub fn set_viewer_box_enabled(&mut self, enabled: bool) {
+        self.viewport.viewer_box_enabled = enabled;
+        if !enabled {
+            self.viewport.viewer_box_mode = false;
+            self.viewport.boxsel = None;
+            self.viewport.boxsel_origin = None;
+        }
+    }
+
+    pub fn take_viewer_box_pick(&mut self) -> Option<ViewerBoxPick> {
+        self.viewport.viewer_box_pick.take()
+    }
+
+    pub fn set_viewer_box_preview(&mut self, paths: &[Vec<u64>]) {
+        self.session.selection = paths.iter().map(|path| solidcraft_engine::Sel::Occurrence { path: path.clone() }).collect();
+    }
+
+    pub fn roll_viewer_view(&mut self, degrees: f64) {
+        if !degrees.is_finite() || degrees == 0.0 {
+            return;
+        }
+        let from = self.cam_anim.map_or(self.cam, |anim| anim.end());
+        let action = if degrees > 0.0 { "clockwise" } else { "counterclockwise" };
+        let _ = self.run("view.navigate", serde_json::json!({ "camera": from, "action": action, "degrees": degrees.abs().min(180.0) }));
+    }
+
+    pub fn viewer_navigation_rect(&self) -> Option<Rect> {
+        self.viewport.layout.as_ref().map(|layout| layout.navigation).filter(|rect| rect.is_positive())
+    }
+
+    pub fn viewer_compass_rect(&self) -> Option<Rect> {
+        self.viewport.layout.as_ref().map(|layout| layout.axis_view).filter(|rect| rect.is_positive())
+    }
+
+    pub fn register_viewer_overlay(&mut self, rect: Rect) {
+        if rect.is_finite() && rect.is_positive() {
+            self.viewport.viewer_overlay_rects.push(rect);
+        }
     }
 
     /// Draw the bodies placed at each of these occurrence paths (exactly there, not below it) in
@@ -162,6 +229,7 @@ impl SolveApp {
         if self.viewer.is_none() {
             return;
         }
+        self.viewport.viewer_overlay_rects.clear();
         // The largest part of the view that no panel covers.
         let free = crate::viewport::control_region(self, rect)
             .ok()
@@ -181,6 +249,8 @@ impl SolveApp {
             // (that Escape does not also cancel the dialog behind)
             self.esc_handled |= escape;
             self.show_clean(!clean);
+        } else if escape && std::mem::take(&mut self.viewport.viewer_box_mode) {
+            self.viewport.boxsel = None;
         } else if escape && self.viewport.nav.take().is_some() {
         } else if escape && self.dialog.is_none() && !crate::ui_kit::Menu::any_open(ctx) && !self.session.selection.is_empty() {
             self.session.selection.clear();

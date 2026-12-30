@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Context, Pos2};
-use solidcraft_engine::doc::{Document, ModelState, progress, world_body_paths};
+use solidcraft_engine::doc::{Document, ModelBody, ModelState, apply_point, is_identity, progress, world_body_paths};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{SectionPlane, Sel};
 
 use super::{Proj, SolveApp, Vec3, ViewportState};
+use crate::selection::BoxSel;
 use crate::starting::{Poll, Worker};
 
 #[derive(Clone, Copy)]
@@ -322,6 +323,126 @@ fn commit(app: &mut SolveApp, click: &Click, parts: Vec<Sel>, open_menu: bool) {
     }
 }
 
+fn body_matches_box(body: &ModelBody, proj: &Proj, bx: &BoxSel, section: &[SectionPlane]) -> bool {
+    let (mesh, place) = body.mesh_in_place();
+    let moved = !is_identity(&place);
+    let world_of = |point: Vec3| if moved { apply_point(&place, point) } else { point };
+    let kept = |point: Vec3| section.is_empty() || solidcraft_engine::point_cloud_pick::section_keeps(section, point);
+    if !mesh.edges.is_empty() {
+        let mut any_kept = false;
+        let mut screen = Vec::new();
+        for edge in &mesh.edges {
+            screen.clear();
+            for &vertex in edge {
+                let point = world_of(vertex);
+                if !kept(point) {
+                    if bx.crossing && !screen.is_empty() && bx.takes(&screen) {
+                        return true;
+                    }
+                    screen.clear();
+                    continue;
+                }
+                any_kept = true;
+                match proj.to_screen(point) {
+                    Some(at) => screen.push(at),
+                    None if !bx.crossing => return false,
+                    None => {
+                        if !screen.is_empty() && bx.takes(&screen) {
+                            return true;
+                        }
+                        screen.clear();
+                    }
+                }
+            }
+            if !screen.is_empty() {
+                if bx.crossing {
+                    if bx.takes(&screen) {
+                        return true;
+                    }
+                } else if !bx.takes(&screen) {
+                    return false;
+                }
+            }
+        }
+        return !bx.crossing && any_kept;
+    }
+    let mut any_kept = false;
+    for &vertex in &mesh.positions {
+        let point = world_of(vertex);
+        if !kept(point) {
+            continue;
+        }
+        any_kept = true;
+        match proj.to_screen(point) {
+            Some(at) if bx.crossing && bx.rect.contains(at) => return true,
+            Some(at) if !bx.crossing && !bx.rect.contains(at) => return false,
+            None if !bx.crossing => return false,
+            _ => {}
+        }
+    }
+    !bx.crossing && any_kept
+}
+
+pub(super) fn box_pick(app: &mut SolveApp, proj: &Proj, bx: BoxSel) {
+    app.viewport.cancel_part_pick();
+    if bx.rect.width() < 4.0 && bx.rect.height() < 4.0 {
+        return;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let section = super::section_planes(app);
+    let boxes = super::body_bounds(app, &world);
+    let paths = world_body_paths(&app.session.doc, &app.session.model.state());
+    let mut seen = HashSet::new();
+    let mut rejected = HashSet::new();
+    let mut picked = Vec::new();
+    for (index, body) in world.bodies.iter().enumerate() {
+        let Some(path) = paths.get(index) else { continue };
+        if path.is_empty() || (bx.crossing && seen.contains(path)) || (!bx.crossing && rejected.contains(path)) {
+            continue;
+        }
+        if !super::body_shown(app, &body.name) || cut_away(body, &section) {
+            continue;
+        }
+        let screen_aabb = boxes
+            .get(index)
+            .filter(|(name, _)| *name == body.name)
+            .and_then(|(_, aabb)| super::screen_box(proj, aabb, 1.0))
+            .filter(|rect| rect.is_finite());
+        if let Some(screen_rect) = screen_aabb {
+            if !screen_rect.intersects(bx.rect) {
+                if !bx.crossing {
+                    rejected.insert(path.clone());
+                }
+                continue;
+            }
+            if !bx.crossing && section.is_empty() && bx.rect.contains_rect(screen_rect) {
+                if seen.insert(path.clone()) {
+                    picked.push(path.clone());
+                }
+                continue;
+            }
+        }
+        if body_matches_box(body, proj, &bx, &section) {
+            if seen.insert(path.clone()) {
+                picked.push(path.clone());
+            }
+        } else if !bx.crossing {
+            rejected.insert(path.clone());
+        }
+    }
+    if !rejected.is_empty() {
+        picked.retain(|path| !rejected.contains(path));
+    }
+    if !picked.is_empty() {
+        app.set_viewer_box_preview(&picked);
+    }
+    app.viewport.viewer_box_pick = Some(crate::viewer::ViewerBoxPick {
+        paths: picked,
+        crossing: bx.crossing,
+        rect: bx.rect,
+    });
+}
+
 #[cfg(all(test, feature = "solidcore"))]
 #[test]
 fn viewer_picks_a_cone_apex_before_the_box_behind_it() {
@@ -348,4 +469,48 @@ fn viewer_picks_a_cone_apex_before_the_box_behind_it() {
     let clipped = cast(&world, &s.doc, &s.model.state(), &shown, &section, ray, false).unwrap();
     assert!(clipped.warnings.is_empty(), "{:?}", clipped.warnings);
     assert_eq!(clipped.parts, [back]);
+}
+
+#[cfg(all(test, feature = "solidcore"))]
+#[test]
+fn viewer_box_pick_distinguishes_window_crossing_and_section_clips() {
+    use serde_json::json;
+
+    let mut app = SolveApp::from_session(solidcraft_engine_app::session(), Default::default());
+    let comp_a =
+        app.session.execute("component.create", &json!({"name": "PartA", "parent": 0, "activate": false})).unwrap()["component"].as_u64().unwrap();
+    let comp_b =
+        app.session.execute("component.create", &json!({"name": "PartB", "parent": 0, "activate": false})).unwrap()["component"].as_u64().unwrap();
+    app.session.execute("component.activate", &json!({"component": comp_a})).unwrap();
+    app.session.execute("solid.box", &json!({"corner": [-25, -5, -5], "length": 10, "width": 10, "height": 10})).unwrap();
+    app.session.execute("component.activate", &json!({"component": comp_b})).unwrap();
+    app.session.execute("solid.box", &json!({"corner": [15, -5, -5], "length": 10, "width": 10, "height": 10})).unwrap();
+    app.session.execute("component.activate", &json!({"component": 0})).unwrap();
+
+    let placements = app.session.doc.placements();
+    let path_a = placements.iter().find(|(c, _, _)| *c == comp_a).unwrap().1.clone();
+    let path_b = placements.iter().find(|(c, _, _)| *c == comp_b).unwrap().1.clone();
+    app.cam = solidcraft_viewport::Camera { target: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0, distance: 120.0, fov: 0.0, ..Default::default() };
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let proj = super::projection(&app, rect);
+    let screen_a = proj.to_screen(Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+    let screen_b = proj.to_screen(Vec3::new(20.0, 0.0, 0.0)).unwrap();
+
+    let window = BoxSel::from_drag(egui::pos2(screen_a.x - 80.0, screen_a.y - 80.0), egui::pos2(screen_b.x, screen_b.y + 80.0));
+    box_pick(&mut app, &proj, window);
+    let got = app.take_viewer_box_pick().unwrap();
+    assert!(!got.crossing);
+    assert_eq!(got.paths, vec![path_a.clone()]);
+
+    let crossing = BoxSel::from_drag(egui::pos2(screen_b.x, screen_b.y + 80.0), egui::pos2(screen_a.x - 80.0, screen_a.y - 80.0));
+    box_pick(&mut app, &proj, crossing);
+    let got = app.take_viewer_box_pick().unwrap();
+    assert!(got.crossing);
+    assert_eq!(got.paths, vec![path_a.clone(), path_b.clone()]);
+
+    app.session.execute("inspect.section", &json!({"plane": {"origin": [0, 0, 0], "normal": [-1, 0, 0]}})).unwrap();
+    let wide = BoxSel::from_drag(egui::pos2(screen_a.x - 100.0, screen_a.y - 100.0), egui::pos2(screen_b.x + 100.0, screen_b.y + 100.0));
+    box_pick(&mut app, &proj, wide);
+    let got = app.take_viewer_box_pick().unwrap();
+    assert_eq!(got.paths, vec![path_b]);
 }

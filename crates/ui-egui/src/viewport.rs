@@ -620,6 +620,14 @@ pub struct ViewportState {
     pub boxsel: Option<BoxSel>,
     /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
     pub(crate) boxsel_origin: Option<Pos2>,
+    /// Whether the active viewer currently permits 3D marquee box selection.
+    pub(crate) viewer_box_enabled: bool,
+    /// Viewer single-hand marquee mode: plain left-drag box-selects instead of orbiting.
+    pub(crate) viewer_box_mode: bool,
+    /// Latest completed viewer marquee result waiting for the viewer host to consume.
+    pub(crate) viewer_box_pick: Option<crate::viewer::ViewerBoxPick>,
+    /// Floating control rects painted by `Viewer::overlay`, shielded from viewport drags/picks.
+    pub(crate) viewer_overlay_rects: Vec<Rect>,
     /// Timeline item or browser feature row under the cursor: its bodies or resulting faces
     /// are highlighted.
     pub hover_feature: Option<u64>,
@@ -16254,6 +16262,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
     // draws a selection box instead, as a drag from empty space does.
     if app.viewport.pen_sketch_stroke.is_none()
+        && app.viewer.is_none()
         && app.tool.is_none()
         && !ink_drag
         && app.dialog.is_none()
@@ -16422,7 +16431,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.viewport.pen_sketch_stroke.is_none()
         && (hold_box || (app.tool.is_none() || crate::tools::takes_box(app)) && !ink_drag && !held)
         && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
-        && app.viewer.is_none()
+        && (app.viewer.is_none() || app.viewport.viewer_box_enabled)
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -16440,6 +16449,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::plane_resize::dragging()
         && !crate::feature_dims::dragging()
     {
+        if app.viewer.is_some() && app.viewport.viewer_box_mode && inside {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         // The release frame (#26394) moves a running box to where the button went up, from the
         // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
         let releasing_box = resp.drag_stopped_by(egui::PointerButton::Primary) && app.viewport.boxsel.is_some();
@@ -16475,7 +16487,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped()
             && let Some(bx) = app.viewport.boxsel.take()
         {
-            box_select(app, &proj, bx, add, allow_toggle);
+            if app.viewer.is_some() {
+                #[cfg(not(target_arch = "wasm32"))]
+                viewer_pick::box_pick(app, &proj, bx);
+            } else {
+                box_select(app, &proj, bx, add, allow_toggle);
+            }
         }
     } else {
         app.viewport.boxsel = None;
