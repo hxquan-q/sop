@@ -4853,6 +4853,7 @@ fn hostile_params_never_panic() {
                         let _ = start.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10}));
                         let _ = start.execute("sketch.create", &json!({"plane": "XY"}));
                         let _ = start.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [5, 5]}));
+                        let sop_out = matches!(id, "sop.export_preview" | "sop.render_bundle").then(|| Folder::new(&format!("hostile-{id}")));
                         for v in hostile_values() {
                             for k in own_keys {
                                 let k = k.as_str();
@@ -4879,7 +4880,14 @@ fn hostile_params_never_panic() {
                                     continue; // the profile's trace file: covered by its own test (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
-                                let p = json!({ k: v.clone() });
+                                // Any nonempty relative name can be a valid export directory.
+                                let p = match (&sop_out, k, v.as_str()) {
+                                    (Some(dir), "out_dir", Some(name)) if !name.trim().is_empty() => {
+                                        assert!(std::path::Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_))));
+                                        json!({ k: dir.path(name) })
+                                    }
+                                    _ => json!({ k: v.clone() }),
+                                };
                                 if let Err(EngineError::Internal(id, msg)) = s.execute(id, &p) {
                                     internal.push(format!("{id} {p}: {msg}"));
                                 }

@@ -526,6 +526,9 @@ pub fn run() -> ExitCode {
     }
     // The device that drew this run's pictures closes before the process exits: with it open, a
     // driver's exit handler can crash after the work is done (#19431).
+    if let Some(Ok(device)) = IDENTIFIED.get() {
+        device.close();
+    }
     solidcraft_viewport_gpu::capture::close_shared_before_exit();
     exit_code(r)
 }
@@ -1385,7 +1388,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--script-relative") {
         return run_from_script_directory(args);
     }
-    install_renderer();
+    install_renderer()?;
     let base = flag(args, "--in");
     if path.is_none() && base.is_none() {
         return Err(usage());
@@ -2017,6 +2020,7 @@ fn cmd_commands(args: &[String]) -> Result<(), String> {
     if schemas && id.is_some() {
         return Err("commands: --id already prints the command's schemas; leave out --schemas".into());
     }
+    install_renderer()?;
     let mut s = Session::default();
     let v = match id {
         Some(id) => s.execute("engine.describe", &json!({"command": id})).map_err(|e| e.to_string())?,
@@ -2311,7 +2315,9 @@ impl solidcraft_engine::capture::Sequence for CliSequence {
     }
 }
 
-fn install_renderer() {
+static IDENTIFIED: std::sync::OnceLock<Result<solidcraft_viewport_gpu::capture::Capturer, String>> = std::sync::OnceLock::new();
+
+fn install_renderer() -> Result<(), String> {
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
@@ -2320,12 +2326,28 @@ fn install_renderer() {
         Ok(solidcraft_gpu::env::headless_sequence(scene, w, h)?
             .map(|seq| Box::new(CliSequence(seq)) as Box<dyn solidcraft_engine::capture::Sequence>))
     }));
+    use solidcraft_viewport_gpu::{capture::Capturer, select::Policy};
+    if !matches!(solidcraft_gpu::env::policy(), Ok(Policy::Hardware | Policy::Auto)) {
+        return Ok(());
+    }
+    solidcraft_engine::capture::install_identified(std::sync::Arc::new(|scene, ids, cam, w, h| {
+        let device = IDENTIFIED.get_or_init(|| Capturer::headless_single_sample(Policy::Hardware).map_err(|e| e.to_string()));
+        let capturer = device.as_ref().map_err(Clone::clone)?;
+        let (color_rgba, id_rgba) = capturer.rgba_identified(scene, ids, cam, w, h).map_err(|e| e.to_string())?;
+        Ok(solidcraft_engine::capture::IdentifiedPicture {
+            color_rgba,
+            id_rgba,
+            renderer: capturer.renderer(),
+            adapter: capturer.adapter_name().into(),
+            samples: capturer.samples(),
+        })
+    }))
 }
 
 fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     use solidcraft_engine::capture;
 
-    install_renderer();
+    install_renderer()?;
     known_args(
         "snapshot",
         args,
@@ -2568,7 +2590,7 @@ fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str,
 }
 
 fn cmd_exec(args: &[String]) -> Result<(), String> {
-    install_renderer();
+    install_renderer()?;
     let (input, save, id, raw_params) = parse_exec_args(args)?;
     let p: Value = match raw_params {
         Some(t) => serde_json::from_str(t).map_err(|e| format!("params: {e}"))?,
@@ -2730,7 +2752,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             return Err(format!("mcp: --connect only connects to this machine: {why}"));
         }
     }
-    install_renderer();
+    install_renderer()?;
     let options = solidcraft_mcp::Options::from_args_and_env(args).map_err(|e| format!("mcp: {e}"))?;
     if options.compact {
         solidcraft_engine::note!("solidcraft mcp: compact output (inspect_design summarises sketches; tool JSON is not pretty-printed)");

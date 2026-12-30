@@ -56,6 +56,44 @@ pub trait Sequence: Send {
 /// only single-frame rendering (such as the CPU rasterizer) is available.
 pub type SequenceRenderer = dyn Fn(&Scene, u32, u32) -> Result<Option<Box<dyn Sequence>>, String> + Send + Sync;
 
+/// Two passes over one immutable scene, with RGB24 mesh IDs (R is the high byte).
+pub struct IdentifiedPicture {
+    pub color_rgba: Vec<u8>,
+    pub id_rgba: Vec<u8>,
+    pub renderer: &'static str,
+    pub adapter: String,
+    pub samples: u32,
+}
+
+pub type IdentifiedRenderer = dyn Fn(&Scene, &[u32], &Camera, u32, u32) -> Result<IdentifiedPicture, String> + Send + Sync;
+
+static IDENTIFIED_RENDERER: RwLock<Option<Arc<IdentifiedRenderer>>> = RwLock::new(None);
+
+/// Install the host's single-sample hardware renderer for machine-identified pictures.
+pub fn install_identified(renderer: Arc<IdentifiedRenderer>) -> Result<(), String> {
+    *IDENTIFIED_RENDERER.write().map_err(|_| "the identified renderer lock is poisoned")? = Some(renderer);
+    Ok(())
+}
+
+/// A normal viewport or sequence renderer alone cannot return a matching ID pass.
+pub(crate) fn has_identified_renderer() -> bool {
+    IDENTIFIED_RENDERER.read().is_ok_and(|renderer| renderer.is_some())
+}
+
+pub fn identified(scene: &Scene, mesh_ids: &[u32], cam: &Camera, width: u32, height: u32) -> Result<IdentifiedPicture, String> {
+    let renderer = IDENTIFIED_RENDERER.read().map_err(|_| "the identified renderer lock is poisoned")?.clone();
+    let renderer = renderer.ok_or("no identified renderer is installed in this process")?;
+    let _drawing = GATE.enter()?;
+    let picture = renderer(scene, mesh_ids, cam, width, height)?;
+    let expected = (u64::from(width) * u64::from(height)).checked_mul(4).ok_or("identified picture is too large")?;
+    if picture.color_rgba.len() as u64 != expected || picture.id_rgba.len() as u64 != expected {
+        return Err("the identified renderer returned an incorrect pixel count".into());
+    }
+    if picture.renderer != "gpu" || picture.samples != 1 {
+        return Err("identified pictures require hardware GPU rendering with one sample per pixel".into());
+    }
+    Ok(picture)
+}
 static RENDERER: RwLock<Option<Arc<Renderer>>> = RwLock::new(None);
 static SEQUENCE_RENDERER: RwLock<Option<Arc<SequenceRenderer>>> = RwLock::new(None);
 

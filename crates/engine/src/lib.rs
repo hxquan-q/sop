@@ -77,6 +77,7 @@ pub mod slicer_files;
 mod slicer_icon;
 pub mod slicers;
 pub mod snap;
+pub mod sop_manifest;
 pub mod status_details;
 pub mod status_items;
 pub mod step_delta;
@@ -2003,6 +2004,9 @@ pub struct Session {
     /// the undo steps, as the revision counter is. A failed command and a preview on a scratch
     /// copy finish nothing in this session, so the ids they drew stay free.
     pub(crate) issued_ids: u64,
+    /// The next SOP body key, outside history like issued_ids. Restore must never
+    /// let a different definition inherit an occurrence path already exported.
+    pub(crate) next_sop_body: u64,
     /// Tells this document from every other one opened or started in this process: new for each
     /// `Session::new` (so for each New, Open and Recover), the same for the life of the document.
     /// Not saved.
@@ -2511,6 +2515,8 @@ pub(crate) struct Checkpoint {
 /// design gone back to kept the file of the one opened since, and saved over it (#42257).
 #[derive(Clone)]
 struct DesignFile {
+    next_sop_body: u64,
+    sop_keys: Option<Arc<solidcraft_doc::BodyKeyHistory>>,
     path: Option<String>,
     source_path: Option<String>,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
@@ -2571,6 +2577,8 @@ impl BeforeRestore {
 impl DesignFile {
     fn of(s: &Session) -> DesignFile {
         DesignFile {
+            next_sop_body: s.next_sop_body,
+            sop_keys: s.doc.body_key_history().map(Arc::new),
             path: s.path.clone(),
             source_path: s.source_path.clone(),
             disk: s.disk,
@@ -2592,6 +2600,7 @@ impl DesignFile {
     fn give_back(self, s: &mut Session) {
         // The same file, read again since (a revert): what is known of it now is the newer.
         if self.path.is_some() && self.path == s.path {
+            s.next_sop_body = s.next_sop_body.max(self.next_sop_body);
             return;
         }
         self.put_back(s);
@@ -2600,6 +2609,7 @@ impl DesignFile {
     /// Give `s` the file back whatever it has now: a restore that failed changes nothing.
     fn put_back(self, s: &mut Session) {
         s.forget_dirty_answer();
+        s.next_sop_body = self.next_sop_body;
         s.path = self.path;
         s.source_path = self.source_path;
         s.disk = self.disk;
@@ -3489,6 +3499,7 @@ impl Session {
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;
+        let next_sop_body = doc.metadata.next_body_key().unwrap_or(1);
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
@@ -3542,6 +3553,7 @@ impl Session {
             source_path: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             issued_ids,
+            next_sop_body,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
@@ -7428,7 +7440,9 @@ impl Session {
         // Export Each Part keeps its reply too, and an error that names the files written before the
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written {
+        // The JSON index commits the complete SOP output, like a successful Save As Mesh.
+        let sop_written = matches!(spec.id, "sop.export_preview" | "sop.render_bundle") && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written && !sop_written {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -7466,6 +7480,9 @@ impl Session {
             && let Some(next) = self.doc.refreshed_part_numbers()
         {
             self.doc = Arc::new(next);
+        }
+        if matches!(spec.id, "edit.undo" | "edit.redo") && r.is_ok() && self.next_sop_body > self.doc.metadata.next_body_key().unwrap_or(1) {
+            sop_manifest::retain_issued(self, before.doc.body_key_history().as_ref());
         }
         // A value set to what it already is changes nothing: the design stays the one it was, so
         // there is no undo step and what could be redone still can.
@@ -8085,11 +8102,17 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        let issued = if self.document_id == c.document_id {
+            before.doc.body_key_history().map(Arc::new)
+        } else {
+            c.file.as_ref().and_then(|file| file.sop_keys.clone())
+        };
         if self.document_id != c.document_id
             && let Some(file) = c.file
         {
             Arc::unwrap_or_clone(file).give_back(self);
         }
+        sop_manifest::retain_issued(self, issued.as_deref());
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
@@ -8285,6 +8308,7 @@ impl Session {
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
+            next_sop_body: self.next_sop_body,
             uid: self.uid,
             checkpoint_list: self.checkpoint_list,
             disk: self.disk,
@@ -8596,6 +8620,7 @@ impl Session {
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
+            next_sop_body: self.next_sop_body,
             uid: self.uid,
             checkpoint_list: self.checkpoint_list,
             disk: None,
@@ -9538,6 +9563,7 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
+        self.next_sop_body = self.next_sop_body.max(computed.next_sop_body);
         self.model = computed.model;
         self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild

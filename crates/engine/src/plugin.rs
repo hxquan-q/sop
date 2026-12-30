@@ -425,6 +425,8 @@ const FILE_COMMANDS: &[&str] = &[
     "sheet.export_dxf",
     "sketch.export_dxf",
     "sketch.export_svg",
+    "sop.export_preview",
+    "sop.render_bundle",
     "timeline.export_script",
 ];
 

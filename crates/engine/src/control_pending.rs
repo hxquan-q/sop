@@ -42,6 +42,8 @@ const FILE_COMMANDS: &[&str] = &[
     "library.entry.copy",
     "library.entry.edit",
     "library.entry.remove",
+    "sop.export_preview",
+    "sop.render_bundle",
 ];
 
 /// Commands that write a file only when given an `output_path`.
@@ -223,6 +225,8 @@ mod tests {
             ("engine.execute", json!({"command": "library.entry.edit", "params": {"entry": "user.shop/material-steel"}})),
             ("engine.execute", json!({"command": "library.entry.remove", "params": {"entry": "user.shop/material-steel"}})),
             ("engine.execute", json!({"command": "motion.simulate", "params": {"duration": 1, "output_path": "/tmp/run.json"}})),
+            ("engine.execute", json!({"command": "sop.export_preview", "params": {"out_dir": "/tmp/preview"}})),
+            ("engine.execute", json!({"command": "sop.render_bundle", "params": {"out_dir": "/tmp/picture"}})),
             ("ui.render", json!({"path": "/tmp/a.png"})),
             ("ui.screenshot", json!({"path": "/tmp/a.png"})),
         ] {

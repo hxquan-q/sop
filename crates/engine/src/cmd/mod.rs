@@ -554,6 +554,9 @@ pub mod family_support {
 }
 mod socket_reach;
 mod solid_sweep;
+mod sop_export_preview;
+mod sop_manifest;
+mod sop_render_bundle;
 mod split_files;
 pub mod state;
 mod surface;
@@ -1159,6 +1162,9 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(sop_export_preview::COMMANDS.iter());
+    v.extend(sop_manifest::COMMANDS.iter());
+    v.extend(sop_render_bundle::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
