@@ -2,7 +2,9 @@
 use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
+use solidcore_ops::pcurve::Trims;
 use solidcore_step::tessellated;
+use solidcraft_smlib::pcurves::{SharedImportTrims, SmlibImportTrims};
 
 use super::p21::{Entity, Param};
 use super::{Body, Exchange, IDENTITY, KernelError, M4, Units};
@@ -12,9 +14,9 @@ pub(super) struct Job {
     /// Where the body goes (its instance's placement in the assembly).
     pub placement: M4,
     pub check_mesh: bool,
-    /// The import's one solid, with cores to spare: its read may share its own work out
-    /// ([`smlib_part`]). Off where solids are shared out between the workers already.
-    pub alone: bool,
+    /// The only solid, or the heaviest job in a skewed assembly. Only this read may
+    /// share the independent face work with other threads.
+    pub share_read: bool,
 }
 
 /// What a job places: a solid item to read from the file (and orient), or a part an earlier
@@ -389,11 +391,16 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                 (Arc::new(part), Some(read))
             } else {
                 let read = || {
-                    smlib_part_mode(ex, *item, *units, closed_surface_models, job.alone).or_else(|refused| {
+                    let shared = reads_beside(job.share_read).then(SharedImportTrims::default);
+                    let trims: &dyn Trims = match &shared {
+                        Some(memo) => memo,
+                        None => &SmlibImportTrims,
+                    };
+                    smlib_part_mode(ex, *item, *units, closed_surface_models, job.share_read, trims).or_else(|refused| {
                         if solidcore_ops::cancel::is_cancelled() {
                             return Err(refused);
                         }
-                        surface_part(ex, *item, *units, refused)
+                        surface_part(ex, *item, *units, refused, job.share_read, trims)
                     })
                 };
                 let (mut part, read) = match solidcraft_smlib::stop::token() {
@@ -671,10 +678,9 @@ impl solidcore_step::topology::Beside for OnKernelThread {
     }
 }
 
-/// Whether a solid's read shares its own work out ([`OnKernelThread`]): the import's one solid
-/// ([`Job::alone`]), with workers to spare, under a stop that does not count its polls.
-pub(super) fn reads_beside(alone: bool) -> bool {
-    alone && workers() >= 2 && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+/// The order of stop polls has to stay fixed for a counted budget.
+pub(super) fn reads_beside(share_read: bool) -> bool {
+    share_read && workers() >= 2 && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
 }
 
 /// The most threads a read makes its faces' trims on ([`OnKernelThread::each`]).
@@ -684,13 +690,13 @@ const READ_THREADS: usize = 8;
 /// and brought back as a body: the part SMLib made of the file. A solid the reader or SMLib
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
 ///
-/// `alone`: the import's one solid, with cores to spare ([`Job::alone`]): its second read and its
+/// `alone`: the import's one solid, with cores to spare ([`Job::share_read`]): its second read and its
 /// faces' trims are then worked out together on kernel threads ([`OnKernelThread`]); else, and
 /// where the stop counts its polls, one after another as before, so nothing is worked out ahead
 /// that no core is free for.
 #[cfg(test)]
 pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units, alone: bool) -> std::result::Result<(Part, Vec<Note>), Failure> {
-    smlib_part_mode(ex, item, units, true, alone)
+    smlib_part_mode(ex, item, units, true, alone, &SmlibImportTrims)
 }
 
 /// [`smlib_part`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL` entities stay closed
@@ -702,12 +708,14 @@ pub(super) fn smlib_part_mode(
     units: Units,
     closed_surface_models: bool,
     alone: bool,
+    trims: &dyn Trims,
 ) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
     let mut solid = if !reads_beside(alone) {
-        solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
+        solidcore_step::topology::read_solid_with(ex, item, units, trims)
     } else {
-        solidcore_step::topology::read_solid_with_beside(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims, &OnKernelThread)
+        let _shared = solidcraft_profile::span("import", "step.shared_read");
+        solidcore_step::topology::read_solid_with_beside(ex, item, units, trims, &OnKernelThread)
     }
     .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
@@ -942,6 +950,32 @@ fn too_large(ex: &Exchange) -> String {
 /// Most reads of a refused solid without faces, each leaving out the face the refusal before names.
 const MAX_LEFT_OUT_ROUNDS: usize = 8;
 
+/// The faces that read alone, each a one-face body for sewing.
+fn surface_pieces(faces: &[solidcore_step::topology::FaceRead]) -> (Vec<(u64, Body)>, Vec<Note>) {
+    let _span = solidcraft_profile::span("import", "step.surface_pieces");
+    let mut notes = Vec::new();
+    let mut pieces = Vec::with_capacity(faces.len());
+    let mut made = std::collections::HashSet::with_capacity(faces.len());
+    for f in faces {
+        // A face the solid's shells use more than once (an outer shell and its voids written
+        // with one face) is one piece, once.
+        if made.contains(&f.face) {
+            notes.push(Note::LeftOut(format!("left out: face #{}: a further use of it by another shell of the solid", f.face)));
+            continue;
+        }
+        match f.record.clone().map_err(KernelError::Failed).and_then(Body::from_record) {
+            Ok(b) => {
+                made.insert(f.face);
+                pieces.push((f.face, b));
+            }
+            Err(e) => {
+                notes.push(Note::LeftOut(format!("left out: face #{}: {}", f.face, e.to_string().trim_start_matches("the operation failed: "))))
+            }
+        }
+    }
+    (pieces, notes)
+}
+
 /// A solid the reader or SMLib refuses, imported as an open surface body of its exact faces, the
 /// faces that make it refused left out and named in the notes; `refused` says why the solid was.
 /// Each face is read on its own first ([`solidcore_step::topology::read_faces_with`]); then:
@@ -962,35 +996,24 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 ///
 /// Where a read is over the record's size limit, the faces of more than [`MAX_LOOPS_OVER_LIMIT`]
 /// loops (the top and bottom of a perforated plate) are left out of the next (#8873).
-fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std::result::Result<(Part, Vec<Note>), Failure> {
+fn surface_part(
+    ex: &Exchange,
+    item: u64,
+    units: Units,
+    refused: Failure,
+    share_read: bool,
+    trims: &dyn Trims,
+) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.refused_surfaces").arg("item", format_args!("#{item}"));
-    let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
-    let Ok(faces) = solidcore_step::topology::read_faces_with(ex, item, units, trims) else { return Err(refused) };
+    let beside = reads_beside(share_read).then_some(&OnKernelThread as &dyn solidcore_step::topology::Beside);
+    let Ok(faces) = solidcore_step::topology::read_faces_with_beside(ex, item, units, trims, beside) else { return Err(refused) };
     let of_solid: std::collections::HashSet<u64> = faces.iter().map(|f| f.face).collect();
     // The faces left out, each with the refusal that names it, in the order they were found.
     let mut left_out: Vec<(u64, String)> = faces.iter().filter_map(|f| f.record.as_ref().err().map(|m| (f.face, m.clone()))).collect();
     let perforated = solidcore_step::topology::faces_with_more_bounds(ex, item, MAX_LOOPS_OVER_LIMIT);
-    // The faces that read alone, each a one-face surface body.
-    let mut notes = Vec::new();
-    let mut pieces = Vec::with_capacity(faces.len());
-    let mut made = std::collections::HashSet::with_capacity(faces.len());
-    for f in &faces {
-        // A face the solid's shells use more than once (an outer shell and its voids written
-        // with one face) is one piece, once.
-        if made.contains(&f.face) {
-            notes.push(Note::LeftOut(format!("left out: face #{}: a further use of it by another shell of the solid", f.face)));
-            continue;
-        }
-        match f.record.clone().map_err(KernelError::Failed).and_then(Body::from_record) {
-            Ok(b) => {
-                made.insert(f.face);
-                pieces.push((f.face, b));
-            }
-            Err(e) => {
-                notes.push(Note::LeftOut(format!("left out: face #{}: {}", f.face, e.to_string().trim_start_matches("the operation failed: "))))
-            }
-        }
-    }
+    // Reading the shell without named faces needs no one-face bodies.
+    let mut for_stitching = None;
+    let mut over_limit = Vec::new();
     let mut why = refused.msg.clone();
     let mut rounds = 0;
     loop {
@@ -1001,9 +1024,8 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             for (f, loops) in &perforated {
                 if !left_out.iter().any(|(g, _)| g == f) {
                     let why = format!("face #{f} with {loops} loops (its outline and holes): with it the solid is {}", too_large(ex));
-                    notes.push(Note::LeftOut(format!("left out: {why}")));
+                    over_limit.push((*f, Note::LeftOut(format!("left out: {why}"))));
                     left_out.push((*f, why));
-                    pieces.retain(|(g, _)| g != f);
                 }
             }
         }
@@ -1018,14 +1040,16 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         // Its faces are sewn first, at ten times their tolerance: where that closes the shell it is
         // the solid, and only a shell the sewing leaves open is read as the sheet the file has.
         // (Not where it has perforated faces: sewing so many faces takes minutes.)
-        if open_shell
-            && perforated.is_empty()
-            && let Ok((part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
-            && part.closed
-        {
-            notes.extend(not_sewn(&pieces, &part));
-            notes.extend(repaired_alone(&faces, &part.face_origin));
-            return Ok((part, notes));
+        if open_shell && perforated.is_empty() {
+            let (pieces, mut notes) = surface_pieces(&faces);
+            if let Ok((part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
+                && part.closed
+            {
+                notes.extend(not_sewn(&pieces, &part));
+                notes.extend(repaired_alone(&faces, &part.face_origin));
+                return Ok((part, notes));
+            }
+            for_stitching = Some((pieces, notes));
         }
         if (left_out.is_empty() && !open_shell) || left_out.len() >= faces.len() || rounds >= MAX_LEFT_OUT_ROUNDS {
             break;
@@ -1035,6 +1059,8 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         let read = solidcraft_profile::scope("import", "step.read_without", || {
             if open_shell {
                 solidcore_step::topology::read_solid_as_sheets(ex, item, units, trims)
+            } else if reads_beside(share_read) {
+                solidcore_step::topology::read_solid_without_beside(ex, item, units, trims, &skip, Some(&OnKernelThread))
             } else {
                 solidcore_step::topology::read_solid_without(ex, item, units, trims, &skip)
             }
@@ -1055,12 +1081,16 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             }
         }
     }
+    let (mut pieces, mut notes) = for_stitching.unwrap_or_else(|| surface_pieces(&faces));
+    for (face, note) in over_limit {
+        notes.push(note);
+        pieces.retain(|(g, _)| *g != face);
+    }
     // A solid of one face that cannot be made has nothing else to give: the refusal says it is the
     // only face, which face, and why (an edge's distance from the surface, a vertex's from its
     // curve), never only that the import failed.
-    let distinct: std::collections::HashSet<u64> = faces.iter().map(|f| f.face).collect();
     if pieces.is_empty()
-        && distinct.len() == 1
+        && of_solid.len() == 1
         && let Some(f) = faces.first()
     {
         let why = left_out.iter().find(|(g, _)| *g == f.face).map_or(refused.msg.as_str(), |(_, m)| m.as_str());
@@ -1116,7 +1146,7 @@ pub(super) fn name_record_face(msg: &str, face_origin: &[u64]) -> String {
 #[cfg(test)]
 pub(super) fn refused_part(ex: &Exchange, item: u64, refused: &str) -> std::result::Result<(usize, Vec<String>), String> {
     let refused = Failure { read: true, msg: refused.to_string() };
-    let (part, notes) = surface_part(ex, item, Units::default(), refused).map_err(|f| f.msg)?;
+    let (part, notes) = surface_part(ex, item, Units::default(), refused, false, &SmlibImportTrims).map_err(|f| f.msg)?;
     let left_out = notes.into_iter().filter_map(|n| if let Note::LeftOut(why) = n { Some(why) } else { None });
     Ok((part.body.face_count(), left_out.collect()))
 }
@@ -1180,9 +1210,24 @@ struct QueuedJob {
 struct SharedQueue {
     queued: Vec<QueuedJob>,
     closed: bool,
+    parts: usize,
+    finished: usize,
 }
 
 impl SharedQueue {
+    /// Preparation can run far ahead of file-order publication when the first part is slow.
+    fn prepared(lock: &Mutex<Self>) {
+        let Some(watch) = crate::watch::current() else { return };
+        let Ok(mut queue) = lock.lock() else { return };
+        if queue.closed || queue.finished >= queue.parts {
+            return;
+        }
+        queue.finished += 1;
+        let (done, total) = (queue.finished, queue.parts);
+        drop(queue);
+        watch.progress("step_parts", done, total);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn pop_heaviest(&mut self) -> Option<QueuedJob> {
         let best = self
@@ -1194,10 +1239,9 @@ impl SharedQueue {
         Some(self.queued.swap_remove(best))
     }
 
-    fn steal(&mut self, item: u64) -> bool {
-        let Some(pos) = self.queued.iter().position(|q| q.item == item) else { return false };
-        self.queued.swap_remove(pos);
-        true
+    fn steal(&mut self, item: u64) -> Option<Job> {
+        let pos = self.queued.iter().position(|q| q.item == item)?;
+        Some(self.queued.swap_remove(pos).job)
     }
 }
 
@@ -1259,7 +1303,7 @@ impl Queue {
         } else {
             Source::LegacyItem { item: p.item, units: p.units }
         };
-        let job = Job { source, placement, check_mesh: true, alone: false };
+        let job = Job { source, placement, check_mesh: true, share_read: false };
         let (send, receive) = std::sync::mpsc::channel();
         self.pending.insert(p.item, receive);
         batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });
@@ -1313,6 +1357,10 @@ impl Queue {
             }
             self.seeded = true;
             heavy.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            // A part heavier than a worker's share can outlast the rest of the queue.
+            // Split at most one, and only for substantial geometry (16 units per face).
+            let total = heavy.iter().fold(0_u64, |sum, job| sum.saturating_add(job.2));
+            let share = total / self.workers.max(1) as u64;
             // Seed up to `workers` heaviest items while reserving at least a prefix slice inside
             // the two-window pending limit so file-order publication keeps moving on high-core
             // machines too.
@@ -1322,6 +1370,13 @@ impl Queue {
                     break;
                 }
                 self.enqueue_plan_index(reader, plan_idx, &mut batch);
+            }
+            if let Some(first) = batch.first_mut()
+                && self.workers > 1
+                && first.weight > share
+                && first.weight >= 16 * 256
+            {
+                first.job.share_read = true;
             }
         }
         // Leave a slot for the instance being published, including a copy prepared by the reader.
@@ -1338,6 +1393,7 @@ impl Queue {
             if let Ok(mut shared) = lock.lock()
                 && !shared.closed
             {
+                shared.parts = self.weights.len();
                 shared.queued.extend(batch);
                 cvar.notify_all();
             }
@@ -1354,8 +1410,13 @@ impl Queue {
         {
             // If no worker has started this item yet (e.g. workers are busy on heavier tail
             // parts), steal it from the queue and prepare it here rather than waiting behind them.
-            let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(item));
-            if !stolen && let Ok(made) = reply.recv() {
+            let stolen = self.shared.0.lock().ok().and_then(|mut shared| shared.steal(item));
+            if let Some(stolen) = stolen {
+                let made = guarded_prepare(ex, &stolen);
+                SharedQueue::prepared(&self.shared.0);
+                return made;
+            }
+            if let Ok(made) = reply.recv() {
                 return made;
             }
         }
@@ -1407,7 +1468,9 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
             let made = if stop.is_stopped() || crate::watch::cancelled() || parent.as_ref().is_some_and(|p| p.is_stopped()) {
                 Err(Failure { read: true, msg: "STEP import cancelled".into() })
             } else {
-                guarded_prepare(ex, &queued.job)
+                let result = guarded_prepare(ex, &queued.job);
+                SharedQueue::prepared(&shared.0);
+                result
             };
             let _ = queued.reply.send(made);
         }

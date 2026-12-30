@@ -776,6 +776,15 @@ fn an_edge_a_few_um_past_its_patch_keeps_its_interval() {
     assert_eq!(pc.interval(), Some([0.0, 1.0]));
     let [u, v] = solidcore_ops::pcurve::eval(pc, 1.0).unwrap();
     assert!((u - 1.0).abs() < 1e-9 && v.abs() < 1e-9, "{u} {v}");
+    // The same sheet can be visited in either order by the stated and the finer read.
+    let mut loose = face.clone();
+    loose.vertex_tolerances.fill(1e-2);
+    for visits in [[&loose, &face], [&face, &loose]] {
+        let shared = crate::pcurves::SharedImportTrims::default();
+        for visit in visits {
+            assert_eq!(shared.trims(visit), crate::pcurves::SmlibImportTrims.trims(visit));
+        }
+    }
 }
 
 /// A solidcore call blocked on a channel until `release`, on its own thread: a call that runs long

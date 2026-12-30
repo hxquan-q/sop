@@ -42,6 +42,45 @@ fn periodic_cylinder() -> Body {
 }
 
 #[test]
+fn one_selection_ray_keeps_ties_and_ignores_the_bodies_behind() {
+    let front = periodic_cylinder();
+    let other = periodic_cylinder();
+    let behind = crate::cylinder(Vec3::new(0., 0., -30.), Vec3::Z, 10., 10.).unwrap();
+    let all = [&behind, &front, &other];
+    let ray = (Vec3::new(2., 3., 80.), -Vec3::Z);
+    let hits = crate::fire_selection_ray(&all, ray);
+    assert_eq!(hits.iter().map(|h| h.body).collect::<Vec<_>>(), [1, 2]);
+    let serial = crate::fire_rays_at(&all, &[ray], true).pop().unwrap();
+    assert_eq!(serial.len(), hits.len());
+    for (a, b) in hits.into_iter().zip(serial) {
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.hit.unwrap().depth, b.hit.unwrap().depth);
+    }
+}
+
+#[test]
+fn cancelled_rays_leave_cold_bounds_unread_and_report_stopped() {
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let body = periodic_cylinder();
+    let rays = [(Vec3::new(80., 80., 80.), Vec3::Z), (Vec3::new(0., 0., 80.), -Vec3::Z)];
+    assert!(!body.has_ray_box());
+    let answers = crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::fire_rays_at(&[&body], &rays, true));
+    let picked = crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::fire_selection_ray(&[&body], rays[1]));
+    assert!(matches!(picked.as_slice(), [crate::BodyRayHit { body: 0, hit: Err(crate::KernelError::Stopped(_)) }]));
+    assert!(!body.has_ray_box());
+    assert_eq!(answers.len(), rays.len());
+    for hits in answers {
+        assert!(matches!(hits.as_slice(), [crate::BodyRayHit { body: 0, hit: Err(crate::KernelError::Stopped(_)) }]));
+    }
+}
+
+#[test]
 fn periodic_step_seam_survives_identity_rotation_and_translation() {
     let source = periodic_cylinder();
     let bytes = crate::step_export(&[&source], "placement regression").unwrap();
@@ -805,12 +844,46 @@ fn a_ray_box_of_a_placed_copy_leaves_its_record_unmoved() {
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
     let placed = transform_matrix(&source, shift).unwrap();
     let bb = placed.ray_box().expect("a placed copy has a ray box");
+    let _ = placed.ray_bounds_entry(Vec3::ZERO, Vec3::Z);
+    assert_eq!(placed.ray_tolerance().to_bits(), source.ray_tolerance().to_bits());
     assert!(placed.record.pending() && !placed.lazy_move_made(), "the ray box does not move the record");
     let template = source.exact_bounds().unwrap();
     for (got, want) in [(bb.min, template.min), (bb.max, template.max)] {
         assert!((got.x - (want.x + 100.0)).abs() < 1e-6, "{got:?} against {want:?} moved 100 along x");
         assert!((got.y - want.y).abs() < 1e-6 && (got.z - want.z).abs() < 1e-6, "{got:?} against {want:?}");
     }
+}
+
+#[test]
+fn placed_box_contains_extreme_corners_after_world_offset_cancellation() {
+    let turn =
+        [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [-984000000008.1602, -312000000005.88, 119999999997.80005, 1.0]];
+    let motion = crate::placement::Rigid::of_matrix(&turn).unwrap();
+    let lo = [599999999979., -600000000003., 599999999984.];
+    let hi = lo.map(|x| x + 25.);
+    let bb = motion.transform_aabb(solidcraft_geom::Aabb3 { min: lo.into(), max: hi.into() }).unwrap();
+    for mask in 0..8 {
+        let [x, y, z] = motion.point([0, 1, 2].map(|i| if mask & (1 << i) == 0 { lo[i] } else { hi[i] }));
+        assert!(bb.min.x <= x && x <= bb.max.x && bb.min.y <= y && y <= bb.max.y && bb.min.z <= z && z <= bb.max.z);
+    }
+}
+
+#[test]
+fn culling_rotated_instances_keeps_misses_lazy_and_the_nearest_hit_exact() {
+    let source = periodic_cylinder();
+    let turn = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [500., -300., 100., 1.0]];
+    let placed = transform_matrix(&source, turn).unwrap();
+    let ray = (Vec3::new(0., 0., 100.), Vec3::new(0., 0., -1.));
+    let hits = crate::fire_rays_at(&[&placed, &source], &[ray], true);
+    assert!(hits[0].iter().all(|h| h.body == 1));
+    assert!(placed.record.pending() && !placed.lazy_move_made());
+    let expected = source.fire_ray(ray.0, ray.1).unwrap().unwrap();
+    assert_eq!(hits[0][0].hit.as_ref().unwrap().depth.to_bits(), expected.depth.to_bits());
+    let through = (moved(turn, [0., 0., 100.]), Vec3::new(-0.48, -0.64, -0.6));
+    let entry = placed.ray_bounds_entry(through.0, through.1).unwrap();
+    assert!(placed.record.pending());
+    let actual = placed.fire_ray(through.0, through.1).unwrap().unwrap();
+    assert!(entry <= actual.depth);
 }
 
 /// Whether two measures agree to the last digit, as a design saved with one and evaluated again

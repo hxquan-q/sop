@@ -81,6 +81,7 @@ use solidcore_record::brep::{self, Curve, Loop, Shell};
 
 use crate::tolerance::ToleranceRules;
 use crate::{Result, TessError};
+use solidcore::kernel::CancelToken;
 
 /// The three of a triangle's corners (or sides) read from number `k` on, wrapping round.
 pub(crate) fn rot3<T>(mut a: [T; 3], k: usize) -> [T; 3] {
@@ -335,9 +336,59 @@ pub fn plan(b: &brep::Brep, t: &crate::MeshTolerance, size: f64) -> Result<(Tess
 /// # Errors
 /// As [`plan`].
 pub fn plan_finer_in(b: &brep::Brep, t: &crate::MeshTolerance, size: f64, finer: &crate::MeshTolerance, within: &cad_geom::Aabb3) -> Result<(TessPlan, PlanStats)> {
+    plan_refinement(b, t, size, Some((finer, within)), None)
+}
+
+/// A disposable display plan, for a whole body or a closer view within a box.
+/// Cancellation ends the entire plan. A skipped face is never a display result.
+///
+/// # Errors
+/// As [`plan`], or [`TessError::Failed`] if this view was discarded.
+pub fn plan_refinement(
+    b: &brep::Brep,
+    t: &crate::MeshTolerance,
+    size: f64,
+    region: Option<(&crate::MeshTolerance, &cad_geom::Aabb3)>,
+    stop: Option<&CancelToken>,
+) -> Result<(TessPlan, PlanStats)> {
+    let Some((finer, within)) = region else {
+        let (tol, turn) = t.rules(size);
+        return plan_with_stations(b, tol, turn, None, Purpose::Display, &[], stop);
+    };
     let ((tol, turn), (fine, fine_turn)) = (t.rules(size), finer.rules(size));
     let focus = size::Focus { within: *within, tol, turn };
-    plan_with_stations(b, fine.min(tol), fine_turn, Some(focus), Purpose::Display, &[])
+    plan_with_stations(b, fine.min(tol), fine_turn, Some(focus), Purpose::Display, &[], stop)
+}
+
+fn check_view(stop: Option<&CancelToken>) -> Result<()> {
+    if stop.is_some_and(CancelToken::is_explicitly_cancelled) {
+        return Err(TessError::Failed("display refinement cancelled".into()));
+    }
+    Ok(())
+}
+
+// Some per-face failures are recoverable. Report a stopped batch before the
+// caller can attempt those repairs or store a partial mesh.
+fn plan_batch<T: Sync, R: Send>(
+    stop: Option<&CancelToken>,
+    what: &'static str,
+    items: &[T],
+    parallel: bool,
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<Result<R>>> {
+    let Some(token) = stop else {
+        return Ok(crate::par::map(what, items, parallel, f));
+    };
+    check_view(stop)?;
+    let done = crate::par::map(what, items, parallel, |item| {
+        if token.is_explicitly_cancelled() {
+            return Ok(None);
+        }
+        f(item).map(Some)
+    });
+    check_view(stop)?;
+    done.into_iter().map(Result::transpose).collect::<Option<Vec<_>>>()
+        .ok_or_else(|| TessError::Failed("display refinement cancelled".into()))
 }
 
 /// What the planner reads of a body before it plans any face, in the record's order: each face's
@@ -380,7 +431,7 @@ pub(crate) fn plan_at(
     turn: Option<size::Turn>,
     purpose: Purpose<'_>,
 ) -> Result<(TessPlan, PlanStats)> {
-    plan_with_stations(b, tol, turn, None, purpose, &[])
+    plan_with_stations(b, tol, turn, None, purpose, &[], None)
 }
 
 fn plan_with_stations(
@@ -390,7 +441,9 @@ fn plan_with_stations(
     focus: Option<size::Focus>,
     purpose: Purpose<'_>,
     stations: &[Vec<f64>],
+    stop: Option<&CancelToken>,
 ) -> Result<(TessPlan, PlanStats)> {
+    check_view(stop)?;
     let faces = &b.faces;
     let Prepared {
         rules,
@@ -406,7 +459,7 @@ fn plan_with_stations(
         params,
         why,
         tangled,
-    } = prepare(b, tol, turn, focus, purpose, stations)?;
+    } = prepare(b, tol, turn, focus, purpose, stations, stop)?;
     let curved = evals
         .iter()
         .filter(|e| !matches!(***e, EvalSurface::Plane { .. }))
@@ -499,7 +552,8 @@ fn plan_with_stations(
     for round in 0..=MAX_SPLIT_ROUNDS + 1 {
         let whole = round >= MAX_SPLIT_ROUNDS;
         let last = round > MAX_SPLIT_ROUNDS;
-        let done = crate::par::map(
+        let done = plan_batch(
+            stop,
             "face tessellation",
             &todo,
             curved >= PARALLEL_FACES,
@@ -548,7 +602,7 @@ fn plan_with_stations(
                 };
                 Ok((planned, across, halving == Halving::Asked))
             },
-        );
+        )?;
         // The new nodes of each edge (curve parameters), in edge order.
         let mut split: std::collections::BTreeMap<usize, Vec<f64>> =
             std::collections::BTreeMap::new();
@@ -889,7 +943,8 @@ fn plan_with_stations(
         }
         let affected = changed_incident(&nodes, &left);
         if !affected.is_empty() {
-            let redone = crate::par::map(
+            let redone = plan_batch(
+                stop,
                 "face tessellation",
                 &affected,
                 curved >= PARALLEL_FACES,
@@ -909,7 +964,7 @@ fn plan_with_stations(
                     };
                     plan_one(fi, purpose, &boundaries, &mut Halving::No)
                 },
-            );
+            )?;
             for (&fi, r) in affected.iter().zip(redone) {
                 let updated = match r {
                     Ok((Planned::Face(fp), s)) => Ok((fp, s)),
@@ -1163,6 +1218,7 @@ pub(crate) fn prepare(
     focus: Option<size::Focus>,
     purpose: Purpose<'_>,
     stations: &[Vec<f64>],
+    stop: Option<&CancelToken>,
 ) -> Result<Prepared> {
     let faces = &b.faces;
     let forward = forward_faces(b);
@@ -1247,9 +1303,9 @@ pub(crate) fn prepare(
         .filter(|e| !matches!(***e, EvalSurface::Plane { .. }))
         .count();
     let sizes: Vec<(f64, [f64; 2])> =
-        crate::par::map("face sizes", &evals, curved >= PARALLEL_SIZES, |s| {
+        plan_batch(stop, "face sizes", &evals, curved >= PARALLEL_SIZES, |s| {
             Ok(size::face_size(s, &uv::domain(s), &rules.outside()))
-        })
+        })?
         .into_iter()
         .collect::<Result<_>>()?;
     let (sizes, size_at) = match purpose {
@@ -1297,12 +1353,13 @@ pub(crate) fn prepare(
     // nodes in the plan; one that bounds no face is named in the stats on its own.
     let mut unsampled_edges: Vec<crate::RefusedEdge> = Vec::new();
     let mut nodes: Vec<edges::Nodes> = Vec::with_capacity(jobs.len());
-    for (ei, r) in crate::par::map(
+    for (ei, r) in plan_batch(
+        stop,
         "edge nodes",
         &jobs,
         solved >= PARALLEL_CURVES || jobs.len() >= PARALLEL_EDGES,
         |(e, h)| edges::sample_edge_sized(b, *e, &rules, *h, size_at, matches!(purpose, Purpose::Display)),
-    )
+    )?
     .into_iter()
     .enumerate()
     {
@@ -1370,7 +1427,8 @@ pub(crate) fn prepare(
     };
     let skip: Vec<bool> = why.iter().map(Option::is_some).collect();
     let mut boundaries: Vec<Boundary> = Vec::with_capacity(faces.len());
-    for (fi, r) in crate::par::map(
+    for (fi, r) in plan_batch(
+        stop,
         "face boundaries",
         &indexed,
         curved >= PARALLEL_FACES,
@@ -1380,7 +1438,7 @@ pub(crate) fn prepare(
             }
             face_boundary(fi, &nodes)
         },
-    )
+    )?
     .into_iter()
     .enumerate()
     {

@@ -81,7 +81,7 @@ fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: 
     let text = Sha256::digest(text.as_bytes());
     let saved = mode.saved.map(super::outline);
     // The optional metadata fits the existing format. Re-read imports cached before tasks were indexed.
-    let what = serde_json::json!([
+    let mut what = serde_json::json!([
         MAGIC.as_slice(),
         "step_tasks",
         identity,
@@ -93,6 +93,9 @@ fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: 
         mode.read.complex_unit_factors,
         saved
     ]);
+    if let (true, Some(what)) = (super::defers_stated_figures(), what.as_array_mut()) {
+        what.push("background stated figures".into());
+    }
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 

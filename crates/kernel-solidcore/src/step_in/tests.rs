@@ -2693,7 +2693,7 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     // The second item is not in the file.
     let jobs: Vec<_> = [solid, 999_999_999, solid, solid]
         .into_iter()
-        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
+        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, share_read: false })
         .collect();
     let serial = parallel::bodies(&ex, &jobs, 1);
     let threaded = parallel::bodies(&ex, &jobs, 4);
@@ -5827,6 +5827,33 @@ fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
     assert!(err.to_string().contains("cancelled"), "{err}");
     let imported = step_import_shared(&text).unwrap();
     assert_eq!(imported.bodies.len(), MAX_WINDOW * 2 + 3);
+}
+
+#[test]
+fn conversion_progress_counts_copies_in_the_same_units_as_the_plan() {
+    #[derive(Default)]
+    struct Positions(std::sync::Mutex<Vec<(usize, usize)>>);
+    impl crate::watch::Watch for Positions {
+        fn cancelled(&self) -> bool {
+            false
+        }
+
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            if stage == "converting" {
+                self.0.lock().unwrap().push((done, total));
+            }
+        }
+    }
+    let watch = Arc::new(Positions::default());
+    let text = instanced_assembly(12);
+    let assembly = crate::watch::watching(watch.clone(), || step_import_with_workers(&text, 2)).unwrap();
+    let n = assembly.bodies.len();
+    let updates = watch.0.lock().unwrap();
+    assert_eq!(n, 12);
+    assert_eq!(updates.first(), Some(&(0, n)));
+    assert_eq!(updates.last(), Some(&(n, n)));
+    assert!(updates.iter().any(|&(d, t)| d > 1 && d < t && t == n));
+    assert!(updates.windows(2).all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 == n));
 }
 
 /// A part placed many times is oriented (meshed whole) once, not once per instance (#2814:
@@ -13808,6 +13835,20 @@ fn stated_issues(text: &str) -> Vec<String> {
     let warned: Vec<&String> = imp.warnings.iter().filter(|w| about(w)).collect();
     assert_eq!(warned, issues.iter().collect::<Vec<_>>(), "the import's warnings say each once");
     issues
+}
+
+#[test]
+fn a_background_check_keeps_the_same_declared_volume_warning_as_a_direct_read() {
+    let text = stating(WASHER, &volume_and_centre(13, 1000.0, [0.0, 0.0, 1.5]));
+    let expected = stated_issues(&text);
+    assert!(!expected.is_empty());
+    let mut read = LiveReading::with_selection_mode(&text, 2, false, None, None, None).unwrap();
+    read.heal = false;
+    let imp = read.finish_with_figures(None, true).unwrap();
+    assert!(!imp.report.checks.is_empty());
+    let settled = imp.report.settled().unwrap();
+    let notes = settled.issues.iter().filter(|i| i.kind == IssueKind::File && i.detail.contains("the file states")).map(|i| i.detail.clone());
+    assert_eq!(notes.collect::<Vec<_>>(), expected);
 }
 
 /// A part whose body measures what its file states imports with no warning about it; one whose

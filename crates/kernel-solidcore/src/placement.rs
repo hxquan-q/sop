@@ -94,16 +94,14 @@ impl Rigid {
         if bb.is_empty() || !lo.into_iter().chain(hi).all(f64::is_finite) {
             return None;
         }
-        let mut out_min = self.translation;
-        let mut out_max = self.translation;
-        for i in 0..3 {
-            for j in 0..3 {
-                let a = self.rotation[i][j] * lo[j];
-                let b = self.rotation[i][j] * hi[j];
-                out_min[i] += a.min(b);
-                out_max[i] += a.max(b);
-            }
-        }
+        // Match point()'s operation order. Adding the translation first can round an
+        // extremum inward when a large world offset nearly cancels the rotation.
+        let extreme = |i: usize, upper: bool| {
+            let corner = [0, 1, 2].map(|j| if (self.rotation[i][j] >= 0.0) == upper { hi[j] } else { lo[j] });
+            self.point(corner)[i]
+        };
+        let out_min = [0, 1, 2].map(|i| extreme(i, false));
+        let out_max = [0, 1, 2].map(|i| extreme(i, true));
         if !out_min.into_iter().chain(out_max).all(f64::is_finite) {
             return None;
         }

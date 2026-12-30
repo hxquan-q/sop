@@ -27,6 +27,7 @@ pub struct Progress {
     work_stage: std::sync::Mutex<&'static str>,
     work_done: AtomicUsize,
     work_total: AtomicUsize,
+    prepared: std::sync::Mutex<Option<(usize, usize)>>,
     /// The item a command works through one at a time (the linked design Update Links reads
     /// again): its name, its place and how many there are ([`item`]).
     item: std::sync::Mutex<Option<(String, usize, usize)>>,
@@ -63,6 +64,7 @@ impl Default for Progress {
             work_stage: std::sync::Mutex::new(""),
             work_done: AtomicUsize::new(0),
             work_total: AtomicUsize::new(0),
+            prepared: std::sync::Mutex::new(None),
             item: std::sync::Mutex::new(None),
             importer: std::sync::Mutex::new(None),
             importer_since: std::sync::Mutex::new(None),
@@ -118,6 +120,12 @@ impl Progress {
         let stage = self.work_stage.lock().map(|s| *s).unwrap_or("");
         (total > 0 && !stage.is_empty()).then(|| (stage, self.work_done.load(Ordering::Relaxed).min(total), total))
     }
+    /// Distinct STEP parts prepared on the parallel queue, independent of placement count.
+    pub fn prepared_parts(&self) -> Option<(usize, usize)> {
+        let ("converting", ..) = self.work()? else { return None };
+        *self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A running importer's name and preparation flag, if it is in the importer worker.
     pub fn importer(&self) -> Option<(String, bool)> {
         self.importer.lock().ok().and_then(|stage| stage.clone())
@@ -172,6 +180,18 @@ impl solidcraft_kernel::watch::Watch for KernelWatch {
         matches!(self.0.state.compare_exchange(RUNNING, COMMITTING, Ordering::Relaxed, Ordering::Relaxed), Ok(_) | Err(COMMITTING))
     }
     fn progress(&self, stage: &'static str, done: usize, total: usize) {
+        if stage == "step_parts" {
+            // The queue drops its lock before notifying the watch. Workers can arrive out of order.
+            if let Ok(mut slot) = self.0.prepared.lock()
+                && slot.is_none_or(|(last, count)| total != count || done > last)
+            {
+                *slot = Some((done, total));
+            }
+            return;
+        }
+        if stage == "converting" && done == 0 {
+            *self.0.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
         if let Ok(mut s) = self.0.work_stage.lock() {
             *s = stage;
         }
@@ -427,9 +447,13 @@ mod tests {
             let e = begin(3);
             let _ = e.step(0);
             solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "converting", 0, 1);
+            solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "step_parts", 4, 8);
+            solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "step_parts", 3, 8);
+            assert_eq!(p.prepared_parts(), Some((4, 8)));
             assert_eq!(p.work(), Some(("converting", 0, 1)));
             let _ = e.step(1);
             assert_eq!(p.work(), None, "the conversion was the last feature's");
+            assert_eq!(p.prepared_parts(), None);
             assert_eq!(p.features(), (1, 3));
         });
     }

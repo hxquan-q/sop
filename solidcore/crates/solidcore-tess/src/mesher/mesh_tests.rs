@@ -728,6 +728,26 @@ fn a_thin_rim_keeps_its_points_from_round_to_round() {
     assert_closed(&plan.welded().expect("welded").0, "tube");
 }
 
+#[test]
+fn a_discarded_view_cannot_publish_a_partial_display_plan() {
+    let token = solidcore::kernel::CancelToken::new();
+    let mut calls = std::sync::atomic::AtomicUsize::new(0);
+    let batch = super::plan_batch(Some(&token), "view", &[0, 1, 2], false, |i| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        token.cancel();
+        Ok(*i)
+    });
+    assert!(batch.is_err());
+    assert_eq!(*calls.get_mut(), 1);
+    let body = record(&make_cylinder([0.0; 3], 1.0, 3.0).expect("cylinder"));
+    let t = crate::MeshTolerance::display(0.01);
+    assert!(crate::plan_refinement(&body, &t, 4.0, None, Some(&token)).is_err());
+    let next = solidcore::kernel::CancelToken::new();
+    let (plan, _) = crate::plan_refinement(&body, &t, 4.0, None, Some(&next)).expect("next view");
+    let (direct, _) = crate::plan(&body, &t, 4.0).expect("direct");
+    assert_eq!(plan.evaluate().0.triangles, direct.evaluate().0.triangles);
+}
+
 /// The axial span is shorter than the imported vertex tolerance. Both circular
 /// rims are real boundaries and the cylinder has finite volume.
 #[test]
@@ -739,7 +759,7 @@ fn a_short_cylinder_keeps_both_rims_when_its_vertices_have_a_larger_tolerance() 
     }
     let wall = body.faces.iter().position(|f| matches!(f.surface, brep::Surface::Cylinder { .. })).expect("cylinder wall");
     let middle = body.faces[wall].domain.map(|[lo, hi]| lo.midpoint(hi));
-    let prepared = super::prepare(&body, 0.01, None, None, Purpose::Display, &[]).expect("cylinder boundaries");
+    let prepared = super::prepare(&body, 0.01, None, None, Purpose::Display, &[], None).expect("cylinder boundaries");
     // The cylinder's NURBS runs from one rim to the other along v, even within the boundary's pole tolerance.
     assert!(!prepared.evals[wall].pole(middle, 1, prepared.boundaries[wall].reach), "the axial generator has two distinct ends");
     let (plan, _) = meshed(&body, &MeshSpec::chord(0.01), 2.0, None);

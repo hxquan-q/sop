@@ -4236,6 +4236,10 @@ impl Body {
         if let Some(b) = *src_slot {
             return Ok(b);
         }
+        // Another placement might have waited for the previous attempt at this template.
+        if crate::watch::explicitly_stopped() {
+            return Err(KernelError::Stopped("placement bounds cancelled".into()));
+        }
         let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
             brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
         } else {
@@ -4593,6 +4597,9 @@ impl Body {
     /// data once: for a plan made to be drawn at once (a finer refinement).
     pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         self.plan_is_solidcores()?;
+        if self.display_of.is_none() && solidcraft_smlib::stop::current().is_some() {
+            return self.display_refinement(t, None);
+        }
         let made = self.made_plan(t)?;
         let mesh = self.mesh_of_made(&made)?;
         Ok((MadePlan::into_data(made), mesh))
@@ -4607,10 +4614,24 @@ impl Body {
         finer: &MeshTolerance,
         within: &Aabb3,
     ) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.display_refinement(t, Some((finer, within)))
+    }
+
+    /// A disposable view can stop between faces. Never install its partial plan in the
+    /// shared reference cache, which may be needed by other views or a checked import.
+    fn display_refinement(
+        &self,
+        t: &MeshTolerance,
+        region: Option<(&MeshTolerance, &Aabb3)>,
+    ) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         self.has_a_plan()?;
+        let stop = solidcraft_smlib::stop::token();
         let made = crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || {
-            planned(|| solidcore_tess::plan_finer_in(&self.record, t, self.size(), finer, within))
+            planned(|| solidcore_tess::plan_refinement(&self.record, t, self.size(), region, stop.as_ref()))
         });
+        if stop.is_some_and(|token| token.is_explicitly_cancelled()) {
+            return Err(KernelError::Stopped("display refinement cancelled".into()));
+        }
         let made = std::sync::Arc::new(MadePlan::new(made?));
         let mesh = self.mesh_of_made(&made)?;
         Ok((MadePlan::into_data(made), mesh))
@@ -6730,21 +6751,24 @@ impl Body {
     /// no extremum solved), worked out once and kept with the body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
     /// exact box can take minutes on a large imported spline body (#7961: 229 s on a ball
     /// screw), all of it on the first pick. A body with no kernel form of its own takes the
-    /// exact box as before, and so do a body another kernel holds (its kernel gives the box
-    /// without an export, which would fail for good where the kernel cannot export) and a rigidly
-    /// placed copy (its template's box is measured once for every copy, where a loose box would
-    /// make each copy's own record). A loose box that fails (a cancellation) is not kept: the
+    /// exact box as before, and so does a body another kernel holds (its kernel gives the box
+    /// without an export). A rigidly placed copy can use the enclosing box of the moved
+    /// template, even for an arbitrary rotation. A loose box that fails (a cancellation) is not kept: the
     /// next ray tries again, and this one gets `None`, which culls nothing. `None` when no box is
     /// available.
     pub(crate) fn ray_box(&self) -> Option<Aabb3> {
         if let Some(bb) = self.cached_bounds() {
             return Some(bb);
         }
-        if self.is_mesh() || self.has_cached_bounds() || self.held_body().is_some() || self.record.lazy().is_some() {
+        if self.is_mesh() || self.has_cached_bounds() || self.held_body().is_some() {
             return self.exact_bounds().ok();
         }
         if let Some(bb) = self.ray_kept.bounds.get() {
             return Some(*bb);
+        }
+        if self.record.lazy().is_some() {
+            let (bb, _) = self.conservative_bounds().ok()?;
+            return Some(*self.ray_kept.bounds.get_or_init(|| bb));
         }
         match self.ops_body() {
             Some(form) => {
@@ -6786,7 +6810,9 @@ impl Body {
                 let edges = self.topology().edge_count();
                 return (0..edges).filter_map(|e| self.edge_tolerance(e)).fold(self.tolerance(), f64::max);
             }
-            let rec = self.record();
+            // A rigid placement preserves every edge tolerance. Moving all the records
+            // here would materialize even the parts discarded by the ray's box test.
+            let rec = self.record.lazy().map_or_else(|| self.record(), |m| m.source().as_ref());
             rec.edges.iter().map(|e| e.tolerance).fold(rec.tolerance, f64::max)
         })
     }
@@ -6856,14 +6882,17 @@ impl Body {
         if let Some(given) = self.held_fire_rays(&unit) {
             return given;
         }
+        let made = solidcraft_profile::span("kernel", "ray.form");
         let form = match self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into())) {
             Ok(form) => form,
             Err(e) => return unit.into_iter().map(|ray| ray.and_then(|_| Err(e.clone()))).collect(),
         };
         let (ops, order) = &*form;
+        drop(made);
         let at = |(o, d): &(Vec3, Vec3)| ([o.x, o.y, o.z], [d.x, d.y, d.z]);
         let valid: Vec<([f64; 3], [f64; 3])> = unit.iter().filter_map(|ray| ray.as_ref().ok().map(at)).collect();
-        let fired = ops.fire_rays(order, &valid).unwrap_or_else(|e| valid.iter().map(|_| Err(e.clone())).collect());
+        let fired = solidcraft_profile::scope("kernel", "ray.crossing", || ops.fire_rays(order, &valid))
+            .unwrap_or_else(|e| valid.iter().map(|_| Err(e.clone())).collect());
         let mut fired = fired.into_iter();
         let mut faces: Option<std::sync::Arc<(crate::blend::Faces, f64)>> = None;
         unit.into_iter()
@@ -6871,6 +6900,7 @@ impl Body {
                 let (origin, d) = ray?;
                 let hit = fired.next().unwrap_or(Ok(None)).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
                 let Some(hit) = hit else { return Ok(None) };
+                let _normal = solidcraft_profile::span("kernel", "ray.normal");
                 if faces.is_none() {
                     faces = Some(self.ray_faces()?);
                 }

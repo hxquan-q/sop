@@ -105,6 +105,58 @@ const METADATA_KNOWN: &[&str] = &[
     "virtual",
 ];
 
+static DEFER_FIGURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// In a read-only desktop process, let the part checks also verify the figures stated
+/// by the file. A stored import must still wait for both results.
+pub fn set_defers_stated_figures(on: bool) {
+    DEFER_FIGURES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn defers_stated_figures() -> bool {
+    DEFER_FIGURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct StatedCheck {
+    ex: Arc<Exchange>,
+    figures: Vec<solidcore_step::validation::Stated>,
+    parts: Vec<solidcore_step::validation::Part>,
+    shown: Vec<(usize, Body, bool)>,
+}
+
+impl StatedCheck {
+    fn notes(&self) -> Vec<String> {
+        use solidcore_step::validation::{Measured, check};
+        let _span = solidcraft_profile::span("import", "step.check_figures");
+        let masses = crate::measure_mass_many(&self.shown.iter().map(|(_, b, _)| b).collect::<Vec<_>>());
+        let measured = self
+            .shown
+            .iter()
+            .zip(masses)
+            .filter_map(|((k, b, closed), m)| {
+                let m = m.ok()?;
+                let centroid = [m.centroid.x, m.centroid.y, m.centroid.z];
+                Some((*k, Measured { volume: m.volume, area: m.area, shells: b.shell_count(), centroid, closed: *closed }))
+            })
+            .collect();
+        check(&self.ex, &self.figures, &self.parts, &measured)
+    }
+
+    fn issues(&self) -> Vec<ImportIssue> {
+        let mut counts = BTreeMap::new();
+        for note in self.notes() {
+            *counts.entry(note).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(note, times)| {
+                let detail = if times > 1 { format!("{note} (×{times})") } else { note };
+                ImportIssue { kind: IssueKind::File, item: None, part: String::new(), paths: Vec::new(), faces: 0, times, detail }
+            })
+            .collect()
+    }
+}
+
 /// Result of [`step_import`] (kernel-api's, over this adapter's body and its check of the parts).
 pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChecks>;
 
@@ -533,7 +585,7 @@ fn alone(workers: usize, solid_items: usize) -> bool {
 }
 
 impl Reader {
-    /// The file's one solid, with workers to spare for its own read ([`parallel::Job::alone`]).
+    /// The file's one solid, with workers to spare for its own read ([`parallel::Job::share_read`]).
     fn alone(&self) -> bool {
         alone(self.workers, self.solid_items)
     }
@@ -606,19 +658,15 @@ impl Reader {
         }
     }
 
-    /// Report progress; true once the import is cancelled (the walk then unwinds).
+    /// True once the import is cancelled (the walk then unwinds).
     fn stop(&mut self) -> bool {
         if self.cancelled {
             return true;
         }
-        if let Some(w) = &self.watch {
-            if w.cancelled() {
-                self.cancelled = true;
-                return true;
-            }
-            w.progress("converting", self.converted.min(self.solid_items), self.solid_items);
+        if self.watch.as_ref().is_some_and(|w| w.cancelled()) {
+            self.cancelled = true;
         }
-        false
+        self.cancelled
     }
 
     /// `item`'s part is not in the design: the kernel refuses its B-rep, for `why`.
@@ -1764,6 +1812,10 @@ impl Reader {
         if self.converted >= self.plan.len() && !self.plan_fallbacks() {
             return false;
         }
+        // The plan counts placements, including copies. The number of source solids does not.
+        if let Some(w) = &self.watch {
+            w.progress("converting", self.converted, self.plan.len());
+        }
         if self.stop() {
             return false;
         }
@@ -1803,7 +1855,7 @@ impl Reader {
                 }
             };
             sources.push((i, item, placement, Some(jobs.len())));
-            jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() });
+            jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), share_read: self.alone() });
         }
         // A persistent queue can supply each result just as it is published. Without one,
         // prepare this window together so its independent parts still share the workers.
@@ -1840,7 +1892,7 @@ impl Reader {
                     };
                     parallel::prepare(
                         &ex,
-                        &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() },
+                        &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), share_read: self.alone() },
                     )
                 }
             };
@@ -1978,6 +2030,19 @@ impl Reader {
                     }
                 }
             }
+            if let Some(w) = &self.watch
+                && i + 1 < last
+            {
+                w.progress("converting", i + 1, self.plan.len());
+                if self.stop() {
+                    return false;
+                }
+            }
+        }
+        if last == self.plan.len()
+            && let Some(w) = &self.watch
+        {
+            w.progress("converting", last, last);
         }
         true
     }
@@ -2232,14 +2297,14 @@ impl Reader {
     /// bodies a figure covers are measured, each taken back into its part's coordinates by the
     /// inverse of the place's world placement (so a placement that scales is undone too). A
     /// file cut short at [`MAX_BODIES`] is not checked: its parts may be missing bodies unsaid.
-    fn check_stated(&mut self) {
-        use solidcore_step::validation::{Measured, Part, PartItem, check, covered};
+    fn check_stated(&mut self, defer: bool) -> Option<StatedCheck> {
+        use solidcore_step::validation::{Part, PartItem, covered};
         if self.stated.is_empty() {
-            return;
+            return None;
         }
         if self.bodies_cut {
             self.warn("the volume, area and centre the file states for its parts were not checked: not all of its bodies were read");
-            return;
+            return None;
         }
         let mut worlds: HashMap<u64, M4> = HashMap::new();
         let parts: Vec<Part> = self
@@ -2268,39 +2333,23 @@ impl Reader {
             }
         }
         let wanted = covered(&self.stated, &parts);
-        let back: Vec<(usize, Option<Body>)> = wanted
+        let shown = wanted
             .iter()
             .filter_map(|k| Some((*k, self.bodies.get(*k)?)))
-            .map(|(k, b)| {
+            .filter_map(|(k, b)| {
                 let world = world_of.get(&k).copied().unwrap_or(IDENTITY);
-                let own = if world == IDENTITY { Some(b.body.clone()) } else { crate::transform_matrix(&b.body, placement_inverse(&world)).ok() };
-                (k, own)
+                let own = if world == IDENTITY { b.body.clone() } else { crate::transform_matrix(&b.body, placement_inverse(&world)).ok()? };
+                Some((k, own, b.closed))
             })
             .collect();
-        let shown: Vec<(usize, &Body)> = back.iter().filter_map(|(k, b)| Some((*k, b.as_ref()?))).collect();
-        let masses = crate::measure_mass_many(&shown.iter().map(|(_, b)| *b).collect::<Vec<_>>());
-        let measured: BTreeMap<usize, Measured> = shown
-            .iter()
-            .zip(masses)
-            .filter_map(|((k, b), m)| {
-                let m = m.ok()?;
-                let closed = self.bodies.get(*k).is_some_and(|i| i.closed);
-                Some((
-                    *k,
-                    Measured {
-                        volume: m.volume,
-                        area: m.area,
-                        shells: b.shell_count(),
-                        centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
-                        closed,
-                    },
-                ))
-            })
-            .collect();
-        let notes = check(&self.ex, &self.stated, &parts, &measured);
-        for note in notes {
+        let job = StatedCheck { ex: self.ex.clone(), figures: std::mem::take(&mut self.stated), parts, shown };
+        if defer {
+            return Some(job);
+        }
+        for note in job.notes() {
             self.warn(note);
         }
+        None
     }
 
     /// Placement of a child occurrence in its parent.
@@ -3289,7 +3338,11 @@ impl LiveReading {
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// started (under `over` too, when given): `ImportReport::checks`.
-    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
+    fn finish_checking(self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
+        self.finish_with_figures(over, defers_stated_figures())
+    }
+
+    fn finish_with_figures(mut self, over: Option<solidcraft_smlib::stop::Stop>, background: bool) -> Result<StepImport> {
         // Explicit frame-by-frame reads keep their original step size. A desktop caller
         // finishing the whole read can start independent parts across the next window boundary.
         #[cfg(not(target_arch = "wasm32"))]
@@ -3318,7 +3371,8 @@ impl LiveReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
-        rd.check_stated();
+        let background = background && !self.single && !self.heal && !self.defer && !rd.check_jobs.is_empty();
+        let figures = rd.check_stated(background);
         rd.note_shapes();
         let representations = rd.representations(self.body_index.is_some());
         // A product whose only solid failed stays, so the tree still says where that solid was.
@@ -3378,6 +3432,8 @@ impl LiveReading {
                 return Err(crate::watch::cancelled_error("STEP import"));
             }
             checks
+        } else if figures.is_some() {
+            checks::ImportChecks::start_with_figures(jobs, heals, rd.workers, over, figures)
         } else {
             checks::ImportChecks::start(jobs, heals, rd.workers, over)
         };

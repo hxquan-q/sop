@@ -410,11 +410,12 @@ fn run(
     workers: usize,
     scope: Option<Arc<crate::validation::Scope>>,
     over: Option<solidcraft_smlib::stop::Stop>,
+    figures: Option<&super::StatedCheck>,
 ) {
     let own = shared.stop.clone();
     // A test that holds the runs open ([`ImportChecks::hold_open_for_tests`]) lets this one end.
     drop(HOLD_OPEN.read().unwrap_or_else(PoisonError::into_inner));
-    shared.begin(ImportCheckStage::Checking, jobs.len());
+    shared.begin(ImportCheckStage::Checking, jobs.len() + usize::from(figures.is_some()));
     // Whatever happens here, a waiter is woken: a panic outside the per-check guard ends the run
     // as stopped (its list incomplete) instead of leaving `wait` blocked.
     let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -432,6 +433,27 @@ fn run(
                         .collect::<Vec<_>>()
                     };
                     let ahead = Ahead::default();
+                    if let Some(figures) = figures {
+                        // Only a read keeping its original bodies can check these figures in
+                        // parallel. The cache waits on this same run for both sets of issues.
+                        let (mut outcomes, mut found) = (Vec::new(), None);
+                        crate::par::join_beside(
+                            || outcomes = checked(),
+                            || {
+                                found = Some(figures.issues());
+                                shared.item_finished();
+                            },
+                        );
+                        let Some(mut issues) = found.filter(|_| !crate::watch::stopped()) else {
+                            return Settled { issues: Arc::default(), stopped: true, heals: None };
+                        };
+                        let mut result = settle(jobs, outcomes, heals, workers, Some(shared), &ahead);
+                        if !issues.is_empty() && !result.stopped {
+                            issues.extend(result.issues.iter().cloned());
+                            result.issues = Arc::new(issues);
+                        }
+                        return result;
+                    }
                     let outcomes = match heal_beside(jobs, heals, workers) {
                         Some(part) => {
                             let mut outcomes = Vec::new();
@@ -932,12 +954,22 @@ impl ImportChecks {
     /// between frames ([`Self::run_deferred`]); with no threads otherwise (a browser worker, or
     /// none can start), they run here before this returns.
     pub(super) fn start(jobs: Vec<Job>, heals: Heals, workers: usize, over: Option<solidcraft_smlib::stop::Stop>) -> ImportChecks {
+        Self::start_with_figures(jobs, heals, workers, over, None)
+    }
+
+    pub(super) fn start_with_figures(
+        jobs: Vec<Job>,
+        heals: Heals,
+        workers: usize,
+        over: Option<solidcraft_smlib::stop::Stop>,
+        figures: Option<super::StatedCheck>,
+    ) -> ImportChecks {
         if jobs.is_empty() {
             return ImportChecks::default();
         }
         let (checks, shared) = ImportChecks::shared(None);
         // Before the worker starts: the operations panel shows the check from the first frame.
-        shared.begin(ImportCheckStage::Checking, jobs.len());
+        shared.begin(ImportCheckStage::Checking, jobs.len() + usize::from(figures.is_some()));
         let scope = crate::validation::current();
         if defers() {
             let forms = held_forms(&jobs);
@@ -949,14 +981,15 @@ impl ImportChecks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let input = Arc::new((jobs, heals));
+            let input = Arc::new((jobs, heals, figures));
             let (input_t, shared_t, scope_t, over_t) = (input.clone(), shared.clone(), scope.clone(), over.clone());
-            if crate::par::kernel_thread("step-checks").spawn(move || run(&shared_t, &input_t.0, &input_t.1, workers, scope_t, over_t)).is_err() {
-                run(&shared, &input.0, &input.1, workers, scope, over);
+            let check = move || run(&shared_t, &input_t.0, &input_t.1, workers, scope_t, over_t, input_t.2.as_ref());
+            if crate::par::kernel_thread("step-checks").spawn(check).is_err() {
+                run(&shared, &input.0, &input.1, workers, scope, over, input.2.as_ref());
             }
         }
         #[cfg(target_arch = "wasm32")]
-        run(&shared, &jobs, &heals, workers, scope, over);
+        run(&shared, &jobs, &heals, workers, scope, over, figures.as_ref());
         checks
     }
 

@@ -1238,6 +1238,12 @@ impl Model {
 pub struct PendingChecks(Vec<(usize, Option<u64>, Arc<kernel::ImportReport>)>);
 
 impl PendingChecks {
+    /// A read-only viewer reopens a checked model. A cancelled check cannot publish one.
+    #[must_use]
+    pub fn settle_checked(self, saved: &mut SavedModel) -> bool {
+        self.0.iter().all(|(_, _, report)| report.checks.wait().is_some()) && self.settle(saved)
+    }
+
     /// No import's check is left to wait for.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()

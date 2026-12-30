@@ -5,7 +5,8 @@
 //! SMLib's, relayed as it holds them on the record's parameters; nothing here fits a curve.
 
 use solidcraft_geom::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use solidcore_ops::pcurve::{SURFACE_GAP_MARGIN, TrimFace, Trims};
 use solidcore_record::brep::{self as b, Curve2, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex};
@@ -16,7 +17,7 @@ pub struct SmlibTrims;
 
 impl Trims for SmlibTrims {
     fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
-        trims(face, false).map_err(|e| format!("SMLib pcurves: {e}"))
+        trims(face, false, None).map_err(|e| format!("SMLib pcurves: {e}"))
     }
 }
 
@@ -29,18 +30,128 @@ pub struct SmlibImportTrims;
 
 impl Trims for SmlibImportTrims {
     fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
-        trims(face, true).map_err(|e| format!("SMLib pcurves: {e}"))
+        trims(face, true, None).map_err(|e| format!("SMLib pcurves: {e}"))
+    }
+}
+
+/// One large STEP item's stated, fine and recovery reads can submit identical one-face sheets.
+/// Keep only their unadjusted curves. Every read still checks its own vertices' tolerances.
+#[derive(Default)]
+pub struct SharedImportTrims(Mutex<Sheets>);
+
+#[derive(Default)]
+struct Sheets {
+    records: HashMap<Vec<u64>, Vec<Dropped>>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct Dropped {
+    curve: Curve2,
+    interval: [f64; 2],
+    held: Option<f64>,
+}
+
+impl Trims for SharedImportTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+        let reuse = (!crate::stop::token().is_some_and(|t| t.counts_polls())).then_some(self);
+        trims(face, true, reuse).map_err(|e| format!("SMLib pcurves: {e}"))
+    }
+}
+
+impl Sheets {
+    // Compare the complete SMLib input bit for bit, including the order of bare uses.
+    fn key(arrays: &crate::import::Arrays, face: &TrimFace<'_>) -> Option<Vec<u64>> {
+        let words = arrays.ints.values().map(Vec::len).sum::<usize>() + arrays.reals.values().map(Vec::len).sum::<usize>();
+        if words > 32768 || face.edges.len() > 1024 {
+            return None;
+        }
+        let mut data = Vec::with_capacity(words + 2 * (arrays.ints.len() + arrays.reals.len()) + 16);
+        data.extend([work_limit(face), u64::from(arrays.preserve_thread_cylinders), arrays.backward.len() as u64]);
+        data.extend(arrays.backward.iter().copied().map(u64::from));
+        data.push(arrays.ints.len() as u64);
+        for (&id, entries) in &arrays.ints {
+            data.extend([id as u64, entries.len() as u64]);
+            data.extend(entries.iter().map(|&i| i as u64));
+        }
+        data.push(arrays.reals.len() as u64);
+        for (&id, entries) in &arrays.reals {
+            data.extend([id as u64, entries.len() as u64]);
+            data.extend(entries.iter().map(|x| x.to_bits()));
+        }
+        for uses in &face.loops {
+            data.push(uses.len() as u64);
+            data.extend(uses.iter().map(|u| (u64::from(u.edge) << 2) | (u64::from(u.forward) << 1) | u64::from(u.pcurve.is_none())));
+        }
+        Some(data)
+    }
+
+    fn insert(&mut self, key: Vec<u64>, made: &[Dropped]) {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        if self.records.len() >= 8192 || self.bytes >= LIMIT {
+            return;
+        }
+        let mut size = key.capacity() * size_of::<u64>() + std::mem::size_of_val(made);
+        for pc in made {
+            size += size_of::<f64>()
+                * match &pc.curve {
+                    Curve2::Spline { knots, points } => knots.len() + 2 * points.len(),
+                    Curve2::RationalSpline { knots, homogeneous } => knots.len() + 3 * homogeneous.len(),
+                };
+        }
+        if size <= LIMIT - self.bytes
+            && let std::collections::hash_map::Entry::Vacant(place) = self.records.entry(key)
+        {
+            place.insert(made.to_vec());
+            self.bytes += size;
+        }
     }
 }
 
 /// `sampled`: raise the trims' edges by upstream's sampled distance, as a file import asks
 /// ([`SmlibImportTrims`]); else by #18166's proved one ([`SmlibTrims`]).
-fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String> {
+fn trims(face: &TrimFace<'_>, sampled: bool, reuse: Option<&SharedImportTrims>) -> Result<Vec<Vec<Curve2>>, String> {
     let (record, bare) = sheet(face)?;
-    let mut arrays = crate::import::arrays_with_bare_uses(&record, &bare).map_err(|e| e.to_string())?;
+    let arrays = crate::import::arrays_with_bare_uses(&record, &bare).map_err(|e| e.to_string())?;
+    let saved = reuse.and_then(|cache| Sheets::key(&arrays, face).map(|key| (cache, key)));
+    let hit = saved.as_ref().and_then(|(cache, key)| cache.0.lock().ok()?.records.get(key).cloned());
+    let made = match hit {
+        Some(made) => made,
+        None => {
+            let made = drop_edges(face, sampled, &bare, arrays)?;
+            if let Some((cache, key)) = saved
+                && let Ok(mut sheets) = cache.0.lock()
+            {
+                sheets.insert(key, &made);
+            }
+            made
+        }
+    };
+    let mut made = made.into_iter();
+    face.loops
+        .iter()
+        .map(|uses| {
+            uses.iter()
+                .map(|u| {
+                    let ours = face.edges.get(u.edge as usize).ok_or("edge reference")?;
+                    let pc = made.next().ok_or("a use SMLib did not keep")?;
+                    let reach = ours.vertices.map(|v| face.vertex_tolerances.get(v as usize).copied().unwrap_or(0.0));
+                    on_our_interval(pc.curve, ours, pc.interval, pc.held.unwrap_or(ours.tolerance).max(ours.tolerance), reach)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn drop_edges(
+    face: &TrimFace<'_>,
+    sampled: bool,
+    bare: &HashSet<(u32, u32, u32)>,
+    mut arrays: crate::import::Arrays,
+) -> Result<Vec<Dropped>, String> {
     let import = |a: &crate::import::Arrays| crate::Brep::from_arrays(a).map_err(|e| e.to_string());
     let mut body = import(&arrays)?;
-    if cover_gaps(&body, face, &bare, &mut arrays)? {
+    if cover_gaps(&body, face, bare, &mut arrays)? {
         body = import(&arrays)?;
     }
     // SMLib's trims are made by dropping each edge onto the surface, and an edge that lies farther
@@ -75,22 +186,14 @@ fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String>
     let reversed = made_uses.iter().find(|m| m.edge as usize == at).ok_or("a use SMLib did not keep")?.forward != once.forward;
     // Each edge's tolerance as SMLib held it (raised where it lies off the surface).
     let held = arrays.reals.get(&crate::flat::EDGE_TOLERANCE).ok_or("edge tolerances")?;
-    let mut result = Vec::with_capacity(face.loops.len());
-    for l in &face.loops {
-        let mut pcs = Vec::with_capacity(l.len());
-        for u in l {
-            let e = edge_of(u.edge)?;
-            let edge = out.edges.get(e).ok_or("an edge SMLib lost")?;
-            let ours = face.edges.get(u.edge as usize).ok_or("edge reference")?;
-            let found = made_uses.iter().find(|m| m.edge as usize == e && m.forward == (u.forward != reversed));
-            let pc = found.ok_or("a use SMLib did not keep")?.pcurve.clone();
-            let tolerance = held.get(u.edge as usize).copied().unwrap_or(ours.tolerance).max(ours.tolerance);
-            // How far each end may move: within its vertex's tolerance where the caller covers the
-            // gap ([`TrimFace::vertex_tolerances`]), else within the edge's.
-            let reach = ours.vertices.map(|v| face.vertex_tolerances.get(v as usize).copied().unwrap_or(0.0));
-            pcs.push(on_our_interval(pc.into_inner(), ours, edge.interval, tolerance, reach)?);
-        }
-        result.push(pcs);
+    let mut result = Vec::with_capacity(made_uses.len());
+    for u in face.loops.iter().flatten() {
+        let e = edge_of(u.edge)?;
+        let edge = out.edges.get(e).ok_or("an edge SMLib lost")?;
+        let found = made_uses.iter().find(|m| m.edge as usize == e && m.forward == (u.forward != reversed));
+        let pc = found.ok_or("a use SMLib did not keep")?.pcurve.clone();
+        let tolerance = held.get(u.edge as usize).copied();
+        result.push(Dropped { curve: pc.into_inner(), interval: edge.interval, held: tolerance });
     }
     Ok(result)
 }
