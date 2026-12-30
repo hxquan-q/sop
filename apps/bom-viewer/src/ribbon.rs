@@ -16,6 +16,20 @@ type OpenMenu = Option<Id>;
 pub struct State {
     tab: usize,
     open: OpenMenu,
+    pub(crate) menu_bounds: Option<Rect>,
+}
+
+impl State {
+    pub(crate) fn menu_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub(crate) fn dismiss(&mut self, ctx: &egui::Context) {
+        self.menu_bounds = None;
+        if let Some(id) = self.open.take() {
+            Menu::dismiss(ctx, id);
+        }
+    }
 }
 
 struct Command {
@@ -81,70 +95,42 @@ impl Command {
 }
 
 fn whole_enabled(viewer: &Viewer) -> bool {
-    !viewer.panel.counting() && !viewer.panel.editing() && !viewer.focus.choosing() && (viewer.panel.has_selection() || viewer.focus.has_hidden())
+    !viewer.editing() && (viewer.panel.has_selection() || viewer.focus.has_hidden() || viewer.focus.counts().0 > 0)
 }
 
 fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
     let panel = &viewer.panel;
-    let idle = !viewer.editing();
+    let idle = !viewer.editing() && !app.is_loading_parts();
     let selected = panel.has_selection();
     let bom_selected = !panel.selected().is_empty();
     let auto = if selected { panel.automatic() } else { app.session.colored_components.is_some() };
     let style =
         |index: u8, label, tip, picture, icon| command(STYLES[usize::from(index)], label, tip, picture, icon).pressed(app.ui.visual_style == index);
     let others = |id, label, tip, picture, icon, show| {
-        let enabled = viewer.focus.mode != Mode::Assembly;
+        let enabled = idle && viewer.focus.mode != Mode::Assembly;
         command(id, label, tip, picture, icon).on_if(enabled).pressed(enabled && app.preferences.isolate_others == show)
     };
     let cut = |id, label, tip, axis: usize| {
         let along = app.session.section.first().is_some_and(|plane| [plane.normal.x, plane.normal.y, plane.normal.z][axis].abs() > 0.5);
-        command(id, label, tip, 17, "section").pressed(along)
+        command(id, label, tip, 17, "section").pressed(along).on_if(idle)
     };
     let ready = !app.viewport.picking_part();
     let one_part = ready && one_part(app);
-    let location = || Group {
-        name: "装配位置",
-        commands: vec![
-            tool("parts", "仅选件", "isolate").on_if(selected && idle).pressed(selected && viewer.focus.mode == Mode::Parts),
-            tool("assembly", "整机定位", "model").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Assembly),
-            tool("detail", "局部关系", "layers").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Detail),
-            tool("locator", "定位小窗", "focus").on_if(selected && idle).pressed(viewer.focus.local_inset(panel)),
-        ],
-    };
-    let material = || Group {
-        name: "物料",
-        commands: vec![
-            tool("count", "点选计数", "list").on_if(idle && ready),
-            tool("summaries", "物料标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
-            tool("note", "单件标注", "pin").on_if(one_part && idle),
-        ],
-    };
-    let output = || Group {
-        name: "输出",
-        commands: vec![
-            tool("view.save", "保存视图", "pin").on_if(idle && !app.is_loading_parts()),
-            tool("view.load", "载入视图", "folder-open").on_if(idle && !app.is_loading_parts()),
-            command("picture", "保存图片", "把当前图形保存为 PNG", 14, "image").on_if(idle && !viewer.saving_picture()),
-            command("clean", "只看图形", "只看图形 (F11)", 15, "maximize").on_if(idle),
-        ],
-    };
     if tab == 0 {
-        let free_orbit = app.preferences.navigation.free_orbit;
         vec![
             Group {
                 name: "视图",
                 commands: vec![
-                    command("view.fit", "适配", "缩放到全部可见零件", 1, "fit"),
+                    command("view.fit", "适配", "适配选件或整机 (F)", 1, "fit"),
                     command("view.isometric", "等轴测", "等轴测视图", 2, "design"),
                     command("view.front", "前视", "前视图", 3, "square"),
                     command("view.top", "俯视", "俯视图", 4, "square"),
                     command("view.right", "右视", "右视图", 5, "square"),
-                    tool("orbit.free", if free_orbit { "360°自由" } else { "水平转台" }, "orbit").pressed(free_orbit),
-                    tool("view.level", "摆正水平", "rotate-ccw"),
+                    command("normal", "正视此面", "正视所选面或零件 (N)", 3, "square").on_if(ready && !app.session.selection.is_empty()),
                 ],
             },
             Group {
-                name: "未选零件",
+                name: "显示方式",
                 commands: vec![
                     others("others.hidden", "隐藏", "不显示未选的零件", 10, "eye_off", IsolateShow::Hidden),
                     others("others.transparent", "半透明", "未选的零件半透明显示", 11, "eye", IsolateShow::Transparent),
@@ -153,58 +139,88 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                 ],
             },
             Group {
-                name: "剖切",
+                name: "拆解与剖切",
                 commands: vec![
+                    tool("explode", "拆解", "explode").pressed(viewer.explode_open).on_if(idle),
                     cut("section.x", "剖切 X", "垂直于 X 轴剖开可见零件", 0),
                     cut("section.y", "剖切 Y", "垂直于 Y 轴剖开可见零件", 1),
                     cut("section.z", "剖切 Z", "垂直于 Z 轴剖开可见零件", 2),
-                    command("section.clear", "取消剖切", "恢复完整零件", 22, "close").on_if(!app.session.section.is_empty()),
+                    command("section.clear", "取消剖切", "恢复完整零件", 22, "close").on_if(idle && !app.session.section.is_empty()),
                 ],
             },
             Group {
                 name: "检查",
                 commands: vec![
-                    command("inspect.measure", "测量", "测量距离、角度、面积和体积", 16, "measure"),
-                    command("occurrence.properties", "属性", "点选零件的外形尺寸、体积和面积", 21, "info").on_if(one_part),
+                    command("inspect.measure", "测量", "测量距离、角度、面积和体积 (M)", 16, "measure").pressed(measuring(app)).on_if(idle),
+                    command("occurrence.properties", "属性", "点选零件的外形尺寸、体积和面积", 21, "info").on_if(one_part && idle),
+                    Command { tip: "双击零件表面即时测量", ..tool("quick.measure", "即时快测", "measure") }
+                        .pressed(app.preferences.quick_measure)
+                        .on_if(idle),
                 ],
             },
             Group {
-                name: "组合查看",
+                name: "输出",
                 commands: vec![
-                    tool("box.select", "框选组合", "square")
-                        .on_if(idle && !app.is_loading_parts())
-                        .pressed(app.viewer_box_mode()),
-                    tool("view.locate", "定位选件", "focus").on_if(idle && ready && viewer.can_locate(app)).pressed(viewer.locating()),
-                    tool("view.return", "返回组合", "rotate-ccw").on_if(idle && viewer.locating()),
+                    command("picture", "保存图片", "保存纯净图片 (Ctrl+Shift+S)", 14, "image").on_if(idle && !viewer.saving_picture()),
+                    command("clean", "只看图形", "只看图形 (F11)", 15, "maximize").on_if(idle),
+                    tool("viewbook", "视图册", "layers").pressed(viewer.viewbook_open).on_if(idle),
                 ],
             },
-            location(),
-            output(),
         ]
     } else if tab == 1 {
         vec![
-            location(),
+            Group {
+                name: "装配位置",
+                commands: vec![
+                    tool("parts", "仅选件", "isolate").on_if(selected && idle).pressed(selected && viewer.focus.mode == Mode::Parts),
+                    tool("assembly", "整机定位", "model").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Assembly),
+                    tool("detail", "局部关系", "layers").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Detail),
+                    tool("locator", "定位小窗", "focus").on_if(selected && idle).pressed(viewer.focus.local_inset(panel)),
+                ],
+            },
+            Group {
+                name: "逐处查看",
+                commands: vec![
+                    tool("box.select", "框选组合", "square").on_if(idle).pressed(app.viewer_box_mode()),
+                    tool("view.locate", "定位选件", "focus").on_if(idle && ready && viewer.can_locate(app)).pressed(viewer.locating()),
+                    tool("view.return", "返回组合", "rotate-ccw").on_if(idle && viewer.locating()),
+                    tool("count", "点选计数", "list").on_if(idle && ready),
+                ],
+            },
             Group {
                 name: "参照零件",
                 commands: vec![
                     tool("references", "选择背景", "list").on_if(selected && idle),
-                    tool("reference", "切换背景件", "layers").on_if(selected && one_part && idle),
-                    tool("hide-part", "临时隐藏", "eye_off").on_if(one_part && idle),
+                    tool("reference", "设为参照", "layers").on_if(one_part && idle),
+                    tool("hide-part", "隐藏选件", "eye_off").on_if(ready && idle && (selected || !app.session.selection.is_empty())),
                     tool("restore-hidden", "恢复遮挡件", "eye").on_if(viewer.focus.has_hidden() && idle),
                 ],
             },
-            material(),
             Group {
-                name: "配色",
+                name: "标注与分色",
                 commands: vec![
+                    command("auto", "自动分色", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
+                    tool("summaries", "汇总标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
+                    tool("note", "单件标注", "pin").on_if(one_part && idle),
+                    tool("label.reset", "重置标注位置", "rotate-ccw").on_if(idle && (panel.has_notes() || selected)),
                     tool("appearance", "物料配色", "palette").on_if(bom_selected && idle),
-                    command("auto", "自动区分", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
                     tool("original", "恢复原色", "box").on_if(idle),
                 ],
             },
-            output(),
+            Group {
+                name: "视图保存",
+                commands: vec![tool("view.save", "保存视图", "pin").on_if(idle), tool("view.load", "载入视图", "folder-open").on_if(idle)],
+            },
         ]
     } else {
+        let free = app.preferences.navigation.free_orbit;
+        let mut compare = vec![
+            tool("dark", if app.ui.dark { "浅色界面" } else { "深色界面" }, "contrast"),
+            tool("view.compare", if viewer.comparing() { viewer.comparison_label() } else { "BOM 对比" }, "layers").on_if(viewer.can_compare(app)),
+        ];
+        if viewer.comparing() {
+            compare.push(tool("view.end_compare", "结束对比", "close"));
+        }
         vec![
             Group {
                 name: "显示样式",
@@ -223,15 +239,42 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                 ],
             },
             Group {
-                name: "颜色",
+                name: "旋转方式",
                 commands: vec![
-                    command("auto", "自动区分", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
-                    tool("appearance", "物料配色", "palette").on_if(bom_selected && idle),
-                    tool("original", "恢复原色", "box").on_if(idle),
+                    tool("orbit.free", "360° 自由", "orbit").pressed(free),
+                    tool("orbit.level", "水平转台", "orbit").pressed(!free),
+                    tool("view.level", "摆正", "rotate-ccw"),
+                    tool("roll.left", "左转 15°", "rotate-ccw"),
+                    tool("roll.right", "右转 15°", "arrow_right"),
                 ],
             },
+            Group { name: "外观与对比", commands: compare },
         ]
     }
+}
+
+fn measuring(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(|dialog| matches!(dialog.kind, solidcraft_ui_egui::dialogs::Kind::Measure { .. }))
+}
+
+/// Reserve the menu before fitting individual actions. A collapsed action stays
+/// reachable when the comparison adds two buttons or the interface font changes.
+fn quick_count(width: f32, tabs: f32, buttons: &[f32], more: f32) -> usize {
+    if width < 460.0 {
+        return 0;
+    }
+    let mut room = width - tabs;
+    if buttons.iter().sum::<f32>() <= room {
+        return buttons.len();
+    }
+    room -= more;
+    buttons
+        .iter()
+        .take_while(|w| {
+            room -= **w;
+            room >= 0.0
+        })
+        .count()
 }
 
 fn rows(group: &Group) -> Vec<Item> {
@@ -248,7 +291,62 @@ fn rows(group: &Group) -> Vec<Item> {
 }
 
 impl Viewer {
+    fn quick_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, row: Rect) -> f32 {
+        let t = Tokens::get();
+        let gap = t.space_2;
+        let font = solidcraft_ui_kit::type_face::semibold(t.font_button);
+        let width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.text).size().x.ceil() + 24.0 + gap;
+        let actions = self.quick_actions(app, row.width() < 460.0);
+        let widths: Vec<_> = actions.iter().map(|a| width(a.label)).collect();
+        let tabs = TABS.iter().map(|s| width(s)).sum::<f32>() + t.space_16;
+        let more = width("更多");
+        let count = quick_count(row.width(), tabs, &widths, more);
+        let menu_id = Id::unique("bom-quick-more");
+        let mut right = row.right() - t.space_4;
+        let mut place = |w: f32| {
+            let rect = Rect::from_min_max(pos2(right - w + gap, row.top() + t.space_4), pos2(right, row.bottom() - t.space_4));
+            right -= w;
+            rect
+        };
+        let mut run = None;
+        if count < actions.len() {
+            let at = place(more.min(row.width().max(gap)));
+            let clicked = solidcraft_ui_kit::button_at(ui, "quick.more", at, "更多", solidcraft_ui_kit::Button::Small).clicked();
+            if clicked {
+                self.toggle_menu(menu_id);
+            }
+            if self.ribbon.open == Some(menu_id) {
+                let items: Vec<_> = actions.iter().skip(count).map(|a| Item::action(a.id, a.label, "").on_if(a.ready.is_ok())).collect();
+                let out = Menu::popup(ui.ctx(), menu_id, MenuAnchor::Rect(at), &items, clicked);
+                self.ribbon.menu_bounds = out.rect;
+                if out.close {
+                    self.ribbon.open = None;
+                }
+                run = out.picked.map(|item| item.id);
+            }
+        } else if self.ribbon.open == Some(menu_id) {
+            self.ribbon.dismiss(ui.ctx());
+        }
+        for (action, width) in actions.iter().zip(widths).take(count).rev() {
+            let at = place(width);
+            let button = solidcraft_ui_kit::button_at(ui, action.id, at, action.label, solidcraft_ui_kit::Button::Enabled(action.ready.is_ok()));
+            solidcraft_ui_egui::scenario::publish_target(&format!("ribbon:{}", action.id), button.rect);
+            if button.clicked() {
+                button.surrender_focus();
+                run = Some(action.id.to_owned());
+            }
+            if let Err(reason) = action.ready {
+                button.backing_on_disabled_hover_text(reason);
+            }
+        }
+        if let Some(id) = run {
+            self.run_row(app, ui.ctx(), &id);
+        }
+        right.max(row.left())
+    }
+
     pub fn show_ribbon(&mut self, app: &mut SolveApp, ui: &mut Ui, switcher: Rect, rect: Rect) {
+        self.ribbon.menu_bounds = None;
         let t = Tokens::get();
         let accent = TabAccent::for_ramp(&t, AccentRamp::Main);
         let floating = Container::for_layout(app.ui.layout, Surface::Panel).floating();
@@ -278,6 +376,7 @@ impl Viewer {
         }
         if self.ribbon.open == Some(card) {
             let menu = Menu::popup(&ctx, card, MenuAnchor::Rect(switcher), &self.open_rows(), click.picked);
+            self.ribbon.menu_bounds = menu.rect;
             if menu.close {
                 self.ribbon.open = None;
             }
@@ -287,6 +386,7 @@ impl Viewer {
         }
 
         let top = rect.top() + ribbon::TAB_ROW_HEIGHT;
+        let tab_right = self.quick_bar(app, ui, Rect::from_min_max(rect.min, pos2(rect.right(), top)));
         let tabs = ribbon::Tabs {
             tabs: TABS.iter().map(|label| ribbon::Tab { id: label, label, accent, contextual: false, aliases: &[] }).collect(),
             active: TABS[self.ribbon.tab],
@@ -294,33 +394,20 @@ impl Viewer {
             menu_open_from: &|_| false,
             search_width: 0.0,
             fold_search: false,
-            buttons: self.quick_actions(app, rect.width()),
+            buttons: Vec::new(),
             floating,
             underline: None,
             handles: TAB_HANDLES,
         };
-        for action in ribbon::tabs(ui, &tabs, Rect::from_min_max(rect.min, pos2(rect.right(), top))).actions {
+        for action in ribbon::tabs(ui, &tabs, Rect::from_min_max(rect.min, pos2(tab_right, top))).actions {
             match action {
-                ribbon::TabAction::Select { index, .. } => self.ribbon = State { tab: index, open: None },
+                ribbon::TabAction::Select { index, .. } => self.ribbon = State { tab: index, ..Default::default() },
                 ribbon::TabAction::Run { id } => self.run_row(app, &ctx, &id),
                 _ => {}
             }
         }
 
-        let mut groups = groups(self, app, self.ribbon.tab);
-        if self.ribbon.tab == 0 {
-            let required: f32 = groups
-                .iter()
-                .map(|group| {
-                    let widths = group.commands.iter().map(|c| ribbon::button_width(ui.painter(), c.label)).collect::<Vec<_>>();
-                    ribbon::panel_width(&widths) + ribbon::PANEL_GAP
-                })
-                .sum();
-            if required > rect.width() {
-                // This group also opens the second tab. Keep the unique commands legible.
-                groups.retain(|group| !group.commands.iter().any(|c| c.id == "locator"));
-            }
-        }
+        let groups = groups(self, app, self.ribbon.tab);
         let row = ribbon::Row {
             groups: groups
                 .iter()
@@ -370,6 +457,9 @@ impl Viewer {
             handles: HANDLES,
         };
         let out = ribbon::show(ui, &row, Rect::from_min_max(pos2(rect.left(), top), rect.max), &mut |_| None);
+        if let Some(bounds) = out.menu_rows.iter().map(|(_, row)| row.rect).reduce(Rect::union) {
+            self.ribbon.menu_bounds = Some(bounds);
+        }
 
         let side = ribbon::button_icon_side(true);
         for button in &out.buttons {
@@ -401,13 +491,14 @@ impl Viewer {
         for drawn in &out.groups {
             let Some(group) = groups.get(drawn.group).filter(|group| self.ribbon.open == Some(Id::unique(group.name))) else { continue };
             let menu = Menu::popup(&ctx, Id::unique(group.name), MenuAnchor::Rect(drawn.label), &rows(group), opened == Some(drawn.group));
+            self.ribbon.menu_bounds = menu.rect;
             if menu.close {
                 self.ribbon.open = None;
             }
             run = menu.picked.map(|item| item.id).or(run);
         }
         if let Some(id) = run {
-            if matches!(id.as_str(), "view.save" | "view.load" | "view.return") {
+            if matches!(id.as_str(), "view.save" | "view.load" | "view.return" | "view.compare" | "view.end_compare" | "dark" | "viewbook") {
                 self.run_row(app, &ctx, &id);
             } else {
                 self.run_command(app, &id);
@@ -422,14 +513,41 @@ impl Viewer {
     }
 
     pub(crate) fn run_command(&mut self, app: &mut SolveApp, id: &str) {
-        if app.viewport.picking_part() && matches!(id, "note" | "occurrence.properties" | "reference" | "hide-part" | "count" | "view.locate") {
+        if app.viewport.picking_part()
+            && matches!(id, "note" | "normal" | "occurrence.properties" | "reference" | "hide-part" | "count" | "view.locate")
+        {
             return;
         }
         app.viewport.cancel_part_pick();
         let result = match id {
-            "view.locate" => return self.locate_selected(app),
-            "orbit.free" => {
-                self.toggle_orbit_mode(app);
+            "view.locate" => return self.locate_group(app),
+            "view.fit" => return self.fit_selection(app),
+            "normal" => return self.normal_to_selection(app),
+            "inspect.measure" => {
+                if measuring(app) {
+                    solidcraft_ui_egui::dialogs::cancel(app);
+                } else {
+                    app.start(id);
+                }
+                return;
+            }
+            "quick.measure" => {
+                app.preferences.quick_measure = !app.preferences.quick_measure;
+                return;
+            }
+            "explode" => {
+                self.explode_open = !self.explode_open;
+                return self.apply_explode_factor(app, if self.explode_open { 0.5 } else { 0.0 });
+            }
+            "label.reset" => return self.reset_annotation_positions(app),
+            "orbit.free" | "orbit.level" => {
+                if app.preferences.navigation.free_orbit != (id == "orbit.free") {
+                    self.toggle_orbit_mode(app);
+                }
+                return;
+            }
+            "roll.left" | "roll.right" => {
+                self.roll(app, if id == "roll.left" { -15.0 } else { 15.0 });
                 return;
             }
             "view.level" => {
@@ -496,7 +614,7 @@ impl Viewer {
         if let Err(error) = result {
             app.set_status(error, true);
         } else if id.starts_with("others.") {
-            self.remember_display(app);
+            self.refresh_background(app);
         }
     }
 }
@@ -524,6 +642,84 @@ mod tests {
         viewport,
     };
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn viewer_ribbon_assigns_each_command_to_one_tab_and_reaches_it_from_the_group_menu() -> Result<(), String> {
+        let h = Harness::new();
+        crate::art::install(&h.ctx);
+        let v = Viewer::new(crate::art::Pictures::load(&h.ctx)?);
+        let mut seen = std::collections::BTreeMap::new();
+        for tab in 0..TABS.len() {
+            for group in groups(&v, &h.app, tab) {
+                let menu = rows(&group);
+                for cmd in group.commands {
+                    assert_eq!(seen.insert(cmd.id, tab), None, "duplicate {}", cmd.id);
+                    assert!(menu.iter().any(|item| item.id == cmd.id && item.enabled == cmd.enabled));
+                }
+            }
+        }
+        for (tab, expected) in [
+            (0, "view.fit normal others.transparent whole explode section.clear inspect.measure picture clean viewbook"),
+            (
+                1,
+                "parts assembly detail locator box.select view.locate view.return count reference hide-part auto note summaries label.reset view.save view.load",
+            ),
+            (
+                2,
+                "shaded_with_edges shaded wireframe shaded_with_hidden_edges parallel perspective orbit.free orbit.level view.level roll.left roll.right dark view.compare",
+            ),
+        ] {
+            for id in expected.split_whitespace() {
+                assert_eq!(seen.get(id), Some(&tab), "{id}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shrinking_the_ribbon_reserves_the_overflow_button_before_hiding_actions() {
+        let buttons = [86., 86., 70., 118., 86.];
+        for width in [338., 400., 459., 460., 490., 570., 660., 920.] {
+            let n = quick_count(width, 240., &buttons, 58.);
+            let more = if n < buttons.len() { 58. } else { 0. };
+            assert!(240. + buttons[..n].iter().sum::<f32>() + more <= width);
+            if width < 460. {
+                assert_eq!(n, 0);
+            }
+        }
+        assert_eq!(quick_count(920., 240., &buttons, 58.), buttons.len());
+    }
+
+    #[test]
+    fn a_narrow_ribbon_keeps_tabs_clear_and_dispatches_overflow_actions() -> Result<(), String> {
+        use solidcraft_ui_egui::scenario::rect_of;
+        let mut h = Harness::new();
+        crate::art::install(&h.ctx);
+        let viewer = Rc::new(RefCell::new(Viewer::new(crate::art::Pictures::load(&h.ctx)?)));
+        h.app.set_viewer(viewer.clone());
+        h.app.home.open = false;
+        viewer.borrow_mut().show(&mut h.app, vec![], json!({}));
+        h.call("ui.resize", json!({"width":510, "height":720}));
+        h.frames(3);
+        let overflow = rect_of("dialog:button::更多").ok_or("missing overflow")?;
+        assert!(overflow.right() <= 510.);
+        for name in TABS {
+            let tab = rect_of(&format!("toolbar_tab:{name}")).ok_or_else(|| format!("tab {name}"))?;
+            assert!(!tab.intersects(overflow));
+        }
+        h.run(&json!([{"click":{"handle":"dialog:button::更多"}},{"frames":2},{"click":{"handle":"menu:viewbook"}}]))?;
+        assert!(viewer.borrow().viewbook_open);
+        h.call("ui.resize", json!({"width":1340,"height":820}));
+        h.frames(3);
+        assert!(handle_at("dialog:button::更多").is_none());
+        h.run(&json!([{"click":{"handle":"ribbon:viewbook"}}]))?;
+        assert!(!viewer.borrow().viewbook_open);
+        for (index, name) in TABS.iter().enumerate().cycle().skip(1).take(TABS.len()) {
+            h.run(&json!([{"click":{"handle":format!("tab:{name}")}},{"frames":2}]))?;
+            assert_eq!(viewer.borrow().ribbon.tab, index);
+        }
+        Ok(())
+    }
 
     #[test]
     fn assembly_disables_isolation_buttons_menus_and_commands() -> Result<(), String> {
@@ -577,7 +773,9 @@ mod tests {
         h.frame_with(vec![button(false)]);
         assert!(h.app.viewport.picking_part());
         assert_eq!(h.app.session.selection, [Sel::Occurrence { path: vec![first] }]);
-        for (tab, id) in [(0, "occurrence.properties"), (0, "view.locate"), (1, "note"), (1, "reference"), (1, "hide-part"), (1, "count")] {
+        for (tab, id) in
+            [(0, "occurrence.properties"), (0, "normal"), (1, "view.locate"), (1, "note"), (1, "reference"), (1, "hide-part"), (1, "count")]
+        {
             let groups = groups(&viewer.borrow(), &h.app, tab);
             let group = groups.iter().find(|g| g.commands.iter().any(|c| c.id == id)).ok_or("missing group")?;
             assert!(!group.commands.iter().find(|c| c.id == id).unwrap().enabled, "{id}");

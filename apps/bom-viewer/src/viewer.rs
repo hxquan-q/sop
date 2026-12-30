@@ -10,13 +10,15 @@ use std::time::Instant;
 use egui::{Align, Id, Key, Layout, Modifiers, Pos2, Rect, Ui, UiBuilder};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::progress::{Progress, watch};
+use solidcraft_engine::kernel::api::Vec3;
+use solidcraft_engine::schema::view_pick::PickRay;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{SolveApp, dialogs, timeline, viewer};
 use solidcraft_ui_kit::{self as kit, BackingTooltipExt as _, Container, Item, Menu, MenuAnchor};
-use sop_model::ViewerMaterial;
+use sop_model::{BomCandidateGroup, BomMatchState, ViewerMaterial};
 
-use crate::panel::{BoxHit, Panel, Picked, ViewRequest, rows_of};
+use crate::panel::{BoxHit, Panel, Picked, ReviewAction, ViewRequest, position_roots, rows_of};
 use crate::{TITLE, art, import, ribbon, start};
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 
@@ -89,6 +91,45 @@ struct PendingBox {
     crossing: bool,
 }
 
+struct Claim {
+    row: u32,
+    paths: BTreeSet<Vec<u64>>,
+    visibility: solidcraft_engine::Visibility,
+    selection: Vec<Sel>,
+    camera: solidcraft_viewport::Camera,
+    box_mode: bool,
+    section: solidcraft_engine::SectionState,
+    dialog: Option<dialogs::Dialog>,
+}
+
+impl Claim {
+    fn preview(&self, app: &mut SolveApp) {
+        app.set_viewer_box_preview(&self.paths.iter().cloned().collect::<Vec<_>>());
+    }
+
+    fn collect(&mut self, app: &mut SolveApp) {
+        if app.viewer_menu.take().is_some() {
+            // A context click also replaces the shell selection. Only primary clicks claim a part.
+            self.preview(app);
+            return;
+        }
+        if let Some(pick) = app.take_viewer_box_pick() {
+            self.paths.extend(pick.paths.into_iter().filter(|p| !p.is_empty()));
+        } else {
+            if app.session.selection.len() == self.paths.len()
+                && app.session.selection.iter().zip(&self.paths).all(|(s, id)| matches!(s, Sel::Occurrence { path } if path == id))
+            {
+                return;
+            }
+            self.paths.extend(app.session.selection.iter().filter_map(|s| match s {
+                Sel::Occurrence { path } if !path.is_empty() => Some(path.clone()),
+                _ => None,
+            }));
+        }
+        self.preview(app);
+    }
+}
+
 pub struct Viewer {
     pub step: Option<PathBuf>,
     pub bom: Option<PathBuf>,
@@ -99,6 +140,12 @@ pub struct Viewer {
     pub opened: bool,
     query: Option<String>,
     rows: Vec<ViewerMaterial>,
+    claim: Option<Claim>,
+    claimed_rows: BTreeSet<u32>,
+    hidden_open: bool,
+    pub(crate) explode_open: bool,
+    pub(crate) explode_factor: f64,
+    pub(crate) viewbook_open: bool,
     source: Option<import::Source>,
     viewport: [u32; 2],
     comparison: Option<compare::Comparison>,
@@ -114,6 +161,9 @@ pub struct Viewer {
     committed: Option<Display>,
     /// A deferred pick must not redirect a visible menu to another placement.
     menu: Option<(Pos2, bool, Sel)>,
+    face_ray: Option<PickRay>,
+    quick_pending: bool,
+    editor_focus: Option<Id>,
     box_pending: Option<PendingBox>,
     picture: Option<Picture>,
     writing: Option<Worker<Result<PathBuf, String>>>,
@@ -162,6 +212,12 @@ impl Viewer {
             opened: false,
             query: None,
             rows: Vec::new(),
+            claim: None,
+            claimed_rows: BTreeSet::new(),
+            hidden_open: false,
+            explode_open: false,
+            explode_factor: 0.0,
+            viewbook_open: false,
             source: None,
             viewport: [0; 2],
             comparison: None,
@@ -175,6 +231,9 @@ impl Viewer {
             display_error: None,
             committed: None,
             menu: None,
+            face_ray: None,
+            quick_pending: false,
+            editor_focus: None,
             box_pending: None,
             picture: None,
             writing: None,
@@ -187,10 +246,17 @@ impl Viewer {
     pub fn choose(&mut self, files: impl IntoIterator<Item = PathBuf>) {
         let (mut step, mut bom) = (None, None);
         for path in files {
-            let extension = path.extension().and_then(|text| text.to_str()).unwrap_or_default().to_ascii_lowercase();
-            match extension.as_str() {
-                "step" | "stp" if step.is_none() => step = Some(path),
-                "xls" | "xlsx" if bom.is_none() => bom = Some(path),
+            match start::Input::of(&path) {
+                Ok(start::Input::Step) if step.is_none() => step = Some(path),
+                Ok(start::Input::Bom) if bom.is_none() => bom = Some(path),
+                Ok(start::Input::View) => {
+                    self.error = "请先打开对应的 STEP 图纸，再载入视图".into();
+                    return;
+                }
+                Err(error) => {
+                    self.error = error.into();
+                    return;
+                }
                 _ => {
                     self.error = "每次只能放入一份 STEP 和一份生产物料清单".into();
                     return;
@@ -212,14 +278,25 @@ impl Viewer {
             return;
         }
         let files: Vec<PathBuf> = files.into_iter().collect();
-        if let [file] = files.as_slice() {
-            let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-            if self.opened && !app.home.open {
-                match ext.as_str() {
-                    "xls" | "xlsx" => return self.change_bom(app, ctx, Some(file.clone())),
-                    "json" => return self.read_view(app, file),
-                    _ => {}
-                }
+        if files.is_empty() {
+            return;
+        }
+        if let Some(message) = files.iter().find_map(|file| start::Input::of(file).err()) {
+            if app.home.open {
+                self.error = message.into();
+            } else {
+                app.set_status(message, true);
+            }
+            return;
+        }
+        if let [file] = files.as_slice()
+            && self.opened
+            && !app.home.open
+        {
+            match start::Input::of(file) {
+                Ok(start::Input::Bom) => return self.change_bom(app, ctx, Some(file.clone())),
+                Ok(start::Input::View) => return self.read_view(app, file),
+                _ => {}
             }
         }
         if !app.home.open {
@@ -357,6 +434,19 @@ impl Viewer {
 
     /// Take over an assembly the shell has just opened.
     pub fn show(&mut self, app: &mut SolveApp, rows: Vec<ViewerMaterial>, report: serde_json::Value) {
+        if !self.opened {
+            app.preferences.quick_measure = true;
+        }
+        self.claim = None;
+        self.claimed_rows.clear();
+        self.face_ray = None;
+        self.quick_pending = false;
+        self.editor_focus = None;
+        self.hidden_open = false;
+        self.viewbook_open = false;
+        self.explode_open = false;
+        self.apply_explode_factor(app, 0.0);
+        app.set_viewer_box_mode(false);
         // The next assembly is chosen afresh: the last BOM is not its own.
         let (step, bom) = (self.step.take(), self.bom.take());
         self.title = match bom.as_deref().and_then(|path| path.file_stem()) {
@@ -393,13 +483,58 @@ impl Viewer {
 
     /// Before each frame: the viewer's keys, and what the shell changed in the last one.
     pub fn follow(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        if app.home.open || self.picture.is_some() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // egui clears the editor's focus at the start of an Escape pass, before
+        // either the viewer or the shell runs its shortcuts.
+        let left_editor = self.editor_focus.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)));
+        self.editor_focus = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        if (left_editor || self.editor_focus.is_some()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if let Some(id) = self.editor_focus.take() {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            return;
+        }
+        let no_text_focus = self.editor_focus.is_none();
+        let escape = no_text_focus && ctx.input(|input| input.key_pressed(Key::Escape));
+        if app.home.open || self.picture.is_some() || escape {
             app.viewport.cancel_part_pick();
         }
-        let box_ready = !app.home.open && !app.is_clean() && !app.is_loading_parts() && app.dialog.is_none() && !self.editing() && self.picture.is_none();
+        let box_ready = !app.home.open
+            && !app.is_clean()
+            && !app.is_loading_parts()
+            && app.dialog.is_none()
+            && (!self.editing() || self.claim.is_some())
+            && self.picture.is_none();
         app.set_viewer_box_enabled(box_ready);
+        if self.claim.is_some() {
+            // Shield only the context click before the viewport queues it. Cancelling
+            // the picker here would also discard earlier primary clicks in flight.
+            if ctx.input(|i| i.pointer.secondary_clicked())
+                && let Some(rect) = app.viewport.rect
+            {
+                app.register_viewer_overlay(rect);
+            }
+            if escape && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.finish_claim(app, false);
+            } else {
+                if no_text_focus && box_ready && shortcut(ctx, Modifiers::NONE, Key::B) {
+                    self.toggle_box_mode(app);
+                }
+                if let Some(draft) = &mut self.claim {
+                    draft.collect(app);
+                }
+            }
+            return;
+        }
         if !box_ready {
             self.clear_box_pending(app);
+        }
+        if self.quick_pending && !app.viewport.picking_part() {
+            self.quick_pending = false;
+            if !escape && box_ready && one_part(app) && app.preferences.quick_measure {
+                // A second ordinary pick cycles through the stack. A double click
+                // measures the face in front, even if the shell has cycled behind it.
+                self.measure_face(app, None);
+            }
         }
         if let Some(pick) = app.take_viewer_box_pick() {
             if pick.paths.is_empty() {
@@ -410,14 +545,14 @@ impl Viewer {
             }
             ctx.request_repaint();
         }
-        if self.box_pending.is_some() && !app.home.open && !app.is_clean() && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.clear_box_pending(app);
+        if escape && !app.home.open && !app.is_clean() && self.escape(app, ctx) {
             ctx.request_repaint();
+            return;
         }
         if self.focus.choosing() {
             self.follow_references(app, ctx);
         } else if self.panel.counting() {
-            if !app.home.open && !app.is_clean() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if escape && !app.home.open && !app.is_clean() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.panel.finish_count(false);
                 self.isolate(app);
                 ctx.request_repaint();
@@ -426,7 +561,9 @@ impl Viewer {
                 app.session.selection.clear();
                 ctx.request_repaint();
             }
-        } else if app.session.visibility.before_isolate.is_none() && !self.shown.is_empty() {
+        } else if self.panel.has_selection() && self.focus.transparent() != (app.preferences.isolate_others == IsolateShow::Transparent) {
+            self.refresh_background(app);
+        } else if !self.focus.transparent() && app.session.visibility.before_isolate.is_none() && !self.shown.is_empty() {
             self.return_to_group(app);
             self.panel.clear();
             if let Err(error) = self.focus.reset(app) {
@@ -441,45 +578,49 @@ impl Viewer {
         if self.panel.refresh_colours(app, false) {
             ctx.request_repaint();
         }
-        if !app.home.open && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F)) {
+        if !no_text_focus || Menu::any_open(ctx) || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if !app.home.open && shortcut(ctx, Modifiers::COMMAND, Key::F) {
+            self.cancel_picture(app);
             app.show_clean(false);
             self.panel.find();
         }
         if !app.home.open && self.picture.is_none() && !app.is_loading_parts() && !self.editing() {
             self.position_keys(app, ctx);
-            let no_text_focus = ctx.memory(|memory| memory.focused().is_none());
-            if no_text_focus
-                && self.panel.can_undo_selection()
-                && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z))
-                && self.panel.undo_selection()
-            {
+            if self.panel.can_undo_selection() && shortcut(ctx, Modifiers::COMMAND, Key::Z) && self.panel.undo_selection() {
                 self.box_pending = None;
                 self.isolate(app);
                 ctx.request_repaint();
             }
-            if !app.is_clean()
-                && app.dialog.is_none()
-                && no_text_focus
-                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::B))
-            {
+            if box_ready && shortcut(ctx, Modifiers::NONE, Key::B) {
                 self.toggle_box_mode(app);
                 ctx.request_repaint();
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::V)) {
+            for (key, command) in [(Key::F, "view.fit"), (Key::H, "hide-part"), (Key::N, "normal"), (Key::M, "inspect.measure")] {
+                if shortcut(ctx, Modifiers::NONE, key) {
+                    self.run_command(app, command);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            if shortcut(ctx, Modifiers::ALT, Key::V) {
                 self.compare_view(app);
                 ctx.request_repaint();
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::B)) {
+            if shortcut(ctx, Modifiers::COMMAND, Key::B) {
                 self.run_row(app, ctx, "bom.change");
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
+            if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+                self.save_picture(app);
+            } else if shortcut(ctx, Modifiers::COMMAND, Key::S) {
                 self.save_view(app);
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L)) {
+            if shortcut(ctx, Modifiers::COMMAND, Key::L) {
                 self.load_view(app);
             }
         }
-        if self.loading.is_none() && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O)) {
+        if self.loading.is_none() && shortcut(ctx, Modifiers::COMMAND, Key::O) {
             self.cancel_picture(app);
             if app.home.open {
                 self.pick_direct(ctx);
@@ -489,8 +630,317 @@ impl Viewer {
         }
     }
 
+    fn escape(&mut self, app: &mut SolveApp, ctx: &egui::Context) -> bool {
+        if self.menu.is_some() || self.hidden_open || self.ribbon.menu_open() {
+            self.menu = None;
+            self.hidden_open = false;
+            app.viewer_menu = None;
+            Menu::dismiss(ctx, Id::unique("part-menu"));
+            Menu::dismiss(ctx, Id::unique("hidden-parts"));
+            self.ribbon.dismiss(ctx);
+        } else if Menu::any_open(ctx) || egui::Popup::is_any_open(ctx) {
+            return false;
+        } else if self.box_pending.is_some() || app.viewer_box_mode() {
+            self.clear_box_pending(app);
+            app.set_viewer_box_mode(false);
+        } else if self.viewbook_open {
+            self.viewbook_open = false;
+        } else if !self.editing()
+            && self.positions.is_none()
+            && (!app.session.section.is_empty() || app.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Section { .. })))
+        {
+            self.run_command(app, "section.clear");
+        } else {
+            return false;
+        }
+        ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        true
+    }
+
+    pub(crate) fn fit_selection(&self, app: &mut SolveApp) {
+        if let Some(bounds) = solidcraft_ui_egui::viewport::selection_bounds(app) {
+            app.fit_bounds(bounds);
+        } else if self.panel.has_selection() {
+            let names = match context::placed_bodies(app, &self.panel.paths()) {
+                Ok(names) => names,
+                Err(error) => return app.set_status(error, true),
+            };
+            let original = std::mem::replace(&mut app.session.selection, names.into_iter().map(|name| Sel::Body { name }).collect());
+            let bounds = solidcraft_ui_egui::viewport::selection_bounds(app);
+            app.session.selection = original;
+            if let Some(bounds) = bounds {
+                app.fit_bounds(bounds);
+            } else {
+                app.fit_view();
+            }
+        } else {
+            app.fit_view();
+        }
+    }
+
+    pub(crate) fn locate_group(&mut self, app: &mut SolveApp) {
+        if self.panel.extra_selection().iter().any(|path| path.starts_with("body:")) {
+            self.fit_selection(app);
+        } else {
+            self.locate_selected(app);
+        }
+    }
+
+    fn locate_part(&mut self, app: &mut SolveApp, path: String) {
+        if let Some(name) = path.strip_prefix("body:") {
+            self.return_to_group(app);
+            let original = std::mem::replace(&mut app.session.selection, vec![Sel::Body { name: name.to_owned() }]);
+            self.fit_selection(app);
+            app.session.selection = original;
+        } else {
+            self.locate(app, path);
+        }
+    }
+
     pub(crate) fn editing(&self) -> bool {
-        self.panel.counting() || self.panel.editing() || self.focus.choosing()
+        self.claim.is_some() || self.panel.counting() || self.panel.editing() || self.focus.choosing()
+    }
+
+    // Whole-part picking is asynchronous. Retain the actual ray, not the pointer
+    // position after opening a menu or moving over the ribbon.
+    fn remember_pick(&mut self, app: &SolveApp, ui: &Ui) {
+        if self.editing() || app.dialog.is_some() || (app.viewer_box_mode() && app.viewer_menu.is_none()) {
+            self.quick_pending = false;
+            return;
+        }
+        let Some(rect) = app.viewport.rect else { return };
+        let at = app.viewer_menu.or_else(|| {
+            if !app.viewport.picking_part() {
+                return None;
+            }
+            ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten())
+        });
+        if let Some(at) = at.filter(|p| rect.contains(*p)) {
+            let (o, d) = solidcraft_ui_egui::viewport::projection(app, rect).ray(at);
+            self.face_ray = Some(PickRay { origin: [o.x, o.y, o.z], dir: [d.x, d.y, d.z] });
+            self.quick_pending = app.viewer_menu.is_none() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        } else if !app.viewport.picking_part() && app.session.selection.is_empty() {
+            self.face_ray = None;
+            self.quick_pending = false;
+        }
+    }
+
+    fn picked_face(&self, app: &mut SolveApp, target: Option<Picked>) -> Result<Sel, String> {
+        let ray = self.face_ray.as_ref().ok_or("请先在图中点选零件表面")?;
+        let bodies = target.map(|part| context::placed_bodies(app, [&part.path])).transpose()?;
+        let result = app.session.execute("view.pick", &serde_json::json!({"rays":[ray], "bodies":bodies})).map_err(|e| e.to_string())?;
+        let hit = &result["hits"][0];
+        let body = hit["body"].as_str().ok_or("请在选中零件上重新点选表面")?.to_owned();
+        let [x, y, z] = serde_json::from_value::<[f64; 3]>(hit["point"].clone()).map_err(|e| e.to_string())?;
+        let point = Vec3::new(x, y, z);
+        if let Some(plane) = hit["section_plane"].as_u64() {
+            Ok(Sel::CutFace { body, plane, point })
+        } else {
+            let index = hit["face"].as_u64().ok_or("此位置没有可用的面")? as usize;
+            Ok(Sel::Face { body, index, point })
+        }
+    }
+
+    fn measure_face(&self, app: &mut SolveApp, target: Option<Picked>) {
+        match self.picked_face(app, target) {
+            Ok(face) => {
+                app.preferences.quick_measure = true;
+                app.session.selection = vec![face];
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    }
+
+    pub(crate) fn normal_to_selection(&self, app: &mut SolveApp) {
+        let Some(part) = picked(app) else {
+            solidcraft_ui_egui::viewport::look_at_selection(app);
+            return;
+        };
+        let face = match self.picked_face(app, Some(part)) {
+            Ok(face) => face,
+            Err(error) => return app.set_status(error, true),
+        };
+        let whole = std::mem::replace(&mut app.session.selection, vec![face]);
+        if solidcraft_engine::find_command("view.normal_to").is_some_and(|c| c.info(&app.session).disabled_reason.is_none()) {
+            solidcraft_ui_egui::viewport::look_at_selection(app);
+        } else {
+            app.set_status("正视此面需要选择平面", true);
+        }
+        app.session.selection = whole;
+    }
+
+    pub(crate) fn apply_explode_factor(&mut self, app: &mut SolveApp, factor: f64) {
+        if factor.is_finite() {
+            self.explode_factor = factor.clamp(0.0, 1.0);
+            // v0.4.0 integration seam: app.set_viewer_explode_factor(self.explode_factor).
+            app.viewport.cancel_part_pick();
+        }
+    }
+
+    pub(crate) fn reset_annotation_positions(&mut self, app: &mut SolveApp) {
+        // v0.4.0 integration seam: self.panel.reset_label_offsets() and self.locator.reset_offset().
+        self.locator = Default::default();
+        app.set_status("定位小窗已复位", false);
+    }
+
+    fn begin_claim(&mut self, app: &mut SolveApp, row: u32) {
+        if self.editing()
+            || self.saving_picture()
+            || app.is_loading_parts()
+            || !self.panel.has_bom()
+            || !self.rows.iter().any(|r| r.bom_row == row && r.state == BomMatchState::NotFound)
+        {
+            return;
+        }
+        app.viewport.cancel_part_pick();
+        self.clear_box_pending(app);
+        self.menu = None;
+        app.viewer_menu = None;
+        self.hidden_open = false;
+        let visibility = app.session.visibility.clone();
+        self.quick_pending = false;
+        if let Err(error) = self.focus.reveal_for_claim(app) {
+            app.session.visibility = visibility;
+            app.set_status(error, true);
+            return;
+        }
+        self.claim = Some(Claim {
+            row,
+            paths: BTreeSet::new(),
+            visibility,
+            selection: std::mem::take(&mut app.session.selection),
+            camera: app.cam,
+            box_mode: app.viewer_box_mode(),
+            section: app.session.section_state(),
+            dialog: app.dialog.take(),
+        });
+        app.session.set_section_state(Default::default());
+        app.cancel_view_animation();
+        app.set_viewer_box_mode(false);
+        app.fit_view();
+    }
+
+    fn finish_claim(&mut self, app: &mut SolveApp, apply: bool) {
+        if apply {
+            let Some(draft) = &self.claim else { return };
+            if draft.paths.is_empty() || app.viewport.picking_part() {
+                return;
+            }
+            let occurrences = draft.paths.iter().map(|ids| path_text(ids)).collect();
+            let action = ReviewAction::ClaimRow { bom_row: draft.row, occurrences };
+            if let Err(error) = self.review_action(app, action) {
+                app.set_status(error, true);
+                return;
+            }
+        }
+        let Some(draft) = self.claim.take() else { return };
+        app.viewport.cancel_part_pick();
+        app.set_viewer_box_mode(draft.box_mode);
+        app.viewer_menu = None;
+        if !apply {
+            app.session.visibility = draft.visibility;
+            app.session.selection = draft.selection;
+            app.session.set_section_state(draft.section);
+            app.dialog = draft.dialog;
+            app.cancel_view_animation();
+            app.cam = draft.camera;
+        }
+    }
+
+    // Validate the display before replacing a row or discarding its claim draft.
+    fn preview_mapping(&mut self, app: &mut SolveApp, key: u32, claimed: &BTreeSet<String>) -> Result<(), String> {
+        let primary = self
+            .panel
+            .selected()
+            .iter()
+            .filter(|(row, _)| **row != key)
+            .flat_map(|(_, paths)| paths)
+            .chain(self.panel.extra_selection())
+            .chain(claimed)
+            .cloned()
+            .collect();
+        let mut next = self.focus.clone();
+        let visibility = app.session.visibility.clone();
+        if let Some(draft) = &self.claim {
+            app.session.visibility.clone_from(&draft.visibility);
+        }
+        if let Err(error) = next.preview_mapping(app, &primary, claimed).and_then(|()| self.clear_display_tools(app)) {
+            app.session.visibility = visibility;
+            return Err(error);
+        }
+        self.focus = next;
+        self.panel.mapping_changed(key, claimed);
+        Ok(())
+    }
+
+    // v0.4.0 integration seam: wire review::ReviewStore
+    pub(crate) fn review_action(&mut self, app: &mut SolveApp, action: ReviewAction) -> Result<(), String> {
+        if !self.panel.has_bom() {
+            return Err("请先关联物料清单".into());
+        }
+        let key = match action {
+            ReviewAction::ConfirmRow(k) | ReviewAction::WithdrawRow(k) | ReviewAction::ClaimRow { bom_row: k, .. } => k,
+            ReviewAction::ExportCsv => return Err("当前版本尚未接入核对表导出".into()),
+        };
+        let index = self.rows.iter().position(|r| r.bom_row == key).ok_or("找不到待核对的物料行")?;
+        let row = &self.rows[index];
+        let mut mapping = false;
+        let message = match action {
+            ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
+                self.rows[index].state = BomMatchState::Confirmed;
+                "已确认匹配".to_owned()
+            }
+            ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
+                if self.claimed_rows.contains(&key) {
+                    self.preview_mapping(app, key, &BTreeSet::new())?;
+                    mapping = true;
+                    self.claimed_rows.remove(&key);
+                    self.rows[index].candidates.clear();
+                    self.rows[index].state = BomMatchState::NotFound;
+                } else {
+                    self.rows[index].state = BomMatchState::NeedsReview;
+                }
+                "已退回复核".to_owned()
+            }
+            ReviewAction::ClaimRow { occurrences, .. } if row.state == BomMatchState::NotFound && !occurrences.is_empty() => {
+                let mut by_name = BTreeMap::<String, Vec<String>>::new();
+                let paths: BTreeSet<_> = position_roots(occurrences.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
+                for path in &paths {
+                    let ids = import::path_ids(path)?;
+                    let placed = app.session.occurrence_placement(&ids).map_err(|e| e.to_string())?;
+                    if path_text(&ids) != *path || app.session.occurrence_bodies_shared(&ids, true).map_err(|e| e.to_string())?.is_empty() {
+                        return Err("指定位置没有可显示的零件".into());
+                    }
+                    by_name.entry(placed.name).or_default().push(path.clone());
+                }
+                self.preview_mapping(app, key, &paths)?;
+                let row = &mut self.rows[index];
+                row.candidates = by_name
+                    .into_iter()
+                    .map(|(component, occurrences)| BomCandidateGroup {
+                        component,
+                        count: occurrences.len() as u32,
+                        occurrences,
+                        reason: "3D 指定零件".into(),
+                    })
+                    .collect();
+                row.state = BomMatchState::Confirmed;
+                mapping = true;
+                self.claimed_rows.insert(key);
+                self.panel.select_all_row(row);
+                format!("已认领 {} 件", paths.len())
+            }
+            _ => return Err("当前行的核对状态已变更".into()),
+        };
+        self.panel.review_changed(&self.rows, key);
+        if mapping {
+            self.box_pending = None;
+            app.session.selection.clear();
+            self.focus.sync_panel(&mut self.panel);
+            self.finish_display(app, self.focus.paths(&self.panel), true);
+        }
+        app.set_status(format!("第 {key} 行 · {message}"), false);
+        Ok(())
     }
 
     pub(crate) fn toggle_orbit_mode(&mut self, app: &mut SolveApp) {
@@ -504,8 +954,15 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn roll(&mut self, app: &mut SolveApp, degrees: f64) {
+        if !app.preferences.navigation.free_orbit {
+            self.toggle_orbit_mode(app);
+        }
+        app.roll_viewer_view(degrees);
+    }
+
     pub(crate) fn toggle_box_mode(&mut self, app: &mut SolveApp) {
-        if self.editing() || app.is_loading_parts() {
+        if (self.editing() && self.claim.is_none()) || app.is_loading_parts() {
             return;
         }
         let next = !app.viewer_box_mode();
@@ -538,9 +995,9 @@ impl Viewer {
 
     fn viewport_controls_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
         let t = Tokens::get();
-        let bar_w = 198.0_f32.min((view.width() - t.space_16).max(120.0));
+        let bar_w = 254.0_f32.min((view.width() - t.space_16).max(1.0));
         let bar_h = (t.control_height + t.space_8).max(32.0);
-        let rect = if let Some(nav) = app.viewer_navigation_rect() {
+        let rect = if let Some(nav) = app.viewer_navigation_rect().filter(|r| r.intersects(view)) {
             if nav.right() + t.space_8 + bar_w <= view.right() - t.space_8 {
                 let top = (nav.center().y - bar_h * 0.5).clamp(view.top() + t.space_4, (view.bottom() - bar_h - t.space_4).max(view.top()));
                 Rect::from_min_size(egui::pos2(nav.right() + t.space_8, top), egui::vec2(bar_w, bar_h))
@@ -555,22 +1012,41 @@ impl Viewer {
             Rect::from_min_size(egui::pos2(left, top), egui::vec2(bar_w, bar_h))
         };
         let mut bar = ui.new_child(UiBuilder::new().id_salt("viewer-quick-bar").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-        let shown = Container::completion_notice_frame(ui.ctx())
-            .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8))
-            .show(&mut bar, |ui| {
+        let shown = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8)).show(
+            &mut bar,
+            |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
                 let free = app.preferences.navigation.free_orbit;
+                let box_on = app.viewer_box_mode();
+                let box_enabled = (!self.editing() || self.claim.is_some()) && !app.is_loading_parts() && app.dialog.is_none();
+                if bar_w < 220.0 {
+                    let tools = kit::button(ui, "视口工具", kit::Button::Small);
+                    let items = [
+                        Item::action("box.select", "框选", "square").key("B").checked(box_on).on_if(box_enabled),
+                        Item::action("view.level", "摆正", "rotate-ccw"),
+                        Item::action("orbit.free", "360° 自由", "orbit").checked(free),
+                        Item::action("orbit.level", "水平转台", "orbit").checked(!free),
+                        Item::action("explode", "拆解", "explode").checked(self.explode_open).on_if(!self.editing() && !app.is_loading_parts()),
+                    ];
+                    let out = Menu::button_items_output(&tools, &items);
+                    if let Some(rect) = out.rect {
+                        app.register_viewer_overlay(rect);
+                    }
+                    if let Some(item) = out.picked {
+                        self.run_command(app, &item.id);
+                    }
+                    return;
+                }
                 let orbit_style = if free { kit::Button::SmallSelected } else { kit::Button::Small };
                 let orbit_label = if free { "360°自由" } else { "水平转台" };
-                if kit::button(ui, orbit_label, orbit_style).backing_on_hover_text("切换 360° 自由旋转与水平转台（Alt+左键可滚转）").clicked() {
+                if kit::button(ui, orbit_label, orbit_style).backing_on_hover_text("切换 360° 自由旋转与水平转台（Alt+左键可滚转）").clicked()
+                {
                     self.toggle_orbit_mode(app);
                 }
                 if kit::button(ui, "摆正", kit::Button::Small).backing_on_hover_text("保持观察方向，将画面滚转角归零").clicked() {
                     let _ = app.run("view.level", serde_json::json!({}));
                 }
-                let box_on = app.viewer_box_mode();
                 let box_style = if box_on { kit::Button::SmallSelected } else { kit::Button::Small };
-                let box_enabled = !self.editing() && !app.is_loading_parts();
                 if ui
                     .add_enabled_ui(box_enabled, |ui| kit::button(ui, "框选", box_style))
                     .inner
@@ -579,7 +1055,14 @@ impl Viewer {
                 {
                     self.toggle_box_mode(app);
                 }
-            });
+                if bar_w >= 242.0 && self.claim.is_none() {
+                    let style = if self.explode_open { kit::Button::SmallSelected } else { kit::Button::Small };
+                    if ui.add_enabled_ui(!self.editing() && !app.is_loading_parts(), |ui| kit::button(ui, "拆解", style)).inner.clicked() {
+                        self.run_command(app, "explode");
+                    }
+                }
+            },
+        );
         app.register_viewer_overlay(shown.response.rect);
     }
 
@@ -595,26 +1078,166 @@ impl Viewer {
             Rect::from_min_size(egui::pos2((view.right() - width - t.space_12).max(view.left()), view.top() + 88.0), egui::vec2(width, height))
         };
         let mut chip = ui.new_child(UiBuilder::new().id_salt("viewer-compass-roll").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-        let shown = Container::completion_notice_frame(ui.ctx())
-            .inner_margin(egui::Margin::symmetric(t.space_4 as i8, t.space_2 as i8))
-            .show(&mut chip, |ui| {
+        let shown = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_4 as i8, t.space_2 as i8)).show(
+            &mut chip,
+            |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
                 if kit::button(ui, "↺15°", kit::Button::Small).backing_on_hover_text("逆时针平面滚转 15°").clicked() {
-                    if !app.preferences.navigation.free_orbit {
-                        apply_orbit_style(app, true);
-                        let _ = start::set_free_orbit(true);
-                    }
-                    app.roll_viewer_view(-15.0);
+                    self.roll(app, -15.0);
                 }
                 if kit::button(ui, "↻15°", kit::Button::Small).backing_on_hover_text("顺时针平面滚转 15°").clicked() {
-                    if !app.preferences.navigation.free_orbit {
-                        apply_orbit_style(app, true);
-                        let _ = start::set_free_orbit(true);
-                    }
-                    app.roll_viewer_view(15.0);
+                    self.roll(app, 15.0);
+                }
+            },
+        );
+        app.register_viewer_overlay(shown.response.rect);
+    }
+
+    fn claim_panel(&mut self, app: &mut SolveApp, ui: &mut Ui) {
+        let Some(draft) = &mut self.claim else { return };
+        let t = Tokens::get();
+        let mut remove = None;
+        ui.add_space(t.space_6);
+        if let Some(row) = self.rows.iter().find(|r| r.bom_row == draft.row) {
+            kit::text(ui, &format!("{} · {}", row.part_no, row.name), kit::Text::Inline);
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("claim-list").show_rows(ui, kit::TREE_ROW_HEIGHT, draft.paths.len(), |ui, range| {
+            for path in draft.paths.iter().skip(range.start).take(range.len()) {
+                let key = path_text(path);
+                let name = path.last().and_then(|id| self.panel.name_of(*id)).unwrap_or(&key);
+                let target = format!("claim-remove:{key}");
+                let action = kit::TreeAction { icon: "close", hover_only: false, label: "移出认领", reason: None, target: &target };
+                let entry = kit::Row { label: name, count: &key, actions: &[action], selected: true, ..Default::default() };
+                let response = kit::tree_row(ui, ui.make_persistent_id(("claim", path)), &entry);
+                if response.actions.first().is_some_and(egui::Response::clicked) {
+                    remove = Some(path.clone());
+                }
+            }
+        });
+        if let Some(path) = remove {
+            draft.paths.remove(&path);
+            draft.preview(app);
+        }
+    }
+
+    fn claim_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        let Some(draft) = &self.claim else { return };
+        let t = Tokens::get();
+        let width = (view.width() - t.space_24).clamp(1.0, 550.0);
+        let mut top = view.top() + t.space_12 + if app.session.section.is_empty() { 0.0 } else { STATUS_HEIGHT };
+        if let Some(compass) = app.viewer_compass_rect().filter(|r| r.left() - view.left() < 330.0) {
+            top = top.max(compass.bottom() + t.space_8);
+        }
+        let rect = Rect::from_min_size(egui::pos2(view.left() + t.space_12, top), egui::vec2(width, t.control_height));
+        let mut bar = ui.new_child(UiBuilder::new().id_salt("claim-actions").max_rect(rect).layout(Layout::top_down(Align::Min)));
+        let mut action = None;
+        let frame = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8));
+        let shown = frame.show(&mut bar, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                kit::text(ui, &format!("认领第 {} 行", draft.row), kit::Text::Inline);
+                kit::settings_state_badge(ui, &format!("已选 {} 件", draft.paths.len()), kit::SettingsBadgeTone::Accent);
+                if ui
+                    .add_enabled_ui(!draft.paths.is_empty() && !app.viewport.picking_part(), |ui| kit::primary_button(ui, "完成认领"))
+                    .inner
+                    .clicked()
+                {
+                    action = Some(true);
+                }
+                if kit::button(ui, "取消", kit::Button::Small).backing_on_hover_text("取消认领 (Esc)").clicked() {
+                    action = Some(false);
                 }
             });
+        });
         app.register_viewer_overlay(shown.response.rect);
+        if let Some(apply) = action {
+            self.finish_claim(app, apply);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn hidden_menu(&mut self, app: &mut SolveApp, ui: &mut Ui, rect: Rect) {
+        let count = self.focus.hidden().len();
+        let label = format!("已隐藏 {count} 件");
+        let button = kit::button_at(ui, "viewer.hidden", rect, label, kit::Button::Small);
+        app.register_viewer_overlay(button.rect);
+        let clicked = button.clicked();
+        if clicked {
+            button.surrender_focus();
+            self.hidden_open = !self.hidden_open;
+        }
+        if !self.hidden_open {
+            return;
+        }
+        let mut items = vec![Item::action("restore-hidden", "全部恢复", "eye"), Item::sep()];
+        items.extend(self.focus.hidden().iter().map(|(id, name)| {
+            let label = if id.starts_with("body:") { name.clone() } else { format!("{name} · {id}") };
+            Item::action(&format!("restore:{id}"), &label, "eye")
+        }));
+        let out = Menu::popup(ui.ctx(), Id::unique("hidden-parts"), MenuAnchor::Rect(rect), &items, clicked);
+        if let Some(rect) = out.rect {
+            app.register_viewer_overlay(rect);
+        }
+        if let Some(item) = out.picked {
+            if item.id == "restore-hidden" {
+                self.restore_hidden(app, None);
+            } else if let Some(path) = item.id.strip_prefix("restore:") {
+                self.restore_hidden(app, Some(path));
+            }
+        }
+        if out.close {
+            self.hidden_open = false;
+        }
+    }
+
+    fn viewport_options(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) -> f32 {
+        let t = Tokens::get();
+        let mut top = view.top()
+            + t.space_12
+            + if app.session.section.is_empty() { 0.0 } else { STATUS_HEIGHT }
+            + if self.locating() { STATUS_HEIGHT } else { 0.0 };
+        let left = view.left() + t.space_12;
+        let mut right = view.right() - t.space_12;
+        if let Some(compass) = app.viewer_compass_rect().filter(|r| r.intersects(view)) {
+            let available = compass.left() - t.space_12;
+            if available - left >= 215.0 {
+                right = right.min(available);
+            } else {
+                top = top.max(compass.bottom() + t.control_height + t.space_16);
+            }
+        }
+        let mut cursor = egui::pos2(left, top);
+        let mut bottom = view.top();
+        let mut area = |width: f32| {
+            if cursor.x > left && cursor.x + width > right {
+                cursor = egui::pos2(left, bottom + t.space_6);
+            }
+            let rect = Rect::from_min_size(cursor, egui::vec2(width.min((right - left).max(1.0)), t.control_height + t.space_8));
+            cursor.x = rect.right() + t.space_8;
+            bottom = rect.bottom();
+            rect
+        };
+        if self.focus.shows_opacity() && self.panel.has_selection() {
+            let mut opacity = self.focus.opacity();
+            let rect = area(247.0);
+            if percent_control(app, ui, rect, "不透明度", &mut opacity, 10) {
+                self.set_opacity(app, opacity);
+            }
+        }
+        if self.explode_open {
+            let mut percent = (self.explode_factor * 100.0).round() as u8;
+            let rect = area(221.0);
+            if percent_control(app, ui, rect, "拆解", &mut percent, 0) {
+                self.apply_explode_factor(app, f64::from(percent) / 100.0);
+            }
+        }
+        if self.focus.has_hidden() {
+            let mut rect = area(126.0);
+            rect = rect.translate(egui::vec2(right - rect.right(), 0.0));
+            self.hidden_menu(app, ui, rect);
+        }
+        bottom
     }
 
     fn box_pick_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
@@ -633,18 +1256,24 @@ impl Viewer {
         let any_selected = pending.hits.iter().any(|hit| self.panel.box_hit_selected(&self.rows, hit));
         let crossing = pending.crossing;
 
-        let nav_top = app.viewer_navigation_rect().map_or(view.bottom() - t.space_12, |nav| nav.top());
-        let width = 470.0_f32.min((view.width() - t.space_24).max(260.0));
-        let height = 74.0;
+        let nav_top = app.viewer_navigation_rect().filter(|r| r.intersects(view)).map_or(view.bottom() - t.space_12, |nav| nav.top());
+        let width = 470.0_f32.min((view.width() - t.space_24).max(1.0));
+        let height = if width < 240.0 {
+            240.0
+        } else if width < 420.0 {
+            132.0
+        } else {
+            91.0
+        };
         let left = (view.center().x - width * 0.5).max(view.left() + t.space_12);
         let top = (nav_top - height - t.space_12).max(view.top() + STATUS_HEIGHT + t.space_8);
         let area = Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
         let mut action = None;
         let mut card = ui.new_child(UiBuilder::new().id_salt("viewer-box-actions").max_rect(area).layout(Layout::top_down(Align::Min)));
-        let shown = Container::completion_notice_frame(ui.ctx())
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
-            .show(&mut card, |ui| {
-                ui.horizontal(|ui| {
+        let shown = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8)).show(
+            &mut card,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
                     let summary = if extra_count > 0 {
                         format!("框选命中 {total} 处（含 {extra_count} 件清单外）")
                     } else {
@@ -679,7 +1308,8 @@ impl Viewer {
                         action = Some("cancel");
                     }
                 });
-            });
+            },
+        );
         app.register_viewer_overlay(shown.response.rect);
         let Some(chosen) = action else { return };
         let Some(pending) = self.box_pending.take() else { return };
@@ -731,9 +1361,10 @@ impl Viewer {
     }
 
     pub fn show_all(&mut self, app: &mut SolveApp) {
-        if self.panel.counting() || self.panel.editing() || self.focus.choosing() {
+        if self.editing() {
             return;
         }
+        self.hidden_open = false;
         self.box_pending = None;
         if let Err(error) = self.focus.reset(app) {
             app.set_status(error, true);
@@ -755,7 +1386,7 @@ impl Viewer {
             app.set_status(format!("显示未更新，无法存图：{error}"), true);
             return;
         }
-        if self.panel.counting() || self.panel.editing() || self.focus.choosing() {
+        if self.editing() {
             app.set_status("请先完成点选或标注", true);
             return;
         }
@@ -998,8 +1629,15 @@ impl Viewer {
     }
 
     fn update_selection(&mut self, app: &mut SolveApp, changed: bool) -> bool {
+        if let Some(action) = self.panel.take_review() {
+            if let Err(error) = self.review_action(app, action) {
+                app.set_status(error, true);
+            }
+            return true;
+        }
         match self.panel.request() {
-            Some(ViewRequest::Locate(path)) => self.locate(app, path),
+            Some(ViewRequest::Claim(row)) => self.begin_claim(app, row),
+            Some(ViewRequest::Locate(path)) => self.locate_part(app, path),
             Some(ViewRequest::Whole) => self.show_all(app),
             Some(ViewRequest::Only) => {
                 self.focus.mode = Mode::Parts;
@@ -1050,16 +1688,24 @@ impl Viewer {
             self.focus.reset_scope();
         }
         let paths = self.focus.paths(&self.panel);
-        if let Err(error) = import::isolate(&mut app.session, &paths).and_then(|()| self.focus.refresh(app, &mut self.panel)) {
+        if let Err(error) = context::isolate(app, &paths).and_then(|()| self.focus.refresh(app, &mut self.panel)) {
             self.display_failed(app, error);
             return;
         }
+        self.finish_display(app, paths, false);
+    }
+
+    fn finish_display(&mut self, app: &mut SolveApp, paths: BTreeSet<String>, force_fit: bool) {
         self.return_to_group(app);
         self.display_error = None;
         self.remember_display(app);
-        if paths.is_empty() || !paths.is_subset(&self.shown) || self.shown.is_empty() {
+        if force_fit || paths.is_empty() || !paths.is_subset(&self.shown) || self.shown.is_empty() {
             // Taking a part away leaves the view where the user put it.
-            app.fit_view();
+            if self.focus.transparent() && !paths.is_empty() && !self.panel.counting() {
+                self.fit_selection(app);
+            } else {
+                app.fit_view();
+            }
         }
         self.shown = paths;
         self.panel.refresh_colours(app, true);
@@ -1067,7 +1713,7 @@ impl Viewer {
 
     /// The menu of the part right-clicked in the view.
     fn part_menu(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        if self.panel.counting() || self.panel.editing() || self.focus.choosing() || self.box_pending.is_some() {
+        if self.editing() || self.box_pending.is_some() {
             self.menu = None;
             app.viewer_menu = None;
             return;
@@ -1088,19 +1734,32 @@ impl Viewer {
         // (the only part of a file without an assembly has no placement)
         let path = picked(app).map(|part| part.path).unwrap_or_default();
         let mut items = self.panel.part_menu(&self.rows, &path);
-        if !app.is_clean() {
-            self.reference_actions(&path, &mut items);
-            let note = if self.panel.note_exists(app) { "编辑单件标注" } else { "单件标注" };
-            items.push(Item::action("note", note, "pin"));
-            items.push(Item::action("occurrence.properties", "属性", "info"));
-        }
+        self.reference_actions(&path, &mut items);
+        items.push(Item::action("normal", "正视此面", "square").key("N"));
+        items.push(Item::action("quick.face", "快测此面", "measure"));
+        let note = if self.panel.note_exists(app) { "编辑标注" } else { "添加标注" };
+        items.push(Item::action("note", note, "pin"));
+        items.push(Item::action("occurrence.properties", "属性", "info"));
         items.push(Item::action("whole", "显示整机", "isolate_off").on_if(self.panel.has_selection() || self.focus.has_hidden()));
         let menu = Menu::popup(ctx, Id::unique("part-menu"), MenuAnchor::Point(at), &items, fresh);
+        if let Some(rect) = menu.rect {
+            app.register_viewer_overlay(rect);
+        }
         self.menu = (!menu.close).then_some((at, false, target));
         let Some(row) = menu.picked else { return };
         match row.id.as_str() {
             "whole" => self.show_all(app),
-            "note" => self.panel.edit_note(app),
+            "note" => {
+                if app.is_clean() {
+                    app.show_clean(false);
+                }
+                self.panel.edit_note(app);
+            }
+            "normal" => self.run_command(app, "normal"),
+            "quick.face" => {
+                let part = picked(app);
+                self.measure_face(app, part);
+            }
             "reference" | "hide-part" => self.context_command(app, &row.id),
             "occurrence.properties" => app.start(&row.id),
             id => {
@@ -1120,6 +1779,16 @@ impl Viewer {
             return;
         }
         match id {
+            "picture" => self.save_picture(app),
+            "review.export" => {
+                if let Err(error) = self.review_action(app, ReviewAction::ExportCsv) {
+                    app.set_status(error, true);
+                }
+            }
+            "viewbook" => {
+                // v0.4.0 integration seam: the viewbook drawer uses this toggle.
+                self.viewbook_open = !self.viewbook_open;
+            }
             "bom.change" => {
                 if let Some(bom) = rfd::FileDialog::new().add_filter("生产物料清单", &["xls", "xlsx"]).pick_file() {
                     self.change_bom(app, ctx, Some(bom));
@@ -1130,7 +1799,7 @@ impl Viewer {
             "view.compare" => self.compare_view(app),
             "view.end_compare" => self.comparison = None,
             "view.load" => self.load_view(app),
-            "view.locate" => self.locate_selected(app),
+            "view.locate" => self.locate_group(app),
             "view.return" => self.return_to_group(app),
             "open" => {
                 app.home.open = true;
@@ -1155,6 +1824,34 @@ impl Viewer {
     }
 }
 
+fn percent_control(app: &mut SolveApp, ui: &mut Ui, rect: Rect, label: &str, value: &mut u8, min: u8) -> bool {
+    let t = Tokens::get();
+    let mut control = ui.new_child(UiBuilder::new().id_salt(("viewer-percent", label)).max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+    let shown = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(
+        &mut control,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            let compact = ui.available_width() < 174.0;
+            if !compact {
+                kit::text(ui, label, kit::Text::Inline);
+            }
+            let options = kit::Slider { integer: true, format: |v| format!("{v:.0}%"), ..Default::default() };
+            kit::slider(ui, value, min..=100, options).backing_on_hover_text(label.to_owned()).changed()
+        },
+    );
+    app.register_viewer_overlay(shown.response.rect);
+    shown.inner
+}
+
+fn shortcut(ctx: &egui::Context, modifiers: Modifiers, key: Key) -> bool {
+    ctx.input_mut(|input| {
+        let pressed = input.events.iter().any(|event| {
+            matches!(event, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. } if *k == key && m.matches_exact(modifiers))
+        });
+        pressed && input.consume_key(modifiers, key)
+    })
+}
+
 /// Close the exploded view's or the section's window as Cancel does: what it previews was made
 /// for the parts and the places shown before.
 pub fn close_display_dialog(app: &mut SolveApp) {
@@ -1170,9 +1867,20 @@ pub fn one_part(app: &SolveApp) -> bool {
 
 /// The part picked in the view, its placement named as the BOM rows name placements.
 fn picked(app: &SolveApp) -> Option<Picked> {
-    let [Sel::Occurrence { path }] = app.session.selection.as_slice() else { return None };
-    let name = app.session.occurrence_placement(path).ok()?.name;
-    Some(Picked { path: path.iter().map(u64::to_string).collect::<Vec<_>>().join("/"), name })
+    let [item] = app.session.selection.as_slice() else { return None };
+    selected_part(app, item)
+}
+
+fn path_text(path: &[u64]) -> String {
+    path.iter().map(u64::to_string).collect::<Vec<_>>().join("/")
+}
+
+fn selected_part(app: &SolveApp, item: &Sel) -> Option<Picked> {
+    match item {
+        Sel::Occurrence { path } => Some(Picked { path: path_text(path), name: app.session.occurrence_placement(path).ok()?.name }),
+        Sel::Body { name } => Some(Picked { path: format!("body:{name}"), name: name.clone() }),
+        _ => None,
+    }
 }
 
 impl viewer::Viewer for Viewer {
@@ -1189,11 +1897,13 @@ impl viewer::Viewer for Viewer {
             self.progress(ui);
         } else {
             self.start(app, ui);
+            start::drop_highlight(app, ui, ui.max_rect());
         }
     }
 
     fn file_rows(&self, app: &SolveApp) -> Vec<Item> {
         let idle = self.loading.is_none();
+        let ready = idle && !app.home.open && !app.is_loading_parts() && !self.editing() && !self.saving_picture();
         let mut rows = vec![Item::action("open", "打开装配…", "open").key("Ctrl+O").on_if(idle)];
         rows.extend(self.material_actions(idle && !app.home.open && !app.is_loading_parts() && !self.editing()));
         let recent =
@@ -1205,10 +1915,18 @@ impl viewer::Viewer for Viewer {
             Item::sep(),
             Item::action("find", "查找物料", "search").key("Ctrl+F").on_if(!app.home.open),
             Item::action("view.compare", self.comparison_label(), "layers").key("Alt+V").on_if(self.can_compare(app)),
-            Item::action("view.save", "保存视图…", "pin").key("Ctrl+S").on_if(!app.home.open && !app.is_loading_parts()),
-            Item::action("view.load", "载入视图…", "folder-open").key("Ctrl+L").on_if(!app.home.open && !app.is_loading_parts()),
+        ]);
+        if self.comparison.is_some() {
+            rows.push(Item::action("view.end_compare", "结束对比", "close"));
+        }
+        rows.extend([
+            Item::action("view.save", "保存视图…", "pin").key("Ctrl+S").on_if(ready),
+            Item::action("view.load", "载入视图…", "folder-open").key("Ctrl+L").on_if(ready),
+            Item::action("viewbook", "视图册", "layers").checked(self.viewbook_open).on_if(ready),
+            Item::action("picture", "保存图片…", "image").key("Ctrl+Shift+S").on_if(ready),
+            Item::action("review.export", "导出核对表…", "sheet").on_if(ready && self.panel.has_bom()),
             Item::action("clean", "只看图形", "maximize").key("F11").on_if(!app.home.open),
-            Item::action("dark", "深色界面", "contrast").checked(app.ui.dark),
+            Item::action("dark", if app.ui.dark { "浅色界面" } else { "深色界面" }, "contrast"),
             Item::sep(),
             Item::action("quit", "退出", "quit"),
         ]);
@@ -1224,6 +1942,9 @@ impl viewer::Viewer for Viewer {
     }
 
     fn panel_title(&self) -> String {
+        if let Some(draft) = &self.claim {
+            return format!("第 {} 行 · 已选 {} 件", draft.row, draft.paths.len());
+        }
         if self.focus.choosing() {
             return "选择背景零件".into();
         }
@@ -1243,6 +1964,10 @@ impl viewer::Viewer for Viewer {
     fn panel(&mut self, app: &mut SolveApp, ui: &mut Ui) {
         #[cfg(feature = "bench-view")]
         let _panel = solidcraft_engine::profile::span("desktop", "viewer.panel");
+        if self.claim.is_some() {
+            self.claim_panel(app, ui);
+            return;
+        }
         if let Some(message) = &self.import_warning {
             let t = Tokens::get();
             ui.horizontal(|ui| {
@@ -1268,24 +1993,45 @@ impl viewer::Viewer for Viewer {
     /// How many of the parts shown are still to be reviewed; a view alone, as in a picture, says
     /// which and why.
     fn overlay(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        if let Some(rect) = self.ribbon.menu_bounds.take() {
+            app.register_viewer_overlay(rect);
+        }
+        self.editor_focus = ui.memory(|m| m.focused()).filter(|_| ui.ctx().text_edit_focused());
+        self.remember_pick(app, ui);
         if let Some(rect) = app.viewport.rect {
             self.viewport = [rect.width(), rect.height()].map(|n| (n * ui.ctx().pixels_per_point()).round() as u32);
         }
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            start::drop_highlight(app, ui, view);
+            return;
+        }
+        let mut notice_top = view.top();
         if app.viewport.picking_part() && !app.is_clean() {
             let at = view.left_bottom() + egui::vec2(12.0, -48.0);
             let area = Rect::from_min_size(at, egui::vec2(156.0, 32.0));
             let mut notice = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)));
-            Container::completion_notice_frame(ui.ctx()).show(&mut notice, |ui| {
+            let shown = Container::completion_notice_frame(ui.ctx()).show(&mut notice, |ui| {
                 ui.spinner();
                 kit::text(ui, "精确拾取中", kit::Text::Inline);
             });
+            app.register_viewer_overlay(shown.response.rect);
+        }
+        if self.claim.is_some() {
+            self.claim_bar(app, ui, view);
+            self.viewport_controls_bar(app, ui, view);
+            return;
         }
         if self.positions.is_some() && !app.is_clean() {
             self.position_bar(app, ui, view);
         }
         if !app.is_clean() && !app.home.open {
-            self.viewport_controls_bar(app, ui, view);
+            if self.box_pending.is_none() {
+                self.viewport_controls_bar(app, ui, view);
+            }
             self.compass_roll_bar(app, ui, view);
+            if !self.editing() {
+                notice_top = self.viewport_options(app, ui, view);
+            }
             if self.box_pending.is_some() {
                 self.box_pick_bar(app, ui, view);
             }
@@ -1311,7 +2057,7 @@ impl viewer::Viewer for Viewer {
         }
         let warnings = self.panel.warnings(&self.rows);
         if warnings.is_empty() {
-            self.picture_overlays(app, ui, view, view.top());
+            self.picture_overlays(app, ui, view, notice_top);
             return;
         }
         let t = Tokens::get();
@@ -1321,8 +2067,10 @@ impl viewer::Viewer for Viewer {
                 // The section's status stands at the top.
                 area.min.y += STATUS_HEIGHT;
             }
+            area.min.y = area.min.y.max(notice_top + t.space_6);
             let mut corner = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
             let badge = kit::settings_state_badge(&mut corner, &format!("待复核 {}", warnings.len()), kit::SettingsBadgeTone::Warning);
+            app.register_viewer_overlay(badge.rect);
             if badge.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.panel.show_selected();
             }
@@ -1348,6 +2096,617 @@ mod tests {
     use crate::panel::tests::material;
     use serde_json::json;
     use solidcraft_ui_egui::scenario::Harness;
+
+    fn review_assembly() -> Result<(Harness, Viewer, [u64; 2]), String> {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        h.app.home.open = false;
+        let first = h.app.run("component.create", json!({"name":"Collar"}))?["occurrence"].as_u64().ok_or("collar")?;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0]}))?;
+        let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[50,0,0]}))?["occurrence"].as_u64().ok_or("copy")?;
+        h.app.run("component.activate", json!({"component":0}))?;
+        let mut v = Viewer::new(art::Pictures::load(&h.ctx)?);
+        let mut missing = material(8, "B", "销", &[]);
+        missing.state = BomMatchState::NotFound;
+        missing.candidates.clear();
+        v.bom = Some(PathBuf::from("example.xlsx"));
+        v.show(&mut h.app, vec![material(3, "A", "盖板", &[&first.to_string()]), missing], json!({}));
+        h.app.fit_view();
+        Ok((h, v, [first, second]))
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, modifiers, physical_key: None, pressed: true, repeat: false }
+    }
+
+    fn press(v: &mut Viewer, h: &mut Harness, key: Key) {
+        let mut released = key_event(key, Modifiers::NONE);
+        if let egui::Event::Key { pressed, .. } = &mut released {
+            *pressed = false;
+        }
+        let raw = egui::RawInput { events: vec![released.clone(), key_event(key, Modifiers::NONE), released], ..Default::default() };
+        h.ctx.run_ui(raw, |ui| v.follow(&mut h.app, ui.ctx())).textures_delta.clear();
+    }
+
+    #[test]
+    fn confirming_and_withdrawing_change_review_warnings_without_changing_the_group() -> Result<(), String> {
+        let (mut h, mut v, [a, _]) = review_assembly()?;
+        assert!(v.panel.select_exact(&v.rows, "A"));
+        assert_eq!(v.panel.warnings(&v.rows).len(), 1);
+        v.review_action(&mut h.app, ReviewAction::ConfirmRow(3))?;
+        assert_eq!(v.rows[0].state, BomMatchState::Confirmed);
+        assert!(v.panel.warnings(&v.rows).is_empty());
+        assert!(v.review_action(&mut h.app, ReviewAction::ConfirmRow(8)).is_err());
+        v.review_action(&mut h.app, ReviewAction::WithdrawRow(3))?;
+        assert_eq!(v.rows[0].state, BomMatchState::NeedsReview);
+        assert_eq!(v.panel.warnings(&v.rows).len(), 1);
+        assert_eq!(v.panel.paths(), BTreeSet::from([a.to_string()]));
+        assert!(v.review_action(&mut h.app, ReviewAction::ClaimRow { bom_row: 8, occurrences: vec![a.to_string(), "9999".into()] }).is_err());
+        assert_eq!(v.rows[1].state, BomMatchState::NotFound);
+        assert!(v.rows[1].candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn claim_accumulates_distinct_placements_and_cancel_restores_the_previous_camera_and_isolation() -> Result<(), String> {
+        let (mut h, mut v, [a, b]) = review_assembly()?;
+        let b_names = h.app.session.occurrence_bodies_shared(&[b], true).map_err(|e| e.to_string())?;
+        let body = b_names.first().ok_or("copy body")?;
+        assert!(v.panel.select_exact(&v.rows, "A"));
+        v.isolate(&mut h.app);
+        let before = h.app.cam;
+        assert!(!h.app.session.body_visible(body));
+        v.begin_claim(&mut h.app, 8);
+        assert!(h.app.session.body_visible(body));
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![b] }];
+        v.follow(&mut h.app, &h.ctx);
+        press(&mut v, &mut h, Key::Escape);
+        assert!(!v.editing());
+        assert_eq!(h.app.cam, before);
+        assert!(!h.app.session.body_visible(body));
+        assert_eq!(v.rows[1].state, BomMatchState::NotFound);
+        v.show_all(&mut h.app);
+        v.begin_claim(&mut h.app, 8);
+        v.finish_claim(&mut h.app, true);
+        assert!(v.editing(), "an empty claim cannot commit");
+        for id in [a, b, a] {
+            h.app.session.selection = vec![Sel::Occurrence { path: vec![id] }];
+            v.follow(&mut h.app, &h.ctx);
+        }
+        assert_eq!(v.claim.as_ref().unwrap().paths.len(), 2);
+        v.finish_claim(&mut h.app, true);
+        assert!(!v.editing());
+        assert_eq!(v.rows[1].state, BomMatchState::Confirmed);
+        assert_eq!(v.rows[1].candidates.iter().map(|g| g.count).sum::<u32>(), 2);
+        assert_eq!(v.panel.paths(), BTreeSet::from([a.to_string(), b.to_string()]));
+        v.review_action(&mut h.app, ReviewAction::WithdrawRow(8))?;
+        assert_eq!(v.rows[1].state, BomMatchState::NotFound);
+        assert!(v.panel.paths().is_empty());
+        v.panel.restore_shown();
+        assert!(!v.panel.selected().contains_key(&8));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_display_keeps_the_claim_draft_and_the_bom_unchanged() -> Result<(), String> {
+        let (mut h, mut v, [_, b]) = review_assembly()?;
+        // A combination at the browser's placement limit cannot take another path.
+        let group = (0..10_000).map(|i| format!("99/{i}")).collect::<Vec<_>>();
+        v.panel.restore_selection(BTreeMap::from([(3, group.clone())]));
+        v.begin_claim(&mut h.app, 8);
+        let preview = h.app.session.visibility.clone();
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![b] }];
+        v.follow(&mut h.app, &h.ctx);
+        v.finish_claim(&mut h.app, true);
+        assert_eq!(v.claim.as_ref().ok_or("lost claim")?.paths, BTreeSet::from([vec![b]]));
+        assert_eq!(v.rows[1].state, BomMatchState::NotFound);
+        assert!(v.rows[1].candidates.is_empty() && v.claimed_rows.is_empty());
+        assert_eq!(v.panel.selected().get(&3), Some(&group));
+        assert_eq!(h.app.session.visibility, preview);
+        assert!(h.app.status.is_some());
+        v.finish_claim(&mut h.app, false);
+        assert!(!v.editing());
+        Ok(())
+    }
+
+    #[test]
+    fn claiming_suspends_tools_and_ignores_a_context_click() -> Result<(), String> {
+        let (mut h, mut v, [a, b]) = review_assembly()?;
+        v.run_command(&mut h.app, "inspect.measure");
+        assert!(h.app.dialog.is_some());
+        v.begin_claim(&mut h.app, 8);
+        assert!(h.app.dialog.is_none());
+        press(&mut v, &mut h, Key::B);
+        assert!(h.app.viewer_box_mode());
+        press(&mut v, &mut h, Key::B);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![a] }];
+        v.follow(&mut h.app, &h.ctx);
+        h.app.viewer_menu = Some(egui::pos2(200., 100.));
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![b] }];
+        v.follow(&mut h.app, &h.ctx);
+        assert_eq!(v.claim.as_ref().ok_or("claim")?.paths, BTreeSet::from([vec![a]]));
+        assert_eq!(h.app.session.selection, [Sel::Occurrence { path: vec![a] }]);
+        v.finish_claim(&mut h.app, false);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Measure { .. })));
+        v.run_command(&mut h.app, "inspect.measure");
+        v.run_command(&mut h.app, "section.y");
+        let before = h.app.session.section_state();
+        assert!(!before.planes.is_empty());
+        v.begin_claim(&mut h.app, 8);
+        assert!(h.app.session.section.is_empty() && h.app.dialog.is_none());
+        press(&mut v, &mut h, Key::Escape);
+        assert_eq!(h.app.session.section_state(), before);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Section { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn a_placed_part_uses_the_picked_brep_face_for_normal_and_quick_measure() -> Result<(), String> {
+        let (mut h, v, [_, b]) = review_assembly()?;
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(v));
+        h.app.set_viewer(viewer.clone());
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.fit_view();
+        h.frames(3);
+        h.run(&json!([{"click":{"world":[55,5,10]}},{"frames":3}]))?;
+        while h.app.viewport.picking_part() {
+            std::thread::yield_now();
+            h.frame();
+        }
+        let mut v = viewer.borrow_mut();
+        let whole = [Sel::Occurrence { path: vec![b] }];
+        assert_eq!(h.app.session.selection, whole);
+        assert!(v.face_ray.is_some());
+        let expected = h.app.session.occurrence_bodies_shared(&[b], true).map_err(|e| e.to_string())?;
+        let target = picked(&h.app);
+        let face = v.picked_face(&mut h.app, target.clone())?;
+        assert!(matches!(&face, Sel::Face { body, point, .. } if expected.contains(body) && (point.z - 10.).abs() < 1e-7));
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Front);
+        let previous = h.app.cam;
+        press(&mut v, &mut h, Key::N);
+        assert!(h.app.cam_anim.is_some() || h.app.cam != previous);
+        assert_eq!(h.app.session.selection, whole);
+        v.measure_face(&mut h.app, target);
+        assert_eq!(h.app.session.selection, [face]);
+        assert!(h.app.preferences.quick_measure && h.app.dialog.is_none());
+        press(&mut v, &mut h, Key::H);
+        assert!(v.focus.hidden().contains_key(&b.to_string()));
+        assert_eq!(h.app.session.display_opacity(&expected[0]), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn secondary_click_on_an_unlisted_copy_opens_the_real_part_menu_and_adds_it_once() -> Result<(), String> {
+        let (mut h, v, [_, b]) = review_assembly()?;
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(v));
+        h.app.set_viewer(viewer.clone());
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.fit_view();
+        h.frames(3);
+        let point = Vec3::new(55., 5., 10.);
+        let click = |h: &mut Harness| -> Result<(), String> {
+            let proj = solidcraft_ui_egui::viewport::projection(&h.app, h.app.viewport.rect.ok_or("viewport")?);
+            let pos = proj.to_screen(point).ok_or("part off screen")?;
+            let event = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(pos), event(true)]);
+            h.frame_with(vec![event(false)]);
+            while h.app.viewport.picking_part() {
+                std::thread::yield_now();
+                h.frame();
+            }
+            h.frames(3);
+            Ok(())
+        };
+        viewer.borrow_mut().follow(&mut h.app, &h.ctx);
+        h.app.set_viewer_box_mode(true);
+        click(&mut h)?;
+        let target = picked(&h.app);
+        assert!(matches!(viewer.borrow().picked_face(&mut h.app, target)?, Sel::Face { .. }));
+        h.app.set_viewer_box_mode(false);
+        for id in ["extra.only", "extra.toggle", "reference", "hide-part", "normal", "note", "quick.face"] {
+            assert!(solidcraft_ui_egui::scenario::handle_at(&format!("menu:{id}")).is_some(), "{id}");
+        }
+        h.run(&json!([{"click":{"handle":"menu:extra.toggle"}},{"frames":3}]))?;
+        assert_eq!(viewer.borrow().panel.extra_selection(), &BTreeSet::from([b.to_string()]));
+        assert!(viewer.borrow().panel.selected().is_empty());
+        click(&mut h)?;
+        h.run(&json!([{"click":{"handle":"menu:extra.toggle"}},{"frames":3}]))?;
+        assert!(!viewer.borrow().panel.has_selection());
+        assert!(!h.app.viewport.picking_part() && h.app.session.selection.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn double_click_quick_measures_without_changing_the_group_or_opening_a_dialog() -> Result<(), String> {
+        let (mut h, v, [a, _]) = review_assembly()?;
+        let front = h.app.run("occurrence.copy", json!({"occurrence":a,"translate":[0,0,20]}))?["occurrence"].as_u64().ok_or("front")?;
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(v));
+        h.app.set_viewer(viewer.clone());
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.fit_view();
+        h.frames(3);
+        let proj = solidcraft_ui_egui::viewport::projection(&h.app, h.app.viewport.rect.ok_or("viewport")?);
+        let pos = proj.to_screen(Vec3::new(5., 5., 30.)).ok_or("part off screen")?;
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for _ in 0..2 {
+            h.frame_with(vec![egui::Event::PointerMoved(pos), button(true)]);
+            h.frame_with(vec![button(false)]);
+        }
+        while h.app.viewport.picking_part() {
+            std::thread::yield_now();
+            h.frame();
+        }
+        viewer.borrow_mut().follow(&mut h.app, &h.ctx);
+        let names = h.app.session.occurrence_bodies_shared(&[front], true).map_err(|e| e.to_string())?;
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { body, .. }] if names.contains(body)));
+        assert!(!viewer.borrow().panel.has_selection());
+        assert!(h.app.dialog.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn claim_rejects_context_clicks_without_cancelling_a_pending_primary_pick() -> Result<(), String> {
+        let (mut h, v, [_, b]) = review_assembly()?;
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(v));
+        h.app.set_viewer(viewer.clone());
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        viewer.borrow_mut().begin_claim(&mut h.app, 8);
+        h.frames(3);
+        let proj = solidcraft_ui_egui::viewport::projection(&h.app, h.app.viewport.rect.ok_or("viewport")?);
+        h.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen_rect = Some(h.ctx.input(|i| i.viewport_rect()));
+        // Mirror the host: the viewer sees input before the shell handles the viewport.
+        let mut frame = |events| {
+            let mut out = h.ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                viewer.borrow_mut().follow(&mut h.app, ui.ctx());
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            out.textures_delta.clear();
+            h.app.viewport.picking_part()
+        };
+        let left = proj.to_screen(Vec3::new(5., 5., 10.)).ok_or("left part")?;
+        let right = proj.to_screen(Vec3::new(55., 5., 10.)).ok_or("right part")?;
+        let mut click = |pos, button| {
+            let event = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            frame(vec![egui::Event::PointerMoved(pos), event(true)]);
+            frame(vec![event(false)])
+        };
+        assert!(!click(left, egui::PointerButton::Secondary));
+        assert!(click(right, egui::PointerButton::Primary));
+        click(left, egui::PointerButton::Secondary);
+        click(left, egui::PointerButton::Secondary);
+        for _ in 0..120 {
+            if !frame(Vec::new()) {
+                break;
+            }
+        }
+        frame(Vec::new());
+        assert!(!h.app.viewport.picking_part());
+        assert_eq!(viewer.borrow().claim.as_ref().ok_or("claim")?.paths, BTreeSet::from([vec![b]]));
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_primary_and_unlisted_copy_restore_separately_at_the_current_opacity() -> Result<(), String> {
+        let (mut h, mut v, [a, b]) = review_assembly()?;
+        let first = h.app.session.occurrence_bodies_shared(&[a], true).map_err(|e| e.to_string())?;
+        let other = h.app.session.occurrence_bodies_shared(&[b], true).map_err(|e| e.to_string())?;
+        let (one, two) = (&first[0], &other[0]);
+        assert!(v.panel.select_exact(&v.rows, "A"));
+        v.isolate(&mut h.app);
+        v.run_command(&mut h.app, "others.transparent");
+        v.set_opacity(&mut h.app, 45);
+        assert!(h.app.session.body_visible(two), "real transparency must bypass the fixed ghost fade");
+        v.follow(&mut h.app, &h.ctx);
+        assert!(v.panel.has_selection());
+        assert_eq!(h.app.session.display_opacity(two), 0.45);
+        assert_eq!(h.app.session.display_opacity(one), 1.0);
+        press(&mut v, &mut h, Key::H);
+        assert_eq!(h.app.session.display_opacity(one), 0.0);
+        assert!(v.panel.selected().contains_key(&3));
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![b] }];
+        v.context_command(&mut h.app, "hide-part");
+        assert_eq!(v.focus.counts().1, 2);
+        assert_eq!(h.app.session.display_opacity(two), 0.0);
+        v.restore_hidden(&mut h.app, Some(&a.to_string()));
+        assert_eq!(h.app.session.display_opacity(one), 1.0);
+        assert_eq!(h.app.session.display_opacity(two), 0.0);
+        v.set_opacity(&mut h.app, 20);
+        v.restore_hidden(&mut h.app, None);
+        assert_eq!(h.app.session.display_opacity(two), 0.2);
+        v.run_command(&mut h.app, "others.hidden");
+        assert!(!h.app.session.body_visible(two));
+        assert_eq!(h.app.session.display_opacity(two), 1.0);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![b] }];
+        v.context_command(&mut h.app, "reference");
+        assert!(v.focus.mode == Mode::Detail);
+        v.set_opacity(&mut h.app, 65);
+        assert_eq!(h.app.session.display_opacity(two), 0.65);
+        v.show_all(&mut h.app);
+        assert_eq!(h.app.session.display_opacity(two), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn escape_in_a_search_finishes_the_edit_without_dropping_the_reference_draft() -> Result<(), String> {
+        let (mut h, mut v, _) = review_assembly()?;
+        assert!(v.panel.select_exact(&v.rows, "A"));
+        v.context_command(&mut h.app, "references");
+        assert!(v.focus.choosing());
+        let mut query = "盖板".to_owned();
+        let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+            kit::search_field(ui, ui.make_persistent_id("fixture-search"), &mut query, "搜索").request_focus();
+            assert!(ui.ctx().text_edit_focused());
+            v.follow(&mut h.app, ui.ctx());
+        });
+        output.textures_delta.clear();
+        press(&mut v, &mut h, Key::Escape);
+        assert!(v.focus.choosing());
+        press(&mut v, &mut h, Key::Escape);
+        assert!(!v.focus.choosing());
+        Ok(())
+    }
+
+    #[test]
+    fn viewer_keys_preserve_input_focus_and_the_users_quick_measure_choice() -> Result<(), String> {
+        let (mut h, mut v, [a, _]) = review_assembly()?;
+        assert!(h.app.preferences.quick_measure);
+        v.run_command(&mut h.app, "quick.measure");
+        v.show(&mut h.app, Vec::new(), json!({}));
+        assert!(!h.app.preferences.quick_measure);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![a] }];
+        let camera = h.app.cam;
+        let mut search = String::new();
+        let raw = egui::RawInput {
+            events: [Key::H, Key::F, Key::M, Key::N, Key::B].into_iter().map(|k| key_event(k, Modifiers::NONE)).collect(),
+            ..Default::default()
+        };
+        let mut output = h.ctx.run_ui(raw, |ui| {
+            let id = ui.make_persistent_id("test-search");
+            kit::search_field(ui, id, &mut search, "查找").request_focus();
+            v.follow(&mut h.app, ui.ctx());
+            assert!([Key::H, Key::F, Key::M, Key::N, Key::B].iter().all(|k| ui.input(|i| i.key_pressed(*k))));
+            ui.memory_mut(|m| m.surrender_focus(id));
+        });
+        output.textures_delta.clear();
+        assert_eq!(h.app.cam, camera);
+        assert!(!v.focus.has_hidden() && !h.app.viewer_box_mode() && h.app.dialog.is_none());
+        let shift_save = Modifiers::COMMAND | Modifiers::SHIFT;
+        let raw = egui::RawInput { events: vec![key_event(Key::S, shift_save)], ..Default::default() };
+        let mut output = h.ctx.run_ui(raw, |ui| {
+            assert!(!shortcut(ui.ctx(), Modifiers::COMMAND, Key::S));
+            assert!(shortcut(ui.ctx(), shift_save, Key::S));
+        });
+        output.textures_delta.clear();
+        press(&mut v, &mut h, Key::F);
+        assert!(h.app.cam.distance < camera.distance);
+        press(&mut v, &mut h, Key::B);
+        assert!(h.app.viewer_box_mode());
+        press(&mut v, &mut h, Key::Escape);
+        assert!(!h.app.viewer_box_mode());
+        press(&mut v, &mut h, Key::M);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Measure { .. })));
+        press(&mut v, &mut h, Key::M);
+        assert!(h.app.dialog.is_none());
+        v.run_command(&mut h.app, "section.z");
+        press(&mut v, &mut h, Key::Escape);
+        assert!(h.app.session.section.is_empty() && h.app.dialog.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_loose_body_has_a_menu_and_can_be_hidden_without_inventing_an_occurrence() -> Result<(), String> {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Housing"}))?;
+        let mut viewer = Viewer::new(art::Pictures::load(&h.ctx)?);
+        viewer.show(&mut h.app, Vec::new(), json!({}));
+        h.app.session.selection = vec![Sel::Body { name: "Housing".into() }];
+        let part = picked(&h.app).ok_or("loose body")?;
+        assert!(viewer.panel.run_part_menu(&[], &part.path, "extra.only").0);
+        viewer.update_selection(&mut h.app, true);
+        assert!(h.app.session.visibility.before_isolate.is_some());
+        assert!(viewer.display_error.is_none());
+        viewer.panel.try_refresh_colours(&mut h.app, true)?;
+        viewer.run_command(&mut h.app, "hide-part");
+        assert_eq!(h.app.session.display_opacity("Housing"), 0.0);
+        viewer.run_command(&mut h.app, "restore-hidden");
+        assert_eq!(h.app.session.display_opacity("Housing"), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_drop_target_shows_the_action_for_the_current_file_and_page() {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        for (home, file, expected) in [
+            (true, "fixture.stp", "松开以打开图纸"),
+            (false, "parts.XLSX", "松开以关联物料清单"),
+            (false, "left.view.json", "松开以载入视图"),
+            (true, "left.view.json", "请先打开对应的 STEP 图纸"),
+            (false, "parts.csv", "当前物料清单仅支持 .xlsx/.xls"),
+        ] {
+            h.app.home.open = home;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360., 240.))),
+                hovered_files: vec![egui::HoveredFile { path: Some(file.into()), ..Default::default() }],
+                ..Default::default()
+            };
+            let mut out = h.ctx.run_ui(input, |ui| start::drop_highlight(&mut h.app, ui, ui.max_rect()));
+            out.textures_delta.clear();
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, [expected]);
+        }
+    }
+
+    #[test]
+    fn explode_controls_stay_available_at_zero_and_clear_when_changing_assemblies() -> Result<(), String> {
+        let (mut h, mut v, _) = review_assembly()?;
+        v.run_command(&mut h.app, "explode");
+        assert!(v.explode_open && v.explode_factor > 0.);
+        v.apply_explode_factor(&mut h.app, 1.2);
+        assert_eq!(v.explode_factor, 1.);
+        v.apply_explode_factor(&mut h.app, 0.);
+        assert!(v.explode_open && v.explode_factor == 0.);
+        v.apply_explode_factor(&mut h.app, 0.24);
+        v.run_row(&mut h.app, &h.ctx, "viewbook");
+        assert!(v.viewbook_open);
+        v.show(&mut h.app, Vec::new(), json!({}));
+        assert!(!v.viewbook_open && !v.explode_open);
+        assert_eq!(v.explode_factor, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_views_and_csv_do_not_replace_a_valid_pair_or_start_an_import() -> Result<(), String> {
+        let (mut h, mut v, _) = review_assembly()?;
+        let original = (PathBuf::from("assembly.STP"), PathBuf::from("parts.XlSx"));
+        h.app.home.open = true;
+        v.choose([original.1.clone(), original.0.clone()]);
+        let view = PathBuf::from("detail.VIEW.JSON");
+        assert_eq!(start::Input::of(&view), Ok(start::Input::View));
+        assert_eq!(start::Input::of(std::path::Path::new("model.step")), Ok(start::Input::Step));
+        assert_eq!(start::Input::of(std::path::Path::new("parts.xls")), Ok(start::Input::Bom));
+        assert!(start::Input::of(std::path::Path::new("other.json")).is_err());
+        v.drop_files(&mut h.app, &h.ctx, [view.clone()]);
+        assert!(v.error.contains("STEP") && v.loading.is_none());
+        v.drop_files(&mut h.app, &h.ctx, [PathBuf::from("bom.CSV")]);
+        assert_eq!(v.error, "当前物料清单仅支持 .xlsx/.xls");
+        assert_eq!((v.step.clone(), v.bom.clone()), (Some(original.0), Some(original.1)));
+        h.app.home.open = false;
+        v.drop_files(&mut h.app, &h.ctx, [view]);
+        assert!(!h.app.home.open && h.app.status.is_some() && v.loading.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_view_drop_restores_the_imported_steps_camera_and_rejects_a_different_source() -> Result<(), String> {
+        use solidcraft_ui_egui::viewer::Viewer as _;
+        let (mut h, mut v, _) = review_assembly()?;
+        let step = h.dir.join("copies.step");
+        h.app.session.execute("file.export", &json!({"path": step})).map_err(|e| e.to_string())?;
+        let import::Loaded::Assembly { session, materials, .. } = import::load(&step, None, None)? else { return Err("expected STEP".into()) };
+        h.app.session = *session;
+        v.adopt(&mut h.app, materials, None);
+        v.viewport = [800, 600];
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.fit_view();
+        let mut saved = v.snapshot(&h.app)?;
+        let view = h.dir.join("assembly.view.json");
+        snapshot::write(&view, &saved)?;
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Front);
+        let front = h.app.cam;
+        v.drop_files(&mut h.app, &h.ctx, [view.clone()]);
+        assert!(!h.app.home.open && v.loading.is_none());
+        assert!(h.app.status.as_ref().is_some_and(|(label, _, error)| label == "已载入视图" && !*error));
+        assert_ne!(h.app.cam, front);
+        assert_eq!(v.snapshot(&h.app)?.camera.up, saved.camera.up);
+        v.compare_view(&mut h.app);
+        let rows = v.file_rows(&h.app);
+        for id in ["picture", "review.export", "view.end_compare"] {
+            assert!(rows.iter().any(|r| r.id == id), "{id}");
+        }
+        v.run_row(&mut h.app, &h.ctx, "view.end_compare");
+        assert!(!v.comparing());
+        saved.step_sha256 = "0".repeat(64);
+        snapshot::write(&view, &saved)?;
+        h.app.cam = front;
+        v.drop_files(&mut h.app, &h.ctx, [view]);
+        assert_eq!(h.app.cam, front);
+        assert!(h.app.status.as_ref().is_some_and(|(label, _, error)| *error && label.contains("不一致")));
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_a_transparent_view_reveals_its_background_before_framing() -> Result<(), String> {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        h.app.home.open = false;
+        let step = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step");
+        let import::Loaded::Assembly { session, materials, .. } = import::load(&step, None, None)? else { return Err("expected STEP".into()) };
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(Viewer::new(art::Pictures::load(&h.ctx)?)));
+        h.app.set_viewer(viewer.clone());
+        assert!(h.app.take_viewer_session(*session));
+        h.app.open_in_steps();
+        viewer.borrow_mut().adopt(&mut h.app, materials, None);
+        for _ in 0..120 {
+            h.frame();
+            if !h.app.is_loading_parts() {
+                break;
+            }
+        }
+        assert!(!h.app.is_loading_parts());
+        let v = &mut *viewer.borrow_mut();
+        v.viewport = [1440, 800];
+        let first = &v.rows[0];
+        let placed: Vec<_> = first.candidates[0].occurrences.iter().filter(|id| id.contains('/')).collect();
+        let [selected, other] = placed.as_slice() else { return Err("expected two placed cylinders".into()) };
+        let second = h.app.session.occurrence_bodies_shared(&import::path_ids(other)?, true).map_err(|e| e.to_string())?;
+        assert!(v.panel.only(first, selected));
+        v.update_selection(&mut h.app, true);
+        assert!(!h.app.session.body_visible(&second[0]));
+        v.run_command(&mut h.app, "perspective");
+        v.run_command(&mut h.app, "others.transparent");
+        v.set_opacity(&mut h.app, 60);
+        assert!(v.focus.transparent() && h.app.session.body_visible(&second[0]));
+        let saved = v.snapshot(&h.app)?;
+        v.run_command(&mut h.app, "others.hidden");
+        assert!(!h.app.session.body_visible(&second[0]));
+        v.viewport = [720, 800];
+        v.restore_view(&mut h.app, &saved)?;
+        assert!(h.app.session.body_visible(&second[0]));
+        assert_eq!(h.app.session.display_opacity(&second[0]), 0.6);
+        assert!(v.focus.transparent());
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_tools_stay_inside_a_narrow_strip_beside_the_bom() -> Result<(), String> {
+        use solidcraft_ui_egui::scenario::{clear_handles, rect_of};
+        let (mut h, mut v, _) = review_assembly()?;
+        for width in [120., 146., 201., 322.] {
+            clear_handles();
+            let view = Rect::from_min_size(egui::pos2(374., 158.), egui::vec2(width, 530.));
+            let mut output = h.ctx.run_ui(Default::default(), |ui| v.viewport_controls_bar(&mut h.app, ui, view));
+            output.textures_delta.clear();
+            let labels: &[&str] = if width < 220. { &["视口工具"] } else { &["摆正", "框选", "拆解"] };
+            for label in labels {
+                let rect = rect_of(&format!("dialog:button::{label}")).ok_or_else(|| format!("missing {label} at {width}"))?;
+                assert!(view.contains_rect(rect), "{label} {rect:?} {view:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_viewport_hidden_menu_restores_only_the_clicked_copy_then_all() -> Result<(), String> {
+        use solidcraft_ui_egui::scenario::rect_of;
+        let (mut h, v, [a, b]) = review_assembly()?;
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(v));
+        h.app.set_viewer(viewer.clone());
+        h.frames(3);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![a] }, Sel::Occurrence { path: vec![b] }];
+        press(&mut viewer.borrow_mut(), &mut h, Key::H);
+        h.frames(3);
+        let badge = "dialog:button::已隐藏 2 件";
+        let chip = rect_of(badge).ok_or("hidden menu")?;
+        assert!(h.app.viewport.rect.is_some_and(|r| r.contains_rect(chip)));
+        h.run(&json!([{"click":{"handle":badge}},{"frames":2},{"click":{"handle":format!("menu:restore:{b}")}},{"frames":2}]))?;
+        assert_eq!(viewer.borrow().focus.hidden().keys().cloned().collect::<Vec<_>>(), [a.to_string()]);
+        h.run(&json!([{"click":{"handle":"dialog:button::已隐藏 1 件"}},{"frames":2},{"click":{"handle":"menu:restore-hidden"}}]))?;
+        assert!(!viewer.borrow().focus.has_hidden());
+        assert!(h.app.session.selection.is_empty() && !h.app.viewport.picking_part());
+        Ok(())
+    }
 
     #[test]
     fn pending_images_are_cancelled_before_the_window_or_document_changes() -> Result<(), String> {
@@ -1539,10 +2898,7 @@ mod tests {
         h.app.run("component.activate", json!({"component":0}))?;
         let viewer = std::rc::Rc::new(std::cell::RefCell::new(Viewer::new(crate::art::Pictures::load(&h.ctx)?)));
         h.app.set_viewer(viewer.clone());
-        let rows = vec![
-            material(1, "AA", "A", &[&first.to_string()]),
-            material(2, "BB", "B", &[&second.to_string()]),
-        ];
+        let rows = vec![material(1, "AA", "A", &[&first.to_string()]), material(2, "BB", "B", &[&second.to_string()])];
         viewer.borrow_mut().show(&mut h.app, rows, json!({}));
         h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
         h.app.fit_view();
@@ -1555,13 +2911,14 @@ mod tests {
         }
 
         let click = |h: &mut Harness, pos: egui::Pos2| {
-            tick(h, vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-            ]);
-            tick(h, vec![
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
-            ]);
+            tick(
+                h,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                ],
+            );
+            tick(h, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
             tick(h, Vec::new());
         };
 
@@ -1599,16 +2956,22 @@ mod tests {
         }
         let start = egui::pos2(min_x - 8.0, min_y - 8.0);
         let end = egui::pos2(max_x + 8.0, max_y + 8.0);
-        tick(&mut h, vec![
-            egui::Event::PointerMoved(start),
-            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-        ]);
+        tick(
+            &mut h,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
         tick(&mut h, vec![egui::Event::PointerMoved(end)]);
         assert!(h.app.viewport.boxsel.is_some(), "mid-drag must paint boxsel marquee");
-        tick(&mut h, vec![
-            egui::Event::PointerMoved(end),
-            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
-        ]);
+        tick(
+            &mut h,
+            vec![
+                egui::Event::PointerMoved(end),
+                egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
         tick(&mut h, Vec::new());
         tick(&mut h, Vec::new());
         let pending = viewer.borrow().box_pending.as_ref().map(|p| p.hits.iter().map(|hit| hit.path.clone()).collect::<Vec<_>>());
@@ -1619,6 +2982,34 @@ mod tests {
         click(&mut h, only_btn);
         assert_eq!(viewer.borrow().panel.paths(), BTreeSet::from([first.to_string()]));
         assert!(viewer.borrow().box_pending.is_none());
+
+        // Reuse the same marquee while claiming. It must feed the draft, not the group toolbar.
+        {
+            let mut v = viewer.borrow_mut();
+            v.show_all(&mut h.app);
+            v.bom = Some(PathBuf::from("parts.xlsx"));
+            let mut row = material(7, "C", "销", &[]);
+            row.state = BomMatchState::NotFound;
+            row.candidates.clear();
+            v.show(&mut h.app, vec![row], json!({}));
+            v.begin_claim(&mut h.app, 7);
+        }
+        h.frames(3);
+        let select = solidcraft_ui_egui::scenario::handle_at("dialog:button::框选").ok_or("claim box tool")?;
+        click(&mut h, select);
+        assert!(h.app.viewer_box_mode());
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        tick(&mut h, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        tick(&mut h, vec![egui::Event::PointerMoved(end)]);
+        tick(&mut h, vec![button(end, false)]);
+        tick(&mut h, Vec::new());
+        assert_eq!(viewer.borrow().claim.as_ref().ok_or("claim lost")?.paths, BTreeSet::from([vec![first]]));
+        assert!(viewer.borrow().box_pending.is_none());
+        let done = solidcraft_ui_egui::scenario::handle_at("dialog:button::完成认领").ok_or("finish claim")?;
+        click(&mut h, done);
+        assert!(viewer.borrow().claim.is_none());
+        assert_eq!(viewer.borrow().rows[0].state, BomMatchState::Confirmed);
+        assert_eq!(viewer.borrow().panel.paths(), BTreeSet::from([first.to_string()]));
         Ok(())
     }
 }
