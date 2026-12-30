@@ -282,10 +282,42 @@ pub enum ViewerOthers {
     Wireframe,
 }
 
+/// 一个剖切平面。origin 为世界坐标上的一点，normal 为单位法向，保留法向正侧。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerSectionPlane {
+    pub origin: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+/// 标注气泡相对自动排版位置的偏移，单位为逻辑像素。
+/// 汇总标注按 BOM 行号记，单件标注按安装位置或独立实体的名称记。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub enum ViewerLabelOffset {
+    Row {
+        row: u32,
+        offset: [f32; 2],
+    },
+    Placement {
+        placement: ViewerPlacement,
+        offset: [f32; 2],
+    },
+    Body {
+        name: String,
+        offset: [f32; 2],
+    },
+}
+
 /// references 是背景件，hidden 是暂时隐藏的遮挡件，opacity 为背景不透明度百分比。
 /// locator 表示整机定位小窗。style 的 0、1、2、3 分别表示带边着色、着色、线框、含隐藏边着色。
 /// auto_colors 和 summaries 是分色和汇总标注的默认开关。rows 记录逐行覆盖，notes 记录单件标注。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// sections 是剖切平面，extra_selection 是清单外的选件，explode_factor 是拆解进度。
+/// label_offsets 记录手工拖动过的标注气泡，inset_offset 记录整机定位小窗的拖动位移。
+/// 后五个字段是 v0.4.0 新增，缺省时序列化与 v0.3.x 完全一致。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ViewerDisplay {
@@ -300,6 +332,18 @@ pub struct ViewerDisplay {
     pub summaries: bool,
     pub rows: Vec<ViewerRowStyle>,
     pub notes: Vec<ViewerNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<ViewerSectionPlane>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_selection: Vec<ViewerPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub explode_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_offsets: Vec<ViewerLabelOffset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inset_offset: Option<[f32; 2]>,
 }
 
 /// row 为清单行号，label 为汇总标注开关，title 为空时按物料名称和图号生成。
@@ -329,4 +373,65 @@ pub enum ViewerNote {
         name: String,
         text: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A v0.3.1 view: no field v0.4.0 added is present.
+    const OLD: &str = r#"{
+        "version": 1,
+        "title": "old",
+        "stepSha256": "aa",
+        "bomSha256": null,
+        "engineRevision": "bb",
+        "camera": {"eye": [0.0, 0.0, 10.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "projection": "orthographic", "scale": 10.0},
+        "viewport": [800, 600],
+        "focus": [],
+        "display": {
+            "scope": "parts",
+            "references": [],
+            "hidden": [],
+            "opacity": 100,
+            "locator": true,
+            "others": "hidden",
+            "style": 0,
+            "autoColors": false,
+            "summaries": true,
+            "rows": [],
+            "notes": []
+        }
+    }"#;
+
+    #[test]
+    fn a_view_saved_before_v040_still_loads_and_writes_the_same_keys() {
+        let view: crate::ViewerSnapshot = serde_json::from_str(OLD).expect("old view");
+        let display = view.display.as_ref().expect("display");
+        assert!(display.sections.is_empty());
+        assert!(display.label_offsets.is_empty());
+        assert_eq!(display.inset_offset, None);
+        let again: serde_json::Value = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        let old: serde_json::Value = serde_json::from_str(OLD).unwrap();
+        assert_eq!(again, old);
+    }
+
+    #[test]
+    fn the_new_fields_round_trip_when_set() {
+        let mut view: crate::ViewerSnapshot = serde_json::from_str(OLD).expect("old view");
+        let display = view.display.as_mut().expect("display");
+        display.sections.push(ViewerSectionPlane { origin: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0] });
+        display.extra_selection.push(ViewerPlacement { id: "1/2".into(), path: vec!["a".into(), "b".into()] });
+        display.explode_factor = Some(0.5);
+        display.label_offsets.push(ViewerLabelOffset::Row { row: 3, offset: [12.0, -4.0] });
+        display.label_offsets.push(ViewerLabelOffset::Body { name: "Lid".into(), offset: [1.0, 2.0] });
+        display.inset_offset = Some([-30.0, 12.0]);
+        let text = serde_json::to_string(&view).unwrap();
+        let back: crate::ViewerSnapshot = serde_json::from_str(&text).expect("round trip");
+        assert_eq!(back, view);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["display"]["sections"][0]["origin"], serde_json::json!([1.0, 2.0, 3.0]));
+        assert_eq!(value["display"]["labelOffsets"][0]["kind"], "row");
+        assert_eq!(value["display"]["insetOffset"], serde_json::json!([-30.0, 12.0]));
+    }
 }

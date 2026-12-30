@@ -7,7 +7,7 @@ use solidcraft_engine::kernel::api::Vec3;
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 use solidcraft_ui_egui::SolveApp;
 use solidcraft_viewport::{Camera, vec::Vec3Ops as _};
-use sop_model::{Projection, ViewerDisplay, ViewerFocus, ViewerMaterial, ViewerOthers, ViewerScope, ViewerSnapshot};
+use sop_model::{Projection, ViewerDisplay, ViewerFocus, ViewerMaterial, ViewerOthers, ViewerScope, ViewerSectionPlane, ViewerSnapshot};
 
 use super::{Panel, Viewer, context::Focus, import};
 
@@ -138,8 +138,8 @@ impl Viewer {
         if self.editing() || self.display_error.is_some() || app.viewport.picking_part() {
             return Err("请先完成选择和标注，确认模型显示正常".into());
         }
-        if !app.session.section.is_empty() || !app.session.pending_moves.is_empty() || !app.session.exploded.is_empty() {
-            return Err("请先退出剖切和爆炸视图".into());
+        if !app.session.pending_moves.is_empty() || !app.session.exploded.is_empty() {
+            return Err("请先退出爆炸视图".into());
         }
         if app.is_loading_parts() || self.viewport.contains(&0) {
             return Err("装配仍在加载".into());
@@ -156,6 +156,12 @@ impl Viewer {
             }
             focus.push(ViewerFocus { row: key, part_no: row.part_no.clone(), state: row.state, occurrences });
         }
+        let sections: Vec<ViewerSectionPlane> = app
+            .session
+            .section
+            .iter()
+            .map(|plane| ViewerSectionPlane { origin: [plane.origin.x, plane.origin.y, plane.origin.z], normal: [plane.normal.x, plane.normal.y, plane.normal.z] })
+            .collect();
         let mut display = ViewerDisplay {
             scope: ViewerScope::Parts,
             references: Vec::new(),
@@ -172,6 +178,11 @@ impl Viewer {
             summaries: self.panel.summary_default(),
             rows: self.panel.save_styles(&self.rows),
             notes: self.panel.save_notes(&source.assembly)?,
+            sections,
+            extra_selection: Vec::new(),
+            explode_factor: None,
+            label_offsets: self.panel.save_label_offsets(&source.assembly)?,
+            inset_offset: self.locator.saved_offset(),
         };
         self.focus.save_context(&source.assembly, &mut display)?;
         Ok(ViewerSnapshot {
@@ -211,6 +222,7 @@ impl Viewer {
             focus = Focus::restore(&source.assembly, display)?;
             panel.restore_styles(&self.rows, display)?;
             panel.restore_notes(&display.notes, &source.assembly, app)?;
+            panel.restore_label_offsets(&display.label_offsets, &source.assembly)?;
             others = match display.others {
                 ViewerOthers::Hidden => IsolateShow::Hidden,
                 ViewerOthers::Transparent => IsolateShow::Transparent,
@@ -238,9 +250,16 @@ impl Viewer {
         if panel.no_placement_colours() {
             app.set_viewer_colours(BTreeMap::new());
         }
+        if let Some(display) = &view.display
+            && let Err(error) = self.apply_sections(app, &display.sections)
+        {
+            app.session.visibility = visibility;
+            return Err(error);
+        }
         self.focus = focus;
         self.panel = panel;
         self.locator = Default::default();
+        self.locator.restore_offset(view.display.as_ref().and_then(|display| display.inset_offset));
         app.preferences.isolate_others = others;
         if let Some(display) = &view.display {
             app.ui.visual_style = display.style;
@@ -255,6 +274,54 @@ impl Viewer {
         app.ui.auto_ortho_faces = false;
         app.ui.perspective = camera.fov > 0.0;
         app.cam = camera;
+        Ok(())
+    }
+
+    /// Apply the saved cut planes, refusing any that would leave the model undefined.
+    fn apply_sections(&self, app: &mut SolveApp, sections: &[ViewerSectionPlane]) -> Result<(), String> {
+        for plane in sections {
+            if !plane.origin.iter().chain(plane.normal.iter()).all(|value| value.is_finite()) {
+                return Err("视图中的剖切平面无效".into());
+            }
+            let length = plane.normal.iter().map(|value| value * value).sum::<f64>().sqrt();
+            if length <= 1e-9 {
+                return Err("视图中的剖切平面无效".into());
+            }
+            let normal: Vec<f64> = plane.normal.iter().map(|value| value / length).collect();
+            app.run("inspect.section", serde_json::json!({ "plane": { "origin": plane.origin, "normal": normal } })).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// A snapshot that also records the parts outside the list and the explode progress: rows a
+    /// window shows when it can take them. The saved fields stay empty here.
+    #[allow(dead_code)]
+    pub(super) fn snapshot_with_extras(
+        &self,
+        app: &SolveApp,
+        extras: Vec<sop_model::ViewerPlacement>,
+        explode: Option<f64>,
+    ) -> Result<ViewerSnapshot, String> {
+        let mut view = self.snapshot(app)?;
+        if let Some(display) = view.display.as_mut() {
+            display.extra_selection = extras;
+            display.explode_factor = explode.filter(|factor| (0.0..=1.0).contains(factor));
+        }
+        Ok(view)
+    }
+
+    /// Check what a view saved outside the list would restore, before any window applies it.
+    #[allow(dead_code)]
+    pub(super) fn check_extras(&self, view: &ViewerSnapshot, source: &crate::import::Assembly) -> Result<(), String> {
+        let Some(display) = &view.display else { return Ok(()) };
+        for placement in &display.extra_selection {
+            source.check_placement(placement)?;
+        }
+        if let Some(factor) = display.explode_factor
+            && !(0.0..=1.0).contains(&factor)
+        {
+            return Err("视图中的拆解进度无效".into());
+        }
         Ok(())
     }
 

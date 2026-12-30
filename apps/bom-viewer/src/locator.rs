@@ -127,13 +127,48 @@ fn locate_card(app: &SolveApp, frame: &Framing, size: egui::Vec2) -> Rect {
     choose_corner(corners, outlines, &frame.notices)
 }
 
+/// How near a corner a released card must be to snap into it, in logical pixels.
+const SNAP: f32 = 28.0;
+
 #[derive(Default)]
 pub(super) struct Locator {
     placement: Option<(Framing, Rect)>,
     original: Option<Arc<doc::ModelState>>,
     cached: Option<Ready>,
     pending: Option<(Key, Receiver<Result<Layers, String>>)>,
+    /// Where the user dragged the card, in logical pixels from the corner its framing chose.
+    offset: Option<[f32; 2]>,
     pub error: Option<String>,
+}
+
+/// A dragged card stays wholly inside `view`.
+fn keep_inside(mut card: Rect, view: Rect) -> Rect {
+    if card.left() < view.left() {
+        card = card.translate(vec2(view.left() - card.left(), 0.0));
+    }
+    if card.right() > view.right() {
+        card = card.translate(vec2(view.right() - card.right(), 0.0));
+    }
+    if card.top() < view.top() {
+        card = card.translate(vec2(0.0, view.top() - card.top()));
+    }
+    if card.bottom() > view.bottom() {
+        card = card.translate(vec2(0.0, view.bottom() - card.bottom()));
+    }
+    card
+}
+
+/// The offset that puts a released card into the nearest corner of `view`, when it is near one.
+fn snapped(card: Rect, view: Rect) -> Option<[f32; 2]> {
+    let area = view.shrink(Tokens::get().space_16);
+    let (right, bottom) = (area.right() - card.width(), area.bottom() - card.height());
+    let corners = [pos2(area.left(), area.top()), pos2(right, area.top()), pos2(area.left(), bottom), pos2(right, bottom)];
+    corners
+        .into_iter()
+        .map(|at| (at, (at - card.min).length()))
+        .filter(|(_, distance)| *distance <= SNAP)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(at, _)| [at.x - card.min.x, at.y - card.min.y])
 }
 
 fn render_layers(world: &doc::ModelState, mut camera: Camera, names: &BTreeSet<String>, redraw_base: bool) -> Result<Layers, String> {
@@ -189,6 +224,20 @@ fn render_layers(world: &doc::ModelState, mut camera: Camera, names: &BTreeSet<S
 }
 
 impl Locator {
+    /// Where the user dragged the card, when they did.
+    pub(crate) fn saved_offset(&self) -> Option<[f32; 2]> {
+        self.offset
+    }
+
+    pub(crate) fn restore_offset(&mut self, offset: Option<[f32; 2]>) {
+        self.offset = offset.filter(|offset| offset.iter().all(|value| value.is_finite()));
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_offset(&mut self) {
+        self.offset = None;
+    }
+
     pub fn ready(&self, app: &SolveApp, panel: &Panel) -> bool {
         self.cached.as_ref().is_some_and(|image| image.key == Key::new(app, panel))
     }
@@ -268,7 +317,7 @@ impl Locator {
             clean: app.is_clean(),
             notices: if app.is_clean() { Vec::new() } else { app.viewport.viewer_notices().to_vec() },
         };
-        let rect = match self.placement.as_ref() {
+        let auto = match self.placement.as_ref() {
             Some((previous, rect)) if *previous == frame => *rect,
             _ => {
                 let rect = locate_card(app, &frame, vec2(width, h));
@@ -276,6 +325,29 @@ impl Locator {
                 rect
             }
         };
+        let rect = self.offset.map_or(auto, |offset| keep_inside(auto.translate(vec2(offset[0], offset[1])), view));
+        if !app.is_clean() {
+            app.register_viewer_overlay(rect.expand(3.0));
+            let response = ui.interact(rect.expand(3.0), egui::Id::unique("bom-locator-card"), egui::Sense::click_and_drag());
+            if response.hovered() {
+                app.register_viewer_overlay(rect.expand(3.0));
+            }
+            if response.dragged() {
+                let delta = ui.ctx().input(|input| input.pointer.delta());
+                if delta != vec2(0.0, 0.0) {
+                    let moved = keep_inside(rect.translate(delta), view);
+                    self.offset = Some([moved.min.x - auto.min.x, moved.min.y - auto.min.y]);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                }
+            }
+            if response.drag_stopped() {
+                self.offset = snapped(rect, view).or(self.offset);
+            }
+            if response.double_clicked() {
+                self.offset = None;
+            }
+        }
         let painter = ui.painter().with_clip_rect(view);
         painter.rect(rect.expand(3.0), t.radius_sm, Color32::WHITE, (1.0, t.border), egui::StrokeKind::Inside);
         // The last direction is still useful while orbiting. Saving waits for the exact key.
