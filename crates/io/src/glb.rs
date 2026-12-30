@@ -18,7 +18,8 @@
 //! engine, which knows the render setups that bind them.
 
 use cad_geom::det::DetMath;
-use std::collections::BTreeMap;
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 use solidcraft_doc::emissive::Emissive;
@@ -211,12 +212,13 @@ fn unit(x: f64) -> f64 {
 /// materials of faces that have one of their own (by B-rep face index). `parent` is the
 /// occurrence node it sits under (an index into the [`GlbNode`]s), its mesh then in that
 /// occurrence's component frame; `None` puts it under the root, its mesh in the world.
-pub(crate) struct GlbBody {
+pub(crate) struct GlbBody<M = Mesh> {
     pub name: String,
-    pub mesh: Mesh,
+    pub mesh: M,
     pub material: usize,
     pub faces: BTreeMap<u32, usize>,
     pub parent: Option<usize>,
+    identity: Option<GlbIdentity>,
 }
 
 /// An occurrence's node: its name, the node it sits in (`None`: the root) and its placement there
@@ -229,13 +231,23 @@ pub(crate) struct GlbNode {
 }
 
 /// The occurrence nodes made so far, by occurrence path, each with its world transform.
-#[derive(Default)]
-struct Tree {
+struct Tree<'a> {
     nodes: Vec<GlbNode>,
     by_path: BTreeMap<Vec<u64>, (usize, Mat)>,
+    by_id: HashMap<u64, &'a solidcraft_doc::Occurrence>,
 }
 
-impl Tree {
+impl<'a> Tree<'a> {
+    fn new(doc: &'a Document, hierarchy: bool) -> Self {
+        let mut by_id = HashMap::new();
+        if hierarchy {
+            for o in doc.active_occurrences() {
+                by_id.entry(o.id).or_insert(o);
+            }
+        }
+        Self { nodes: Vec::new(), by_path: BTreeMap::new(), by_id }
+    }
+
     /// The node of the occurrence `path` leads to (making it and its parents' nodes when they are
     /// not made yet) and its world transform. `None` when the path no longer exists or an
     /// occurrence on it is not a rigid placement, so its bodies are written in the world.
@@ -250,12 +262,12 @@ impl Tree {
             Some((_, [])) => (None, solidcraft_doc::IDENTITY, 0),
             Some((_, before)) => {
                 let (node, m) = self.node(doc, before)?;
-                (Some(node), m, doc.path_placement(before)?.0)
+                (Some(node), m, self.by_id.get(before.last()?)?.component)
             }
             None => return None,
         };
         let id = *path.last()?;
-        let o = doc.occurrences.iter().find(|o| o.id == id && o.parent == component)?;
+        let o = self.by_id.get(&id).filter(|o| o.parent == component)?;
         // Inside a flexible subassembly: where this copy's joints have it.
         let local = doc.posed_local(path, o);
         if !solidcraft_doc::is_placement(&local) {
@@ -342,15 +354,74 @@ fn run_mesh_job(
 /// Without `opts.hierarchy` every body is written in the world under the root, by its world
 /// name. `name` names the scene.
 pub fn export_glb(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, opts: &GlbOptions) -> Result<Vec<u8>> {
-    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| {
-        if jobs.len() <= 1 {
-            return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+    export_glb_with(doc, model, world, Selection { bodies, identities: None }, name, opts, mesh_jobs)
+}
+
+/// An occurrence's exact, machine-readable identity. Only leaf nodes carry it, never shared meshes.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GlbIdentity {
+    pub occurrence_path: String,
+    pub path_ids: Vec<String>,
+    pub body_key: String,
+}
+
+impl GlbIdentity {
+    /// Compact JSON encoded as unpadded base64url. All IDs are decimal strings, including
+    /// IDs outside JavaScript's exact integer range. No name participates in this encoding.
+    pub fn reference(path_ids: &[String], body_key: &str) -> Result<String> {
+        let decimal = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
+        if !body_key.strip_prefix('b').is_some_and(|id| id != "0" && decimal(id)) || !path_ids.iter().all(|id| decimal(id)) {
+            return Err(IoError::Invalid("noncanonical GLB body key or occurrence ID".into()));
         }
-        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
-            .collect()
-    })
+        let payload = serde_json::to_vec(&(path_ids, body_key)).map_err(|e| IoError::Invalid(e.to_string()))?;
+        let encoded = solidcraft_doc::canvas::base64_encode(&payload);
+        Ok(format!("/sc/v1/{}", encoded.trim_end_matches('=').replace('+', "-").replace('/', "_")))
+    }
+}
+
+struct Selection<'a> {
+    bodies: &'a [String],
+    identities: Option<&'a BTreeMap<String, GlbIdentity>>,
+}
+
+/// A hierarchical preview. Bind by the engine's exact world key before assigning a node
+/// its display name. The map, when supplied, must cover precisely the selection.
+pub fn export_glb_with_identities(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    name: &str,
+    quality: MeshQuality,
+    identities: Option<&BTreeMap<String, GlbIdentity>>,
+) -> Result<Vec<u8>> {
+    export_glb_with(doc, model, world, Selection { bodies, identities }, name, &GlbOptions::new(quality, true), mesh_jobs)
+}
+
+/// Identified export with the same materials as the normal file exporter.
+pub fn export_identified_glb(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    name: &str,
+    opts: &GlbOptions,
+    identities: &BTreeMap<String, GlbIdentity>,
+) -> Result<Vec<u8>> {
+    if !opts.hierarchy {
+        return Err(IoError::Invalid("identified GLB export requires an occurrence hierarchy".into()));
+    }
+    export_glb_with(doc, model, world, Selection { bodies, identities: Some(identities) }, name, opts, mesh_jobs)
+}
+
+fn mesh_jobs(jobs: &[MeshJob<'_>], quality: MeshQuality) -> Result<Vec<Mesh>> {
+    if jobs.len() <= 1 {
+        return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+    }
+    solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
+        .collect()
 }
 
 /// The export path with a mesher supplied, so tests can count and reorder tessellations.
@@ -364,66 +435,97 @@ fn export_glb_with_mesh(
     opts: &GlbOptions,
     mut mesh_at: impl FnMut(&solidcraft_kernel::Body, MeshQuality) -> Result<Mesh>,
 ) -> Result<Vec<u8>> {
-    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| jobs.iter().map(|job| run_mesh_job(job, quality, &mut mesh_at)).collect())
+    export_glb_with(doc, model, world, Selection { bodies, identities: None }, name, opts, |jobs, quality| {
+        jobs.iter().map(|job| run_mesh_job(job, quality, &mut mesh_at)).collect()
+    })
 }
 
 fn export_glb_with(
     doc: &Document,
     model: &ModelState,
     world: &ModelState,
-    bodies: &[String],
+    selection: Selection<'_>,
     name: &str,
     opts: &GlbOptions,
     mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "export_glb");
-    let sel = selected(world, bodies)?;
-    // Each placed body's definition, owner and occurrence path, by its world name.
-    let frames: BTreeMap<_, _> = if !opts.hierarchy || doc.occurrences.is_empty() {
-        BTreeMap::new()
-    } else {
-        doc.body_frames_with_source(model).into_iter().map(|(world, source, component, path, _)| (world, (source, component, path))).collect()
-    };
-    // A name only identifies a definition within its component. Ambiguous names cannot reuse it.
-    let mut definitions = BTreeMap::new();
-    if !frames.is_empty() {
+    let sel = selected(world, selection.bodies)?;
+    if selection.identities.is_some_and(|ids| ids.len() != sel.len()) {
+        return Err(IoError::Invalid("GLB identity map must match the selected world bodies exactly".into()));
+    }
+    // The identified path requires the exact definition even if source labels repeat.
+    // Ordinary GLB keeps its fallback for missing or ambiguous definitions.
+    let mut frames = HashMap::new();
+    if selection.identities.is_some() {
+        for place in doc.definition_placements(model)? {
+            if frames.insert(place.world_name, (Some(place.definition), place.path)).is_some() {
+                return Err(IoError::Invalid("ambiguous GLB world body".into()));
+            }
+        }
+    } else if opts.hierarchy && !doc.occurrences.is_empty() {
+        let mut definitions = HashMap::new();
         for (id, (source, component)) in model.bodies.iter().zip(doc.model_body_components(model)).enumerate() {
             definitions.entry((component, source.definition_name())).and_modify(|id| *id = None).or_insert(Some(id));
+        }
+        for (world, source, component, path, _) in doc.body_frames_with_source(model) {
+            let id = definitions.get(&(component, source.as_str())).copied().flatten();
+            frames.insert(world, (id, path));
         }
     }
     // Plan unique mesh jobs first so reused component definitions tessellate once and independent
     // bodies can tessellate in parallel without losing deterministic node/material ordering.
     let mut canonical: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut tree = Tree::default();
+    let mut tree = Tree::new(doc, opts.hierarchy);
     let mut jobs: Vec<MeshJob<'_>> = Vec::with_capacity(sel.len());
-    let mut uses: Vec<usize> = Vec::with_capacity(sel.len());
+    let mut paths = BTreeSet::new();
+    let mut key_for_definition = HashMap::new();
+    let mut definition_for_key = HashMap::new();
     let mut planned: Vec<PlannedBody<'_>> = Vec::with_capacity(sel.len());
     for b in sel {
+        if let Some(ids) = selection.identities {
+            let leaf = ids.get(&b.name).ok_or_else(|| IoError::Invalid(format!("{}: missing GLB leaf identity", b.name)))?;
+            let Some((Some(definition), path)) = frames.get(&b.name) else {
+                return Err(IoError::Invalid(format!("{}: missing GLB body definition", b.name)));
+            };
+            if key_for_definition.insert(*definition, &leaf.body_key).is_some_and(|k| k != &leaf.body_key)
+                || definition_for_key.insert(&leaf.body_key, *definition).is_some_and(|d| d != *definition)
+            {
+                return Err(IoError::Invalid(format!("{}: inconsistent GLB definition key", b.name)));
+            }
+            if path.len() != leaf.path_ids.len()
+                || !path.iter().zip(&leaf.path_ids).all(|(id, text)| id.to_string() == *text)
+                || GlbIdentity::reference(&leaf.path_ids, &leaf.body_key)? != leaf.occurrence_path
+                || !paths.insert(&leaf.occurrence_path)
+            {
+                return Err(IoError::Invalid(format!("{}: invalid or duplicate GLB occurrence identity", b.name)));
+            }
+        }
         // Under its occurrence, in the component's frame, named as the component names it; a body
         // not placed through an occurrence stays in the world under its world name.
         let placed = frames
             .get(&b.name)
-            .and_then(|(_, _, path)| tree.node(doc, path))
+            .and_then(|(_, path)| tree.node(doc, path))
             .and_then(|(node, m)| solidcraft_doc::mat_inverse(&m).map(|inv| (node, inv)));
+        if selection.identities.is_some() && frames.get(&b.name).is_some_and(|(_, path)| !path.is_empty()) && placed.is_none() {
+            return Err(IoError::Invalid(format!("{}: cannot represent occurrence placement in GLB", b.name)));
+        }
         let (body_name, parent, job) = match placed {
             Some((node, inv)) => {
-                let source = frames
-                    .get(&b.name)
-                    .and_then(|(name, component, _)| definitions.get(&(*component, name.as_str())).copied().flatten())
-                    .and_then(|id| model.bodies.get(id).map(|source| (id, source)))
-                    .filter(|(_, source)| {
+                let source = frames.get(&b.name).and_then(|(id, _)| *id).and_then(|id| model.bodies.get(id).map(|source| (id, source))).filter(
+                    |(_, source)| {
                         b.source_key() != 0
                             && source.geometry_key() == Some(b.source_key())
                             && source.definition_name() == b.definition_name()
                             && doc.model_body_offset(source).is_none_or(solidcraft_doc::is_placement)
-                    });
+                    },
+                );
                 let job = match source {
                     Some((id, source)) => match canonical.get(&id).copied() {
                         Some(existing) => existing,
                         None => {
                             let idx = jobs.len();
                             jobs.push(MeshJob::Source { body: &source.body, offset: doc.model_body_offset(source).copied() });
-                            uses.push(0);
                             canonical.insert(id, idx);
                             idx
                         }
@@ -431,7 +533,6 @@ fn export_glb_with(
                     None => {
                         let idx = jobs.len();
                         jobs.push(MeshJob::Moved { body: &b.body, inv });
-                        uses.push(0);
                         idx
                     }
                 };
@@ -440,16 +541,12 @@ fn export_glb_with(
             None => {
                 let idx = jobs.len();
                 jobs.push(MeshJob::World { body: &b.body });
-                uses.push(0);
                 (b.name.clone(), None, idx)
             }
         };
-        if let Some(count) = uses.get_mut(job) {
-            *count += 1;
-        }
         planned.push(PlannedBody { body: b, name: body_name, parent, job });
     }
-    let mut meshes: Vec<Option<Mesh>> = mesh_jobs(&jobs, opts.quality)?.into_iter().map(Some).collect();
+    let meshes = mesh_jobs(&jobs, opts.quality)?;
     let mut materials: Vec<GlbMaterial> = Vec::new();
     // Two materials are one when glTF writes them the same.
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
@@ -459,27 +556,15 @@ fn export_glb_with(
             materials.len() - 1
         })
     };
-    let mut out: Vec<GlbBody> = Vec::with_capacity(planned.len());
-    let mut total = 0;
+    let mut out = Vec::with_capacity(planned.len());
     for plan in planned {
         let b = plan.body;
-        let mesh = match uses.get_mut(plan.job) {
-            Some(rem) if *rem > 1 => {
-                *rem -= 1;
-                meshes.get(plan.job).and_then(Option::as_ref).cloned()
-            }
-            Some(rem) => {
-                *rem = 0;
-                meshes.get_mut(plan.job).and_then(Option::take)
-            }
-            None => None,
-        }
-        .ok_or_else(|| IoError::Invalid(format!("{}: missing exported mesh", b.name)))?;
+        let mesh = meshes.get(plan.job).ok_or_else(|| IoError::Invalid(format!("{}: missing exported mesh", b.name)))?;
         let mut faces = BTreeMap::new();
         let material = match opts.glass.get(&b.name) {
             Some(optics) => {
                 // Named as its part names the body, as the plain material is below.
-                let mut glass = GlbMaterial::of_glass(&b.name, optics, &mesh)?;
+                let mut glass = GlbMaterial::of_glass(&b.name, optics, mesh)?;
                 glass.name = b.definition_name().to_string();
                 add(glass)
             }
@@ -512,11 +597,10 @@ fn export_glb_with(
                 material
             }
         };
-        let body = GlbBody { name: plan.name, mesh, material, faces, parent: plan.parent };
-        total = add_to_budget(total, &body)?;
-        out.push(body);
+        let identity = selection.identities.and_then(|ids| ids.get(&b.name)).cloned();
+        out.push(GlbBody { name: plan.name, mesh, material, faces, parent: plan.parent, identity });
     }
-    glb(name, &tree.nodes, &out, &materials)
+    write_glb(name, &tree.nodes, &out, &materials)
 }
 
 /// A body's arrays as they go in the binary chunk, checked: positions (mm, f32), unit normals
@@ -532,8 +616,8 @@ struct Arrays {
 
 /// `b`'s mesh as [`Arrays`], refused when a point is not finite, a triangle uses a point the mesh
 /// does not have, or a material index is not one of the `materials`.
-fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
-    let m = &b.mesh;
+fn arrays(b: &GlbBody<impl Borrow<Mesh>>, materials: usize) -> Result<Arrays> {
+    let m = b.mesh.borrow();
     let count = u32::try_from(m.positions.len()).ok().filter(|n| *n < u32::MAX).ok_or_else(|| too_large(&b.name))?;
     let mut positions = Vec::new();
     positions.try_reserve_exact(m.positions.len()).map_err(|_| too_large(&b.name))?;
@@ -623,16 +707,11 @@ fn too_large(body: &str) -> IoError {
     ))
 }
 
-/// The size of each body's arrays in the binary chunk, refused when the sum is larger than
-/// [`MAX_GLB_BYTES`], before anything is built.
-fn check_budget(bodies: &[GlbBody]) -> Result<()> {
-    bodies.iter().try_fold(0, add_to_budget).map(|_| ())
-}
-
 /// `total` with `b`'s arrays added, refused when that is larger than [`MAX_GLB_BYTES`].
-fn add_to_budget(total: usize, b: &GlbBody) -> Result<usize> {
-    let vertices = b.mesh.positions.len().checked_mul(24);
-    let triangles = b.mesh.triangles.len().checked_mul(12);
+fn add_to_budget(total: usize, b: &GlbBody<impl Borrow<Mesh>>) -> Result<usize> {
+    let mesh = b.mesh.borrow();
+    let vertices = mesh.positions.len().checked_mul(24);
+    let triangles = mesh.triangles.len().checked_mul(12);
     vertices
         .zip(triangles)
         .and_then(|(v, t)| v.checked_add(t))
@@ -676,10 +755,43 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    fn primitives(&mut self, name: &str, a: &Arrays) -> Result<Vec<Value>> {
+        let view = self.vec3s(&a.positions)?;
+        let position = self.accessor(json!({
+            "bufferView": view, "componentType": FLOAT, "count": a.positions.len(), "type": "VEC3",
+            "min": a.min.map(f64::from), "max": a.max.map(f64::from),
+        }));
+        let normal = match &a.normals {
+            Some(n) => {
+                let view = self.vec3s(n)?;
+                Some(self.accessor(json!({"bufferView": view, "componentType": FLOAT, "count": n.len(), "type": "VEC3"})))
+            }
+            None => None,
+        };
+        let mut primitives = Vec::new();
+        for (material, tris) in &a.groups {
+            let view = self.view(tris.iter().flatten().map(|i| i.to_le_bytes()), ELEMENT_ARRAY_BUFFER)?;
+            let count = tris.len().checked_mul(3).ok_or_else(|| too_large(name))?;
+            let indices = self.accessor(json!({"bufferView": view, "componentType": UNSIGNED_INT, "count": count, "type": "SCALAR"}));
+            let mut attributes = json!({"POSITION": position});
+            if let Some(n) = normal {
+                attributes["NORMAL"] = json!(n);
+            }
+            primitives.push(json!({"attributes": attributes, "indices": indices, "material": material}));
+        }
+        Ok(primitives)
+    }
+}
+
+#[cfg(test)]
+fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
+    write_glb(name, tree, bodies, materials)
+}
+
 /// The GLB of `bodies` with `materials` under the occurrence nodes `tree`, its scene named `name`.
 /// The root is node 0, the occurrences follow in order, then the bodies.
-pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
-    check_budget(bodies)?;
+fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody<impl Borrow<Mesh>>], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
     let mut chunk = Chunk::default();
     // Each node's children by the node they sit in: 0 the root, 1 + i occurrence i.
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); tree.len() + 1];
@@ -701,47 +813,47 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
         nodes.push(json!({"name": n.name, "matrix": n.matrix.iter().flatten().collect::<Vec<_>>()}));
     }
     let mut meshes = Vec::new();
-    // Meshes written so far, by hash, as (name, arrays, mesh index): a body whose name, points,
-    // normals and triangles per material are exactly those of one written (a reused component's
-    // other occurrences) points its node at that mesh instead of writing it again.
-    let mut written: std::collections::HashMap<u64, Vec<(&str, Arrays, usize)>> = std::collections::HashMap::new();
+    // Each job owns a single mesh until the file is finished. Sharing its reference is
+    // exact, and avoids expanding positions, normals or the byte budget for each copy.
+    let mut variants = HashMap::new();
+    let mut written: HashMap<u64, Vec<(&str, Arrays, usize)>> = HashMap::new();
+    let mut total = 0;
     for b in bodies {
-        let a = arrays(b, materials.len())?;
-        if a.groups.is_empty() {
-            continue;
-        }
-        let hash = mesh_hash(&b.name, &a);
-        if let Some((_, _, mesh)) = written.get(&hash).and_then(|c| c.iter().find(|(n, w, _)| *n == b.name && w.same_as(&a))) {
-            nodes.push(json!({"name": b.name, "mesh": mesh}));
-            children[slot(b.parent)?].push(nodes.len());
-            continue;
-        }
-        let view = chunk.vec3s(&a.positions)?;
-        let position = chunk.accessor(json!({
-            "bufferView": view, "componentType": FLOAT, "count": a.positions.len(), "type": "VEC3",
-            "min": a.min.map(f64::from), "max": a.max.map(f64::from),
-        }));
-        let normal = match &a.normals {
-            Some(n) => {
-                let view = chunk.vec3s(n)?;
-                Some(chunk.accessor(json!({"bufferView": view, "componentType": FLOAT, "count": n.len(), "type": "VEC3"})))
+        let key = (std::ptr::from_ref::<Mesh>(b.mesh.borrow()), &b.name, b.material, &b.faces);
+        let mesh = if let Some(&index) = variants.get(&key) {
+            index
+        } else {
+            total = add_to_budget(total, b)?;
+            let a = arrays(b, materials.len())?;
+            if a.groups.is_empty() {
+                if b.identity.is_some() {
+                    return Err(IoError::Invalid(format!("{}: identified GLB leaf has no triangles", b.name)));
+                }
+                continue;
             }
-            None => None,
+            // Keep the ordinary exporter's approximate fallback for unkeyed world meshes.
+            // An identified leaf may only share a proven definition, never a near match.
+            let existing = b.identity.is_none().then(|| written.entry(mesh_hash(&b.name, &a)).or_default());
+            let index = if let Some((_, _, index)) = existing.as_deref().and_then(|v| v.iter().find(|(n, prev, _)| *n == b.name && prev.same_as(&a)))
+            {
+                *index
+            } else {
+                let primitives = chunk.primitives(&b.name, &a)?;
+                let index = meshes.len();
+                meshes.push(json!({"name": b.name, "primitives": primitives}));
+                if let Some(saved) = existing {
+                    saved.push((&b.name, a, index));
+                }
+                index
+            };
+            variants.insert(key, index);
+            index
         };
-        let mut primitives = Vec::new();
-        for (material, tris) in &a.groups {
-            let view = chunk.view(tris.iter().flatten().map(|i| i.to_le_bytes()), ELEMENT_ARRAY_BUFFER)?;
-            let count = tris.len().checked_mul(3).ok_or_else(|| too_large(&b.name))?;
-            let indices = chunk.accessor(json!({"bufferView": view, "componentType": UNSIGNED_INT, "count": count, "type": "SCALAR"}));
-            let mut attributes = json!({"POSITION": position});
-            if let Some(n) = normal {
-                attributes["NORMAL"] = json!(n);
-            }
-            primitives.push(json!({"attributes": attributes, "indices": indices, "material": material}));
+        let mut node = json!({"name": b.name, "mesh": mesh});
+        if let Some(identity) = &b.identity {
+            node["extras"] = json!(identity);
         }
-        meshes.push(json!({"name": b.name, "primitives": primitives}));
-        written.entry(hash).or_default().push((&b.name, a, meshes.len() - 1));
-        nodes.push(json!({"name": b.name, "mesh": meshes.len() - 1}));
+        nodes.push(node);
         children[slot(b.parent)?].push(nodes.len());
     }
     if meshes.is_empty() {

@@ -125,6 +125,7 @@ fn triangle() -> GlbBody {
         material: 0,
         faces: BTreeMap::new(),
         parent: None,
+        identity: None,
     }
 }
 
@@ -846,6 +847,86 @@ fn a_chosen_body_brings_only_its_own_occurrences() {
     assert!(names.contains(&"Frame:1") && names.contains(&"Needle:2"), "{names:?}");
     assert!(!names.contains(&"Needle:1"), "{names:?}");
     assert_eq!(gltf["meshes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn sop_references_accept_only_canonical_unsigned_ids() {
+    for key in ["b0", "b01", "b+1", "Pin", "b18446744073709551616"] {
+        assert!(GlbIdentity::reference(&[], key).is_err(), "{key}");
+    }
+    for id in ["", "007", "1.0", "1/2", "Part", "-1", "18446744073709551616"] {
+        assert!(GlbIdentity::reference(&[id.into()], "b1").is_err(), "{id}");
+    }
+}
+
+/// Repeated definitions have identical display names; extras bind by world-body identity.
+#[test]
+fn identified_glb_maps_repeated_leaf_nodes_without_display_name_matching() {
+    let (doc, model, world) = assembly();
+    let frames = doc.body_frames(&model.state());
+    let mut identities = BTreeMap::new();
+    let mut expected_parent = BTreeMap::new();
+    for (name, component, path, _) in &frames {
+        let path_ids: Vec<_> = path.iter().map(u64::to_string).collect();
+        // This fixture has one definition in each component, one of them placed twice.
+        let body_key = format!("b{component}");
+        let payload = serde_json::to_vec(&(&path_ids, &body_key)).unwrap();
+        let encoded = solidcraft_doc::canvas::base64_encode(&payload);
+        let reference = format!("/sc/v1/{}", encoded.trim_end_matches('=').replace('+', "-").replace('/', "_"));
+        let occurrence = doc.occurrences.iter().find(|o| path.last() == Some(&o.id)).unwrap();
+        expected_parent.insert(reference.clone(), occurrence.name.as_str());
+        identities.insert(name.clone(), GlbIdentity { occurrence_path: reference, path_ids, body_key });
+    }
+    let bytes = export_glb_with_identities(&doc, &model.state(), &world, &[], "identified", MeshQuality::Standard, Some(&identities)).unwrap();
+    let (gltf, _) = parse(&bytes);
+    assert_eq!(gltf["meshes"].as_array().unwrap().len(), 2, "the three identified leaves share the needle mesh");
+    let nodes = gltf["nodes"].as_array().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.get("mesh").is_none() {
+            assert!(node.get("extras").is_none());
+            continue;
+        }
+        let extras = &node["extras"];
+        let reference = extras["occurrence_path"].as_str().unwrap();
+        assert!(seen.insert(reference.to_string()));
+        let original = identities.values().find(|id| id.occurrence_path == reference).unwrap();
+        assert_eq!(extras, &serde_json::to_value(original).unwrap());
+        let parent = nodes.iter().find(|candidate| children_of(candidate).contains(&index)).unwrap();
+        assert_eq!(parent["name"].as_str().unwrap(), expected_parent[reference]);
+    }
+    assert_eq!(seen.len(), frames.len());
+    let single = &frames.iter().find(|(_, _, path, _)| path.len() == 1).unwrap().0;
+    let repeated = &frames.iter().find(|(_, _, path, _)| path.len() == 2).unwrap().0;
+    for changed in [identities[single].body_key.clone(), "b999".into()] {
+        let mut broken = identities.clone();
+        let id = broken.get_mut(repeated).unwrap();
+        id.body_key = changed;
+        id.occurrence_path = GlbIdentity::reference(&id.path_ids, &id.body_key).unwrap();
+        assert_invalid(
+            export_glb_with_identities(&doc, &model.state(), &world, &[], "bad", MeshQuality::Standard, Some(&broken)),
+            &["inconsistent GLB definition key"],
+        );
+    }
+    let mut moved = identities.clone();
+    let id = moved.get_mut(repeated).unwrap();
+    id.path_ids[0] = "77".into();
+    id.occurrence_path = GlbIdentity::reference(&id.path_ids, &id.body_key).unwrap();
+    assert_invalid(
+        export_glb_with_identities(&doc, &model.state(), &world, &[], "bad", MeshQuality::Standard, Some(&moved)),
+        &["invalid or duplicate GLB occurrence identity"],
+    );
+    let first = identities.keys().next().unwrap().clone();
+    identities.remove(&first);
+    assert_invalid(
+        export_glb_with_identities(&doc, &model.state(), &world, &[], "identified", MeshQuality::Standard, Some(&identities)),
+        &["identity map"],
+    );
+    identities.insert("unknown body".into(), GlbIdentity { occurrence_path: "unknown".into(), path_ids: vec![], body_key: "b99".into() });
+    assert_invalid(
+        export_glb_with_identities(&doc, &model.state(), &world, &[], "identified", MeshQuality::Standard, Some(&identities)),
+        &["missing GLB leaf identity"],
+    );
 }
 
 /// The glTF importer reads the occurrence nodes back as components; the two needles share a mesh
