@@ -13,7 +13,7 @@ use solidcraft_engine::doc::progress::{Progress, watch};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{SolveApp, dialogs, timeline, viewer};
-use solidcraft_ui_kit::{self as kit, Container, Item, Menu, MenuAnchor};
+use solidcraft_ui_kit::{self as kit, BackingTooltipExt as _, Container, Item, Menu, MenuAnchor};
 use sop_model::ViewerMaterial;
 
 use crate::panel::{BoxHit, Panel, Picked, ViewRequest, rows_of};
@@ -562,10 +562,10 @@ impl Viewer {
                 let free = app.preferences.navigation.free_orbit;
                 let orbit_style = if free { kit::Button::SmallSelected } else { kit::Button::Small };
                 let orbit_label = if free { "360°自由" } else { "水平转台" };
-                if kit::button(ui, orbit_label, orbit_style).on_hover_text("切换 360° 自由旋转与水平转台（Alt+左键可滚转）").clicked() {
+                if kit::button(ui, orbit_label, orbit_style).backing_on_hover_text("切换 360° 自由旋转与水平转台（Alt+左键可滚转）").clicked() {
                     self.toggle_orbit_mode(app);
                 }
-                if kit::button(ui, "摆正", kit::Button::Small).on_hover_text("保持观察方向，将画面滚转角归零").clicked() {
+                if kit::button(ui, "摆正", kit::Button::Small).backing_on_hover_text("保持观察方向，将画面滚转角归零").clicked() {
                     let _ = app.run("view.level", serde_json::json!({}));
                 }
                 let box_on = app.viewer_box_mode();
@@ -574,7 +574,7 @@ impl Viewer {
                 if ui
                     .add_enabled_ui(box_enabled, |ui| kit::button(ui, "框选", box_style))
                     .inner
-                    .on_hover_text("框选组合 (B)：左→右窗口全包，右→左交叉框选；也可随时 Shift+左键拖拽")
+                    .backing_on_hover_text("框选组合 (B)：左→右窗口全包，右→左交叉框选；也可随时 Shift+左键拖拽")
                     .clicked()
                 {
                     self.toggle_box_mode(app);
@@ -599,14 +599,14 @@ impl Viewer {
             .inner_margin(egui::Margin::symmetric(t.space_4 as i8, t.space_2 as i8))
             .show(&mut chip, |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
-                if kit::button(ui, "↺15°", kit::Button::Small).on_hover_text("逆时针平面滚转 15°").clicked() {
+                if kit::button(ui, "↺15°", kit::Button::Small).backing_on_hover_text("逆时针平面滚转 15°").clicked() {
                     if !app.preferences.navigation.free_orbit {
                         apply_orbit_style(app, true);
                         let _ = start::set_free_orbit(true);
                     }
                     app.roll_viewer_view(-15.0);
                 }
-                if kit::button(ui, "↻15°", kit::Button::Small).on_hover_text("顺时针平面滚转 15°").clicked() {
+                if kit::button(ui, "↻15°", kit::Button::Small).backing_on_hover_text("顺时针平面滚转 15°").clicked() {
                     if !app.preferences.navigation.free_orbit {
                         apply_orbit_style(app, true);
                         let _ = start::set_free_orbit(true);
@@ -1523,5 +1523,102 @@ mod tests {
         assert!(!h.app.preferences.navigation.free_orbit);
         assert!(!h.app.preferences.navigation.arcball_orbit);
         assert_eq!(h.app.preferences.navigation.roll_key, "none");
+    }
+
+    #[test]
+    fn viewport_box_drag_and_overlay_buttons_work_end_to_end() -> Result<(), String> {
+        let mut h = Harness::new();
+        crate::art::install(&h.ctx);
+        h.app.home.open = false;
+        h.app.preferences.navigation.choose_preset(solidcraft_ui_egui::prefs::nav_preset(solidcraft_ui_egui::prefs::OPENSCAD_NAV));
+        apply_orbit_style(&mut h.app, true);
+        let first = h.app.run("component.create", json!({"name":"PartA"}))?["occurrence"].as_u64().ok_or("first")?;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0]}))?;
+        let copy = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[40,0,0]}))?;
+        let second = copy["occurrence"].as_u64().ok_or("second")?;
+        h.app.run("component.activate", json!({"component":0}))?;
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(Viewer::new(crate::art::Pictures::load(&h.ctx)?)));
+        h.app.set_viewer(viewer.clone());
+        let rows = vec![
+            material(1, "AA", "A", &[&first.to_string()]),
+            material(2, "BB", "B", &[&second.to_string()]),
+        ];
+        viewer.borrow_mut().show(&mut h.app, rows, json!({}));
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.fit_view();
+        let tick = |h: &mut Harness, events: Vec<egui::Event>| {
+            h.frame_with(events);
+            viewer.borrow_mut().follow(&mut h.app, &h.ctx);
+        };
+        for _ in 0..3 {
+            tick(&mut h, Vec::new());
+        }
+
+        let click = |h: &mut Harness, pos: egui::Pos2| {
+            tick(h, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ]);
+            tick(h, vec![
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ]);
+            tick(h, Vec::new());
+        };
+
+        // 1. Clicking compass roll chip rolls camera, and clicking 摆正 levels it back.
+        let up_before = h.app.cam.up;
+        let roll_cw = solidcraft_ui_egui::scenario::handle_at("dialog:button::↻15°").ok_or("missing ↻15°")?;
+        click(&mut h, roll_cw);
+        assert!(h.app.cam_anim.is_some() || h.app.cam.up != up_before, "↻15° must start roll");
+        let level_btn = solidcraft_ui_egui::scenario::handle_at("dialog:button::摆正").ok_or("missing 摆正")?;
+        click(&mut h, level_btn);
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.fit_view();
+        tick(&mut h, Vec::new());
+
+        // 2. Clicking bottom quick bar "框选" enters box-select mode and marquee drag picks only `first`.
+        let box_btn = solidcraft_ui_egui::scenario::handle_at("dialog:button::框选").ok_or("missing 框选")?;
+        click(&mut h, box_btn);
+        assert!(h.app.viewer_box_mode());
+        let view_rect = h.app.viewport.rect.ok_or("viewport rect")?;
+        let proj = solidcraft_ui_egui::viewport::projection(&h.app, view_rect);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for x in [0.0, 10.0] {
+            for y in [0.0, 10.0] {
+                for z in [0.0, 10.0] {
+                    let p = proj.to_screen(solidcraft_engine::kernel::api::Vec3::new(x, y, z)).ok_or("project corner")?;
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            }
+        }
+        let start = egui::pos2(min_x - 8.0, min_y - 8.0);
+        let end = egui::pos2(max_x + 8.0, max_y + 8.0);
+        tick(&mut h, vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        tick(&mut h, vec![egui::Event::PointerMoved(end)]);
+        assert!(h.app.viewport.boxsel.is_some(), "mid-drag must paint boxsel marquee");
+        tick(&mut h, vec![
+            egui::Event::PointerMoved(end),
+            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]);
+        tick(&mut h, Vec::new());
+        tick(&mut h, Vec::new());
+        let pending = viewer.borrow().box_pending.as_ref().map(|p| p.hits.iter().map(|hit| hit.path.clone()).collect::<Vec<_>>());
+        assert_eq!(pending, Some(vec![first.to_string()]));
+
+        // 3. Clicking "仅看这 1 处" on the floating box-pick bar isolates only `first`.
+        let only_btn = solidcraft_ui_egui::scenario::handle_at("dialog:button::仅看这 1 处").ok_or("missing 仅看这 1 处")?;
+        click(&mut h, only_btn);
+        assert_eq!(viewer.borrow().panel.paths(), BTreeSet::from([first.to_string()]));
+        assert!(viewer.borrow().box_pending.is_none());
+        Ok(())
     }
 }

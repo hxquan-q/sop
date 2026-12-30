@@ -173,6 +173,11 @@ impl Panel {
         &self.extra_selection
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_selected_tab(&self) -> bool {
+        self.tab == PanelTab::Selected
+    }
+
     pub fn can_undo_selection(&self) -> bool {
         !self.history.is_empty()
     }
@@ -257,7 +262,20 @@ impl Panel {
         };
         let mut tab_index = usize::from(self.tab == PanelTab::Selected);
         let tab_labels = [list_tab.as_str(), combo_tab.as_str()];
-        kit::segmented(ui, &mut tab_index, &tab_labels, kit::Segments { small: true, compact: true, proportional: true, ..Default::default() });
+        ui.push_id("bom-panel-tabs", |ui| {
+            kit::segmented(
+                ui,
+                &mut tab_index,
+                &tab_labels,
+                kit::Segments {
+                    small: true,
+                    compact: true,
+                    proportional: true,
+                    targets: &["bom-tab:list", "bom-tab:selected"],
+                    ..Default::default()
+                },
+            );
+        });
         self.tab = if tab_index == 1 { PanelTab::Selected } else { PanelTab::List };
         if self.tab == PanelTab::Selected {
             return self.selected_page(ui, rows);
@@ -967,7 +985,11 @@ impl Panel {
         });
         let mut at = self.filter as usize;
         let labels = choices.each_ref().map(String::as_str);
-        let changed = kit::segmented(ui, &mut at, &labels, kit::Segments { small: true, compact: true, proportional: true, ..Default::default() });
+        let changed = ui
+            .push_id("bom-status-filter", |ui| {
+                kit::segmented(ui, &mut at, &labels, kit::Segments { small: true, compact: true, proportional: true, ..Default::default() })
+            })
+            .inner;
         self.filter = Filter::OPTIONS[at];
         changed
     }
@@ -2234,5 +2256,57 @@ pub(crate) mod tests {
         assert_eq!(shown(&panel), ["2", "4", "5"]);
         assert!(panel.select_all_row(&rows[0]));
         assert_eq!(shown(&panel), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn top_tabs_switch_without_colliding_with_status_filter_segments() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2"]), material(2, "CD-1", "支架", &["3"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_row(&rows[0]);
+        let ctx = egui::Context::default();
+        let run_frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            solidcraft_ui_egui::scenario::clear_handles();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    panel.show(ui, &rows, None, false);
+                });
+            });
+            output.textures_delta.clear();
+        };
+        run_frame(&mut panel, Vec::new());
+        let selected_tab = solidcraft_ui_egui::scenario::handle_at("bom-tab:selected").expect("bom-tab:selected target");
+        run_frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(selected_tab),
+                egui::Event::PointerButton { pos: selected_tab, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_frame(
+            &mut panel,
+            vec![egui::Event::PointerButton { pos: selected_tab, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        run_frame(&mut panel, Vec::new());
+        assert!(panel.is_selected_tab(), "clicking 已选组合 tab must switch pages alongside status filter");
+
+        let list_tab = solidcraft_ui_egui::scenario::handle_at("bom-tab:list").expect("bom-tab:list target");
+        run_frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(list_tab),
+                egui::Event::PointerButton { pos: list_tab, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        run_frame(
+            &mut panel,
+            vec![egui::Event::PointerButton { pos: list_tab, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        run_frame(&mut panel, Vec::new());
+        assert!(!panel.is_selected_tab(), "clicking 物料清单 tab must switch back");
     }
 }
