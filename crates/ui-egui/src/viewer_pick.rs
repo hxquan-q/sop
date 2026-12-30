@@ -16,6 +16,7 @@ use crate::starting::{Poll, Worker};
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Select { add: bool, toggle: bool, pen: bool },
+    Double,
     Menu,
 }
 
@@ -43,6 +44,7 @@ impl View {
         // A selection redraws the view and advances revision, including our own preceding click.
         app.session.uid.hash(&mut h);
         app.session.model_revision().hash(&mut h);
+        app.viewer_explode_factor().to_bits().hash(&mut h);
         ctx.viewport_id().hash(&mut h);
         app.viewport.tile.hash(&mut h);
         app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id).hash(&mut h);
@@ -64,6 +66,7 @@ impl View {
 #[derive(Default)]
 struct Answer {
     parts: Vec<Sel>,
+    faces: Vec<Option<Sel>>,
     warnings: Vec<String>,
 }
 
@@ -94,14 +97,81 @@ impl ViewportState {
     }
 
     pub fn cancel_part_pick(&mut self) {
+        self.viewer_interaction.double_click = None;
         if let Some(job) = &mut self.part_pick {
             job.cancel();
         }
     }
 }
 
+/// Reuse the display pick (which already waits for the spatial index). Tiny cursor
+/// movements share one sample for 60 ms. Clicks never use this screen-space sample.
+pub(super) fn hover_sample(app: &mut SolveApp, ctx: &Context, pointer: Option<Pos2>) -> Option<Pos2> {
+    let blocked = app.home.open
+        || app.viewer_menu.is_some()
+        || app.viewport.context_menu.is_some()
+        || app.viewport.viewer_box_mode
+        || app.viewport.boxsel.is_some()
+        || app.viewport.picking_part()
+        || app.is_loading_parts()
+        || crate::ui_kit::Menu::any_open(ctx)
+        || ctx.dragged_id().is_some()
+        || ctx.input(|i| !i.focused || i.pointer.any_down() || i.pointer.any_released() || i.pointer.hover_pos().is_none());
+    let large = app.session.doc.occurrences.len() >= 512 || app.session.model.state().bodies.len() >= 512;
+    let feedback = &mut app.viewport.viewer_interaction;
+    let Some(at) = pointer.filter(|_| !blocked) else {
+        feedback.hover = None;
+        feedback.hover_sample = None;
+        return None;
+    };
+    let now = ctx.input(|i| i.time);
+    if let Some((last, when)) = feedback.hover_sample {
+        let since = now - when;
+        if at == last {
+            return Some(last);
+        }
+        let nearby = at.distance_sq(last) <= 9.0;
+        if (large || nearby) && (0.0..0.060).contains(&since) {
+            ctx.request_repaint_after(Duration::from_secs_f64(0.060 - since));
+            // Don't carry the name of a distant part across the model.
+            return nearby.then_some(last);
+        }
+    }
+    feedback.hover_sample = Some((at, now));
+    Some(at)
+}
+
+pub(super) fn hovered(app: &mut SolveApp, at: Option<Pos2>, hit: Option<&super::Hit>) {
+    let Some((screen_pos, body)) = at.zip(hit.and_then(crate::select_other::body_of)) else {
+        app.viewport.viewer_interaction.hover = None;
+        return;
+    };
+    let occurrence_path = app.viewer_body_path(body);
+    if let Some(old) = &mut app.viewport.viewer_interaction.hover
+        && old.body_name.as_deref() == Some(body)
+        && old.occurrence_path == occurrence_path
+    {
+        old.screen_pos = screen_pos;
+        return;
+    }
+    let display_name = occurrence_path
+        .as_deref()
+        .and_then(|p| p.last())
+        .and_then(|leaf| app.session.doc.occurrences.iter().find(|o| o.id == *leaf))
+        .map(|o| o.name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(body)
+        .to_owned();
+    app.viewport.viewer_interaction.hover =
+        Some(crate::viewer::ViewerHover { occurrence_path, body_name: Some(body.to_owned()), display_name, screen_pos });
+}
+
 pub(super) fn request(app: &mut SolveApp, ctx: &Context, proj: &Proj, at: Pos2, action: Action) {
     app.viewer_menu = None;
+    app.viewport.viewer_interaction.hover = None;
+    if matches!(action, Action::Double) {
+        app.viewport.viewer_interaction.double_click = None;
+    }
     crate::ui_kit::Menu::dismiss(ctx, egui::Id::unique("part-menu"));
     if app.is_loading_parts() {
         app.set_status(app.tr_by_id("operations.meshing").to_owned(), false);
@@ -215,8 +285,20 @@ fn cast(
             }
             let (i, disabled) = batch[answer.body];
             let body = &world.bodies[i];
+            // A cap keeps the first face index and changes the depth. A
+            // different index identifies a real face beyond the removed layer.
+            let mut face = None;
             let depth = match answer.hit {
-                Ok(hit) => solidcraft_engine::cmd::placement_hit(body, o, d, &hit, section).map(|kept| kept.map(|(_, t)| t)),
+                Ok(hit) => solidcraft_engine::cmd::placement_hit(body, o, d, &hit, section).map(|kept| {
+                    kept.map(|(index, t)| {
+                        if index != hit.face {
+                            face = Some((index, o + d * t));
+                        } else if t == hit.depth {
+                            face = Some((index, hit.point));
+                        }
+                        t
+                    })
+                }),
                 Err(_) if cut_away(body, section) => continue,
                 Err(error) if !body.body.takes_exact_queries() => {
                     result.warnings.push(format!("{}: {error}", body.name));
@@ -231,7 +313,7 @@ fn cast(
                 Err(error) => Err(error.to_string()),
             };
             match depth {
-                Ok(Some(t)) => hits.push((disabled, t, i)),
+                Ok(Some(t)) => hits.push((disabled, t, i, face)),
                 Ok(None) => {}
                 Err(error) => {
                     result.warnings.push(format!("{}: {error}", body.name));
@@ -252,16 +334,16 @@ fn cast(
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     let paths = world_body_paths(doc, model);
     let mut seen = HashSet::new();
-    for (disabled, _, i) in hits {
+    for (disabled, _, i, face) in hits {
         if disabled && unresolved_disabled {
             break;
         }
         let path = &paths[i];
-        if path.is_empty() {
-            result.parts.push(Sel::Body { name: world.bodies[i].name.clone() });
-        } else if seen.insert(path) {
-            result.parts.push(Sel::Occurrence { path: path.clone() });
+        if !path.is_empty() && !seen.insert(path) {
+            continue;
         }
+        result.parts.push(if path.is_empty() { Sel::Body { name: world.bodies[i].name.clone() } } else { Sel::Occurrence { path: path.clone() } });
+        result.faces.push(face.map(|(index, point)| Sel::Face { body: world.bodies[i].name.clone(), index, point }));
         if !cycle {
             break;
         }
@@ -285,7 +367,7 @@ pub(super) fn poll(app: &mut SolveApp, ctx: &Context, proj: &Proj, pick_part: bo
         Poll::Done(Some(answer)) => {
             if !answer.parts.is_empty() || answer.warnings.is_empty() {
                 let open_menu = job.queue.is_empty() && !ctx.input(|i| i.pointer.any_down());
-                commit(app, &job.click, answer.parts, open_menu);
+                commit(app, &job.click, answer.parts, answer.faces, open_menu);
             }
             if !answer.warnings.is_empty() {
                 app.set_status(answer.warnings.join("\n"), true);
@@ -300,12 +382,22 @@ pub(super) fn poll(app: &mut SolveApp, ctx: &Context, proj: &Proj, pick_part: bo
     ctx.request_repaint();
 }
 
-fn commit(app: &mut SolveApp, click: &Click, parts: Vec<Sel>, open_menu: bool) {
+fn commit(app: &mut SolveApp, click: &Click, parts: Vec<Sel>, faces: Vec<Option<Sel>>, open_menu: bool) {
     if click.cycles(app) && crate::select_other::cycle_parts(app, &parts) {
+        app.viewport.viewer_interaction.picked_face = parts
+            .into_iter()
+            .zip(faces)
+            .find_map(|(part, face)| (app.session.selection.as_slice() == std::slice::from_ref(&part)).then_some(part).zip(face));
         return;
     }
     let sel = parts.into_iter().next();
+    app.viewport.viewer_interaction.picked_face = sel.clone().zip(faces.into_iter().next().flatten());
     match click.action {
+        Action::Double => {
+            super::select(app, sel.clone(), false, false);
+            crate::select_other::note_click(app, click.at, None);
+            app.viewport.viewer_interaction.double_click = sel;
+        }
         Action::Menu => {
             if let Some(part) = sel {
                 super::select(app, Some(part), false, false);
@@ -436,11 +528,7 @@ pub(super) fn box_pick(app: &mut SolveApp, proj: &Proj, bx: BoxSel) {
     if !picked.is_empty() {
         app.set_viewer_box_preview(&picked);
     }
-    app.viewport.viewer_box_pick = Some(crate::viewer::ViewerBoxPick {
-        paths: picked,
-        crossing: bx.crossing,
-        rect: bx.rect,
-    });
+    app.viewport.viewer_box_pick = Some(crate::viewer::ViewerBoxPick { paths: picked, crossing: bx.crossing, rect: bx.rect });
 }
 
 #[cfg(all(test, feature = "solidcore"))]
@@ -461,14 +549,18 @@ fn viewer_picks_a_cone_apex_before_the_box_behind_it() {
     let back = Sel::Body { name: "Back".into() };
     let first = pick(false, false);
     assert!(first.warnings.is_empty(), "{:?}", first.warnings);
-    assert_eq!(first.parts, [tip.clone()]);
+    assert_eq!(first.parts, std::slice::from_ref(&tip));
     assert_eq!(pick(true, false).parts, [tip, back.clone()]);
-    assert_eq!(pick(false, true).parts, [back.clone()]);
+    assert_eq!(pick(false, true).parts, std::slice::from_ref(&back));
     let section = [SectionPlane { id: 1, normal: Vec3::Z, origin: -Vec3::Z }];
     let shown: Vec<_> = (0..world.bodies.len()).map(|i| (i, false)).collect();
     let clipped = cast(&world, &s.doc, &s.model.state(), &shown, &section, ray, false).unwrap();
     assert!(clipped.warnings.is_empty(), "{:?}", clipped.warnings);
     assert_eq!(clipped.parts, [back]);
+    assert!(matches!(&clipped.faces[..],[Some(Sel::Face{body,..})] if body=="Back"));
+    let through = [SectionPlane { id: 1, normal: Vec3::Z, origin: Vec3::new(0., 0., -7.) }];
+    let cap = cast(&world, &s.doc, &s.model.state(), &shown, &through, ray, false).unwrap();
+    assert_eq!(cap.faces, [None], "a cut face is not the face the plane removed");
 }
 
 #[cfg(all(test, feature = "solidcore"))]

@@ -620,6 +620,7 @@ pub struct ViewportState {
     pub boxsel: Option<BoxSel>,
     /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
     pub(crate) boxsel_origin: Option<Pos2>,
+    pub(crate) viewer_interaction: crate::viewer::ViewerInteraction,
     /// Whether the active viewer currently permits 3D marquee box selection.
     pub(crate) viewer_box_enabled: bool,
     /// Viewer single-hand marquee mode: plain left-drag box-selects instead of orbiting.
@@ -1512,6 +1513,11 @@ pub(crate) const LOST_SOURCE_RING: f32 = 7.0;
 /// What Home, Fit and the orbit pivot frame: the bodies and sketches shown now, where they are
 /// now (see [`solidcraft_engine::view::bounds`]).
 pub fn view_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    if app.viewer.is_some()
+        && let Some(bounds) = joint_motions::bodies_bounds(app)
+    {
+        return bounds;
+    }
     // Bodies still being meshed after an open frame the view by their outlines.
     // A model that cannot be placed shows no placed bodies (see `open_meshing::session_world`).
     if crate::open_meshing::framing(app) {
@@ -1541,7 +1547,29 @@ fn bodies_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::A
 fn shown_body_boxes(app: &SolveApp) -> Vec<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
     let shown = app.session.body_visibility();
-    body_bounds(app, &st).iter().filter(|(name, b)| !b.is_empty() && shown(name) && app.display_opacity(name) > 0.0).map(|(_, b)| *b).collect()
+    body_bounds(app, &st)
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, b))| !b.is_empty() && shown(name) && app.display_opacity(name) > 0.0)
+        .map(|(i, (_, b))| viewer_body_box(app, i, *b))
+        .collect()
+}
+
+/// The base mesh stays put during a GPU preview. Navigation uses the box at
+/// the same world transform as the renderer, without placing another mesh.
+fn viewer_body_box(app: &SolveApp, i: usize, bb: solidcraft_engine::geom::Aabb3) -> solidcraft_engine::geom::Aabb3 {
+    if app.viewer.is_some()
+        && !bb.is_empty()
+        && let Some(delta) = joint_motions::moved_by(app, i)
+    {
+        let mut placed = solidcraft_engine::geom::Aabb3::EMPTY;
+        for p in box_corners(&bb) {
+            placed.add(solidcraft_engine::doc::apply_point(&delta, p));
+        }
+        placed
+    } else {
+        bb
+    }
 }
 
 /// The boxes of what the view shows part of: its bodies, or in a design that shows none (sketches only)
@@ -10283,11 +10311,16 @@ pub(crate) fn feature_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engin
 
 fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
+    let moving = (app.viewer.is_some() && joint_motions::world(app).is_some()).then(|| body_bounds(app, &st));
     let mut b = solidcraft_engine::geom::Aabb3::EMPTY;
     for s in items {
         match &s {
             Sel::Body { name } => {
-                if let Some(x) = st.body(name) {
+                if let Some(boxes) = &moving {
+                    if let Some((i, (_, bb))) = boxes.iter().enumerate().find(|(_, (n, _))| n == name) {
+                        b = b.union(&viewer_body_box(app, i, *bb));
+                    }
+                } else if let Some(x) = st.body(name) {
                     b = b.union(&x.mesh().bounds());
                 }
             }
@@ -13485,7 +13518,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     if let Some(path) = crate::select_other::hovered_occurrence(app) {
         hovered.extend(displayed_selection(app, &Sel::Occurrence { path: path.to_vec() }));
     }
-    hovered.extend(crate::selection_mode::hovered(app, hover));
+    let preview_path = if picks_parts_alone(app) && !app.session.pending_moves.is_empty() {
+        hover.and_then(crate::select_other::body_of).and_then(|body| app.viewer_body_path(body))
+    } else {
+        None
+    };
+    if let Some(path) = preview_path {
+        hovered.extend(displayed_selection(app, &Sel::Occurrence { path }));
+    } else {
+        hovered.extend(crate::selection_mode::hovered(app, hover));
+    }
     hovered.extend(component_hover.into_iter().flatten());
     let body_hover = hovered_body(app);
     hovered.extend(body_hover.iter().map(|name| Sel::Body { name: name.clone() }));
@@ -14168,6 +14210,7 @@ impl ViewportState {
     /// and behind the start page no design is drawn: it stayed in memory.
     pub(crate) fn forget_design(&mut self) {
         self.viewer_notices.clear();
+        self.viewer_interaction = Default::default();
         self.tessellation_failures.clear();
         #[cfg(not(target_arch = "wasm32"))]
         self.cancel_part_pick();
@@ -14307,8 +14350,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.invalidate_view_uploads();
         app.viewport.scene_target = scene_slot;
     }
+    if app.viewer.is_some() {
+        app.viewer_slider_frame(ui.input(|i| i.pointer.primary_down()));
+    }
     crate::joint_handles::sync(app);
-    crate::selection_mode::prepare(app);
+    if app.viewer.is_some() && crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Parts {
+        // The viewer has no browser pane to wake a stationary pointer when
+        // the placement names of a large assembly arrive.
+        crate::browser::prepare_body_paths_with(app, Some(ui.ctx()));
+    } else {
+        crate::selection_mode::prepare(app);
+    }
     // A weld stays selected only while nothing else is, however that came to be selected.
     crate::browser::keep_weld_alone(app);
     let t = Tokens::get();
@@ -14503,7 +14555,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // A part dragged in from the parts library lands in the design, not on a face.
             && !design_dragged
     });
-    let hits = picked
+    #[cfg(not(target_arch = "wasm32"))]
+    let sampled = if pick_part {
+        viewer_pick::hover_sample(app, ui.ctx(), picked.filter(|_| !skip_picking && resp.hovered() && !hover_frozen))
+    } else {
+        app.viewport.viewer_interaction.hover = None;
+        app.viewport.viewer_interaction.hover_sample = None;
+        picked
+    };
+    #[cfg(target_arch = "wasm32")]
+    let sampled = picked;
+    let hits = sampled
         .map(|p| {
             if !pick_part && (primary_down || swatch_released || resp.clicked() || resp.secondary_clicked()) {
                 pick_cached(app, &proj, p)
@@ -14551,6 +14613,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // over the model.
     let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
     let cand = if hover_glyph.is_some() || over_dimension { None } else { cand };
+    #[cfg(not(target_arch = "wasm32"))]
+    if pick_part {
+        viewer_pick::hovered(app, sampled.and(picked), cand.as_ref().map(|(hit, _)| hit));
+    }
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
@@ -15384,7 +15450,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             if pick_part {
                 #[cfg(not(target_arch = "wasm32"))]
-                viewer_pick::request(app, ui.ctx(), &proj, p, viewer_pick::Action::Select { add, toggle: allow_toggle, pen: pen_select });
+                {
+                    let action =
+                        if resp.double_clicked() && !pen_select && !add && mods.is_none() && app.dialog.is_none() && !app.viewport.viewer_box_mode {
+                            viewer_pick::Action::Double
+                        } else {
+                            viewer_pick::Action::Select { add, toggle: allow_toggle, pen: pen_select }
+                        };
+                    viewer_pick::request(app, ui.ctx(), &proj, p, action);
+                }
             } else if crate::sketch_move_ui::anchor_click(app, &proj, p) {
                 // Setting the anchor must never replace the entity selection.
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
@@ -15610,7 +15684,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::dim_view::tap_size::note_selection(app, ui.ctx());
             }
         }
-        // A viewer's second click cycles parts. It must not also edit or select the hovered mesh.
+        // A viewer resolves double clicks on the same exact ray as a single selection.
         let double_clicked = !pick_part && resp.double_clicked();
         // A pen double-tap takes the whole body or sketch under it. Its two taps toggled the
         // item there and back, so the selection before them gains the whole.
@@ -16768,6 +16842,10 @@ const STATUS_TOAST_MS: f64 = crate::notice_host::STATUS_MS as f64;
 /// panels and cards over the view and its navigation bar.
 fn quick_measure_readout(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect) -> Option<Rect> {
     crate::quick_measure::poll(app, ui.ctx());
+    if app.viewer.is_some() && (app.is_clean() || app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { .. } | Sel::Body { .. }))) {
+        // The viewer host presents the part summary in its status bar.
+        return None;
+    }
     let mut taken = crate::shell::covered_rects(app);
     if let Some(layout) = &app.viewport.layout {
         taken.extend([layout.navigation, layout.axis_view]);
@@ -22982,6 +23060,320 @@ mod tests {
             std::thread::yield_now();
             viewer_pick::poll(app, ctx, proj, true);
         }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    fn viewer_pair() -> (SolveApp, [Sel; 2]) {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name":"Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":6,"height":2,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        let a = s.doc.occurrences[0].id;
+        let b = s.execute("occurrence.copy", &json!({"occurrence":a,"translate":[20,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("component.activate.parent", &json!({})).unwrap();
+        s.selection.clear();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.home.open = false;
+        app.preferences.navigation.choose_preset(crate::prefs::nav_preset(crate::prefs::OPENSCAD_NAV));
+        app.cam = app.cam.looking_from(Vec3::Z);
+        app.cam.target = Vec3::new(14.0, 3.0, 1.0);
+        app.cam.distance = 100.0;
+        app.ui.perspective = false;
+        (app, [a, b].map(|id| Sel::Occurrence { path: vec![id] }))
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_hover_and_double_click_share_the_viewport_but_only_the_exact_hit_selects() {
+        let (mut app, [_, second]) = viewer_pair();
+        let ctx = crate::fonts::test_context();
+        hover_frame(&mut app, &ctx, vec![]);
+        let proj = projection(&app, app.viewport.rect.unwrap());
+        let at = proj.to_screen(Vec3::new(24., 3., 2.)).unwrap();
+        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let hovered = app.viewer_hovered_part().expect("second occurrence");
+        assert_eq!(hovered.screen_pos, at);
+        assert_eq!(Sel::Occurrence { path: hovered.occurrence_path.clone().unwrap() }, second);
+        assert!(hovered.body_name.is_some() && !hovered.display_name.is_empty());
+        assert!(app.session.selection.is_empty());
+        assert!(!app.viewer_normal_to_selection());
+        let offset = at + vec2(1., 0.);
+        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(offset)]);
+        assert_eq!(app.viewport.viewer_interaction.hover_sample.unwrap().0, at);
+        assert_eq!(app.viewer_hovered_part().unwrap().screen_pos, offset);
+        hover_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        assert!(app.viewer_hovered_part().is_none());
+        app.set_viewer_box_mode(true);
+        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        assert!(app.viewer_hovered_part().is_none());
+        app.set_viewer_box_mode(false);
+        app.viewer_menu = Some(at);
+        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        assert!(app.viewer_hovered_part().is_none());
+        app.viewer_menu = None;
+        let tap = |app: &mut SolveApp, pos| {
+            hover_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                hover_frame(
+                    app,
+                    &ctx,
+                    vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }],
+                );
+                assert!(app.viewer_hovered_part().is_none());
+            }
+        };
+        tap(&mut app, at);
+        assert_eq!(app.take_viewer_double_click(), None);
+        tap(&mut app, at);
+        finish_viewer_picks(&mut app, &ctx);
+        assert_eq!(app.take_viewer_double_click().as_ref(), Some(&second));
+        assert_eq!(app.take_viewer_double_click(), None);
+        assert_eq!(app.session.selection, std::slice::from_ref(&second));
+        assert!(app.viewer_normal_to_selection());
+        assert_eq!(app.session.selection, std::slice::from_ref(&second));
+        let Sel::Occurrence { path } = second else { panic!("expected a placement") };
+        app.set_viewer_box_preview(&[path]);
+        assert!(app.viewport.viewer_interaction.picked_face.is_none());
+        let empty = pos2(100., 100.);
+        tap(&mut app, empty);
+        tap(&mut app, empty);
+        finish_viewer_picks(&mut app, &ctx);
+        assert_eq!(app.take_viewer_double_click(), None);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_preview_moves_both_copies_and_restores_geometry_history_and_picking() {
+        let (mut app, [_, second]) = viewer_pair();
+        let doc = app.session.doc.clone();
+        let history = |s: &solidcraft_engine::Session| (s.doc_revision(), s.undo.len(), s.redo.len(), s.is_dirty());
+        let before = history(&app.session);
+        let original = view_bounds(&app);
+        let ctx = crate::fonts::test_context();
+        hover_frame(&mut app, &ctx, vec![]);
+        let proj = projection(&app, app.viewport.rect.unwrap());
+        let point = |x| proj.to_screen(Vec3::new(x, 3., 2.)).unwrap();
+        let revision = app.session.revision;
+        assert!(app.set_viewer_explode_factor(f64::NAN).is_err());
+        app.set_viewer_explode_factor(-1.).unwrap();
+        assert_eq!(app.session.revision, revision);
+        for (input, factor) in [(0.5, 0.5), (1.25, 1.0)] {
+            app.set_viewer_explode_factor(input).unwrap();
+            assert_eq!(app.viewer_explode_factor(), factor);
+            assert_eq!(app.session.exploded.len(), 2);
+            let bounds = view_bounds(&app);
+            assert!((bounds.min.x - (original.min.x - 10. * factor)).abs() < 1e-6);
+            assert!((bounds.max.x - (original.max.x + 10. * factor)).abs() < 1e-6);
+            let revision = app.session.revision;
+            app.set_viewer_explode_factor(factor).unwrap();
+            assert_eq!(app.session.revision, revision);
+        }
+        pick_viewer_at(&mut app, &ctx, &proj, point(24.));
+        assert!(app.session.selection.is_empty());
+        pick_viewer_at(&mut app, &ctx, &proj, point(34.));
+        assert_eq!(app.session.selection, std::slice::from_ref(&second));
+        app.set_viewer_explode_factor(1e-6).unwrap();
+        assert_eq!(app.viewer_explode_factor(), 0.);
+        assert!(app.session.exploded.is_empty() && app.session.pending_moves.is_empty());
+        assert_eq!(view_bounds(&app), original);
+        assert_eq!(history(&app.session), before);
+        assert!(std::sync::Arc::ptr_eq(&doc, &app.session.doc));
+        pick_viewer_at(&mut app, &ctx, &proj, point(24.));
+        assert_eq!(app.session.selection, [second]);
+        app.set_viewer_explode_factor(0.4).unwrap();
+        assert!(app.take_viewer_session(solidcraft_engine_app::session()));
+        assert_eq!(app.viewer_explode_factor(), 0.);
+        assert!(app.viewer_hovered_part().is_none() && app.take_viewer_double_click().is_none());
+        assert!(app.set_viewer_explode_factor(0.5).is_err(), "empty design");
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_preview_leaves_a_replaced_view_and_uncaptured_moves_alone() {
+        let (mut app, _) = viewer_pair();
+        let first = app.session.doc.occurrences[0].id;
+        let mut other = solidcraft_engine::doc::IDENTITY;
+        other[3][1] = 3.;
+        app.session.pending_moves.insert(first, other);
+        assert!(app.set_viewer_explode_factor(0.4).is_err());
+        app.set_viewer_explode_factor(0.).unwrap();
+        assert_eq!(app.session.pending_moves.get(&first), Some(&other));
+        app.session.pending_moves.clear();
+        let view = app.session.execute("explode.create", &json!({"moves":[{"occurrence":first,"translate":[0,3,0]}]})).unwrap();
+        app.set_viewer_explode_factor(0.4).unwrap();
+        app.session.execute("explode.show", &json!({"view":view["view"]})).unwrap();
+        let shown = app.session.exploded.clone();
+        assert!(!shown.is_empty());
+        assert_eq!(app.viewer_explode_factor(), 0.);
+        assert!(app.set_viewer_explode_factor(0.2).is_err());
+        app.set_viewer_explode_factor(0.).unwrap();
+        assert_eq!(app.session.exploded, shown);
+        assert_eq!(app.session.pending_moves, shown);
+
+        // A named view can have exactly the same matrices as the preview.
+        app.session.execute("explode.show", &json!({})).unwrap();
+        let identical = app.session.execute("explode.create", &json!({})).unwrap();
+        app.set_viewer_explode_factor(1.).unwrap();
+        let positions = app.session.exploded.clone();
+        app.session.execute("explode.show", &json!({"view":identical["view"]})).unwrap();
+        assert_eq!(app.session.exploded, positions);
+        app.set_viewer_explode_factor(0.).unwrap();
+        assert_eq!(app.session.exploded, positions);
+        assert_eq!(app.session.exploded_view, identical["view"].as_u64());
+        app.session.execute("explode.show", &json!({})).unwrap();
+        app.set_viewer_explode_factor(0.5).unwrap();
+        app.session.execute("explode.show", &json!({})).unwrap();
+        app.set_viewer_explode_factor(0.3).unwrap();
+        app.set_viewer_explode_factor(0.).unwrap();
+        assert_eq!(app.session.exploded_view, identical["view"].as_u64());
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_large_assembly_throttles_fast_hover_and_reuses_the_explosion() {
+        let (mut app, _) = viewer_pair();
+        let doc = app.session.doc_mut();
+        for i in 2..2663 {
+            let mut occurrence = doc.occurrences[0].clone();
+            occurrence.id = doc.allocate_id().unwrap();
+            occurrence.name = format!("Copy {i}");
+            occurrence.transform[3][0] = f64::from(i % 52) * 20.;
+            occurrence.transform[3][1] = f64::from(i / 52) * 20.;
+            doc.occurrences.push(occurrence);
+        }
+        let ctx = crate::fonts::test_context();
+        let mut sampled = 0;
+        for i in 0..120 {
+            let pos = pos2(10. + (i * 5) as f32, 100.);
+            let input = egui::RawInput { time: Some(f64::from(i) / 120.), events: vec![egui::Event::PointerMoved(pos)], ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                if viewer_pick::hover_sample(&mut app, ui.ctx(), Some(pos)) == Some(pos) {
+                    sampled += 1;
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert!((14..=18).contains(&sampled), "samples per second: {sampled}");
+        assert_eq!(app.session.world_state().unwrap().bodies.len(), 2663);
+        let start = std::time::Instant::now();
+        app.set_viewer_explode_factor(0.5).unwrap();
+        let layout = start.elapsed();
+        assert_eq!(app.session.exploded.len(), 2663);
+        let start = std::time::Instant::now();
+        for i in 1..=20 {
+            app.set_viewer_explode_factor(f64::from(i) / 20.).unwrap();
+        }
+        let updates = start.elapsed();
+        app.set_viewer_explode_factor(0.).unwrap();
+        let start = std::time::Instant::now();
+        app.set_viewer_explode_factor(0.5).unwrap();
+        eprintln!("viewer large assembly: {sampled} hover samples, first {layout:?}, 20 updates {updates:?}, reopen {:?}", start.elapsed());
+        app.set_viewer_explode_factor(0.).unwrap();
+        assert!(app.session.exploded.is_empty() && app.session.pending_moves.is_empty());
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_preview_gpu_motion_slots_follow_the_same_world_as_the_engine() {
+        let (mut app, [_, second]) = viewer_pair();
+        app.session.selection = vec![second];
+        app.viewport.gpu = hover_app(true).viewport.gpu;
+        build_scene(&app);
+        let original = view_bounds(&app);
+        let revision = app.session.revision;
+        app.viewer_slider_frame(true);
+        for factor in [0.2, 0.8, 0.35] {
+            app.set_viewer_explode_factor(factor).unwrap();
+            joint_motions::follow(&mut app);
+            let moved = joint_motions::bodies_bounds(&app).expect("GPU motion slots");
+            let world = solidcraft_engine::view::bounds(&app.session).unwrap();
+            let selection = selection_bounds(&app).expect("moved selection");
+            assert!((selection.center().x - 24. - 10. * factor).abs() < 1e-6);
+            assert!(shown_body_boxes(&app).iter().any(|b| (b.max.x - world.max.x).abs() < 1e-6));
+            assert_eq!(joint_motions::moved_bodies(&app).len(), 2);
+            assert!((world.min.x - original.min.x + 10. * factor).abs() < 1e-6);
+            assert!((moved.max.x - world.max.x).abs() < 1e-6 && (moved.min.x - world.min.x).abs() < 1e-6);
+            assert_eq!(app.session.revision, revision);
+            assert_eq!(app.viewer_explode_factor(), factor);
+        }
+        let before = view_bounds(&app);
+        app.viewer_slider_frame(false);
+        joint_motions::follow(&mut app);
+        assert!(joint_motions::world(&app).is_none());
+        assert_eq!(view_bounds(&app), before);
+        assert!(app.session.drag_preview.is_none() && app.session.play_preview.is_none());
+        assert_eq!(app.viewer_explode_factor(), 0.35);
+        // The host may restore the assembly directly when switching isolation.
+        app.session.execute("explode.show", &json!({})).unwrap();
+        assert_eq!(app.viewer_explode_factor(), 0.);
+        app.viewer_slider_frame(true);
+        app.set_viewer_explode_factor(0.6).unwrap();
+        assert_eq!(app.viewer_explode_factor(), 0.6);
+        app.set_viewer_explode_factor(0.).unwrap();
+        app.viewer_slider_frame(false);
+        joint_motions::follow(&mut app);
+        assert!(app.session.drag_preview.is_none() && app.session.play_preview.is_none());
+        assert_eq!(view_bounds(&app), original);
+
+        // An unrelated pending move invalidates the drag, but the previous
+        // committed display must still be reversible.
+        app.set_viewer_explode_factor(0.2).unwrap();
+        app.viewer_slider_frame(true);
+        app.set_viewer_explode_factor(0.7).unwrap();
+        app.session.pending_moves.insert(9999, solidcraft_engine::doc::IDENTITY);
+        joint_motions::follow(&mut app);
+        assert_eq!(app.viewer_explode_factor(), 0.2);
+        app.viewer_slider_frame(true);
+        app.set_viewer_explode_factor(0.55).unwrap();
+        assert!(joint_motions::playing_preview(&app));
+        assert_eq!(app.viewer_explode_factor(), 0.55);
+        app.session.pending_moves.remove(&9999);
+        app.viewer_slider_frame(false);
+        assert_eq!(app.viewer_explode_factor(), 0.2);
+        app.session.pending_moves.insert(9999, solidcraft_engine::doc::IDENTITY);
+        app.set_viewer_explode_factor(0.).unwrap();
+        assert!(app.session.exploded.is_empty());
+        assert_eq!(app.session.pending_moves.keys().copied().collect::<Vec<_>>(), [9999]);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_quick_measure_uses_placed_copies_and_invalidates_old_readouts() {
+        let (mut app, [one, two]) = viewer_pair();
+        let ctx = crate::fonts::test_context();
+        let summary = |app: &mut SolveApp| {
+            for _ in 0..400 {
+                crate::quick_measure::poll(app, &ctx);
+                if let Some(value) = app.viewer_quick_measure_summary() {
+                    return value;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("no measurement for {:?}", app.session.selection);
+        };
+        app.preferences.quick_measure = true;
+        app.session.selection = vec![one];
+        assert_eq!(
+            summary(&mut app),
+            [("X", 8.), ("Y", 6.), ("Z", 2.)].map(|(axis, n)| format!("{axis} {}", crate::prefs::show_mm(&app, n, 1))).join(" · ")
+        );
+        app.session.selection.push(two);
+        assert!(app.viewer_quick_measure_summary().is_none());
+        let gap = summary(&mut app);
+        assert!(gap.contains(&crate::prefs::show_mm(&app, 12., 1)) && gap.contains(&crate::prefs::show_mm(&app, 20., 1)), "{gap}");
+        app.set_viewer_explode_factor(0.5).unwrap();
+        assert!(app.viewer_quick_measure_summary().is_none());
+        let moved = summary(&mut app);
+        assert!(moved.contains(&crate::prefs::show_mm(&app, 22., 1)) && moved.contains(&crate::prefs::show_mm(&app, 30., 1)), "{moved}");
+        app.preferences.quick_measure = false;
+        assert!(app.viewer_quick_measure_summary().is_none());
+        crate::quick_measure::poll(&mut app, &ctx);
+        assert!(app.quick_measure.lines(&app).is_empty());
+        app.preferences.quick_measure = true;
+        app.viewer = None;
+        crate::quick_measure::poll(&mut app, &ctx);
+        assert!(app.quick_measure.lines(&app).is_empty() && app.viewer_quick_measure_summary().is_none());
+        assert!(!app.viewer_normal_to_selection() && app.set_viewer_explode_factor(0.5).is_err());
     }
 
     /// A right-click on a part in a viewer's window picks the part and asks for the viewer's menu.
