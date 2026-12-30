@@ -47,8 +47,8 @@ impl Viewer {
 
     pub(crate) fn locate_selected(&mut self, app: &mut SolveApp) {
         let visible =
-            picked(app).map(|p| p.path).filter(|path| !self.panel.has_selection() || self.panel.selected().values().flatten().any(|id| id == path));
-        if let Some(path) = visible.or_else(|| self.panel.selected().values().flatten().next().cloned()) {
+            picked(app).map(|p| p.path).filter(|path| !self.panel.has_selection() || self.panel.paths().contains(path));
+        if let Some(path) = visible.or_else(|| self.panel.paths().into_iter().next()) {
             self.locate(app, path);
         }
     }
@@ -68,7 +68,14 @@ impl Viewer {
             }
         } else {
             let mut seen = std::collections::BTreeSet::new();
-            self.panel.selected().values().flatten().filter(|id| seen.insert(*id)).cloned().collect()
+            self.panel
+                .selected()
+                .values()
+                .flatten()
+                .chain(self.panel.extra_selected().keys())
+                .filter(|id| seen.insert(*id))
+                .cloned()
+                .collect()
         };
         let index = paths.iter().position(|id| *id == path).unwrap_or_else(|| {
             paths.push(path.clone());
@@ -148,7 +155,7 @@ impl Viewer {
         let top = view.top() + t.space_12 + if app.session.section.is_empty() { 0.0 } else { super::STATUS_HEIGHT };
         let rect = Rect::from_min_size(egui::pos2(view.center().x - width * 0.5, top), egui::vec2(width, 36.0));
         let mut bar = ui.new_child(UiBuilder::new().id_salt("installation-positions").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-        kit::Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(8, 4)).show(&mut bar, |ui| {
+        let shown = kit::Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(8, 4)).show(&mut bar, |ui| {
             ui.horizontal(|ui| {
                 if kit::icon_action(ui, "上一处", "arrow_left", count > 1, false).clicked() {
                     self.step_position(app, false);
@@ -167,5 +174,6 @@ impl Viewer {
                 }
             });
         });
+        app.register_viewer_overlay(shown.response.rect);
     }
 }

@@ -181,7 +181,7 @@ impl Panel {
     }
 
     pub fn has_selection(&self) -> bool {
-        !self.selection.is_empty()
+        !self.selection.is_empty() || !self.extra_selection.is_empty()
     }
 
     pub fn automatic(&self) -> bool {
@@ -221,7 +221,7 @@ impl Panel {
         }
         self.palette.distinguish(self.selection.keys().copied());
         let next = self.colour_table()?;
-        let whole = self.palette.auto && self.selection.is_empty() && !self.counting();
+        let whole = self.palette.auto && !self.has_selection() && !self.counting();
         if whole != app.session.colored_components.is_some() {
             app.run("inspect.colored_components", serde_json::json!({"enabled":whole}))?;
         }
@@ -248,6 +248,9 @@ impl Panel {
                     paint.rgb = paint.rgb.or(rgb);
                     paint.rows.push(key);
                 }
+            }
+            for path in self.extra_selection.keys() {
+                roots.entry(crate::import::path_ids(path)?).or_default();
             }
         }
         let muted = self.palette.muted_background && !self.counting();

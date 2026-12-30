@@ -16,7 +16,7 @@ use solidcraft_ui_egui::{SolveApp, dialogs, timeline, viewer};
 use solidcraft_ui_kit::{self as kit, Container, Item, Menu, MenuAnchor};
 use sop_model::ViewerMaterial;
 
-use crate::panel::{Panel, Picked, ViewRequest};
+use crate::panel::{BoxHit, Panel, Picked, ViewRequest, rows_of};
 use crate::{TITLE, art, import, ribbon, start};
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 
@@ -76,6 +76,19 @@ struct Display {
     focus: context::Focus,
     others: IsolateShow,
 }
+/// Apply 360-degree free arcball orbit (with Alt dial-roll) or level turntable orbit.
+pub fn apply_orbit_style(app: &mut SolveApp, free: bool) {
+    app.preferences.navigation.free_orbit = free;
+    app.preferences.navigation.arcball_orbit = free;
+    app.preferences.navigation.roll_key = if free { "alt" } else { "none" }.into();
+    app.preferences.navigation.mark_orbit_point = false;
+}
+
+struct PendingBox {
+    hits: Vec<BoxHit>,
+    crossing: bool,
+}
+
 pub struct Viewer {
     pub step: Option<PathBuf>,
     pub bom: Option<PathBuf>,
@@ -101,6 +114,7 @@ pub struct Viewer {
     committed: Option<Display>,
     /// A deferred pick must not redirect a visible menu to another placement.
     menu: Option<(Pos2, bool, Sel)>,
+    box_pending: Option<PendingBox>,
     picture: Option<Picture>,
     writing: Option<Worker<Result<PathBuf, String>>>,
     pub art: art::Pictures,
@@ -161,6 +175,7 @@ impl Viewer {
             display_error: None,
             committed: None,
             menu: None,
+            box_pending: None,
             picture: None,
             writing: None,
             art,
@@ -360,6 +375,7 @@ impl Viewer {
         self.locator = locator::Locator::default();
         (self.shown, self.menu) = Default::default();
         self.committed = None;
+        self.box_pending = None;
         self.remember_display(app);
         self.opened = true;
         if !report.is_null() {
@@ -379,6 +395,24 @@ impl Viewer {
     pub fn follow(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         if app.home.open || self.picture.is_some() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             app.viewport.cancel_part_pick();
+        }
+        let box_ready = !app.home.open && !app.is_clean() && !app.is_loading_parts() && app.dialog.is_none() && !self.editing() && self.picture.is_none();
+        app.set_viewer_box_enabled(box_ready);
+        if !box_ready {
+            self.clear_box_pending(app);
+        }
+        if let Some(pick) = app.take_viewer_box_pick() {
+            if pick.paths.is_empty() {
+                self.clear_box_pending(app);
+                app.set_status("框内没有可见零件（从右向左拖可交叉框选）".to_owned(), false);
+            } else {
+                self.box_pending = Some(self.build_pending_box(app, pick.paths, pick.crossing));
+            }
+            ctx.request_repaint();
+        }
+        if self.box_pending.is_some() && !app.home.open && !app.is_clean() && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.clear_box_pending(app);
+            ctx.request_repaint();
         }
         if self.focus.choosing() {
             self.follow_references(app, ctx);
@@ -413,6 +447,24 @@ impl Viewer {
         }
         if !app.home.open && self.picture.is_none() && !app.is_loading_parts() && !self.editing() {
             self.position_keys(app, ctx);
+            let no_text_focus = ctx.memory(|memory| memory.focused().is_none());
+            if no_text_focus
+                && self.panel.can_undo_selection()
+                && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z))
+                && self.panel.undo_selection()
+            {
+                self.box_pending = None;
+                self.isolate(app);
+                ctx.request_repaint();
+            }
+            if !app.is_clean()
+                && app.dialog.is_none()
+                && no_text_focus
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::B))
+            {
+                self.toggle_box_mode(app);
+                ctx.request_repaint();
+            }
             if ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::V)) {
                 self.compare_view(app);
                 ctx.request_repaint();
@@ -439,6 +491,211 @@ impl Viewer {
 
     pub(crate) fn editing(&self) -> bool {
         self.panel.counting() || self.panel.editing() || self.focus.choosing()
+    }
+
+    pub(crate) fn toggle_orbit_mode(&mut self, app: &mut SolveApp) {
+        let free = !app.preferences.navigation.free_orbit;
+        apply_orbit_style(app, free);
+        if !free {
+            let _ = app.run("view.level", serde_json::json!({}));
+        }
+        if let Err(error) = start::set_free_orbit(free) {
+            app.set_status(format!("旋转偏好保存失败：{error}"), true);
+        }
+    }
+
+    pub(crate) fn toggle_box_mode(&mut self, app: &mut SolveApp) {
+        if self.editing() || app.is_loading_parts() {
+            return;
+        }
+        let next = !app.viewer_box_mode();
+        app.set_viewer_box_mode(next);
+        if !next {
+            self.clear_box_pending(app);
+        }
+    }
+
+    fn clear_box_pending(&mut self, app: &mut SolveApp) {
+        if self.box_pending.take().is_some() {
+            app.session.selection.clear();
+        }
+    }
+
+    fn build_pending_box(&self, app: &SolveApp, paths: Vec<Vec<u64>>, crossing: bool) -> PendingBox {
+        let mut hits = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let path = raw.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
+            let name = app
+                .session
+                .occurrence_placement(&raw)
+                .map(|placement| placement.name)
+                .unwrap_or_else(|_| raw.last().and_then(|&id| self.panel.name_of(id)).unwrap_or("零件").to_owned());
+            let matched_rows = rows_of(&self.rows, &path);
+            hits.push(BoxHit { path, rows: matched_rows, name });
+        }
+        PendingBox { hits, crossing }
+    }
+
+    fn viewport_controls_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        let t = Tokens::get();
+        let bar_w = 198.0_f32.min((view.width() - t.space_16).max(120.0));
+        let bar_h = (t.control_height + t.space_8).max(32.0);
+        let rect = if let Some(nav) = app.viewer_navigation_rect() {
+            if nav.right() + t.space_8 + bar_w <= view.right() - t.space_8 {
+                let top = (nav.center().y - bar_h * 0.5).clamp(view.top() + t.space_4, (view.bottom() - bar_h - t.space_4).max(view.top()));
+                Rect::from_min_size(egui::pos2(nav.right() + t.space_8, top), egui::vec2(bar_w, bar_h))
+            } else {
+                let left = (view.center().x - bar_w * 0.5).max(view.left() + t.space_8);
+                let top = (nav.top() - bar_h - t.space_6).max(view.top() + t.space_8);
+                Rect::from_min_size(egui::pos2(left, top), egui::vec2(bar_w, bar_h))
+            }
+        } else {
+            let left = (view.center().x - bar_w * 0.5).max(view.left() + t.space_8);
+            let top = (view.bottom() - bar_h - t.space_12).max(view.top() + t.space_8);
+            Rect::from_min_size(egui::pos2(left, top), egui::vec2(bar_w, bar_h))
+        };
+        let mut bar = ui.new_child(UiBuilder::new().id_salt("viewer-quick-bar").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+        let shown = Container::completion_notice_frame(ui.ctx())
+            .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8))
+            .show(&mut bar, |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_4;
+                let free = app.preferences.navigation.free_orbit;
+                let orbit_style = if free { kit::Button::SmallSelected } else { kit::Button::Small };
+                let orbit_label = if free { "360°自由" } else { "水平转台" };
+                if kit::button(ui, orbit_label, orbit_style).on_hover_text("切换 360° 自由旋转与水平转台（Alt+左键可滚转）").clicked() {
+                    self.toggle_orbit_mode(app);
+                }
+                if kit::button(ui, "摆正", kit::Button::Small).on_hover_text("保持观察方向，将画面滚转角归零").clicked() {
+                    let _ = app.run("view.level", serde_json::json!({}));
+                }
+                let box_on = app.viewer_box_mode();
+                let box_style = if box_on { kit::Button::SmallSelected } else { kit::Button::Small };
+                let box_enabled = !self.editing() && !app.is_loading_parts();
+                if ui
+                    .add_enabled_ui(box_enabled, |ui| kit::button(ui, "框选", box_style))
+                    .inner
+                    .on_hover_text("框选组合 (B)：左→右窗口全包，右→左交叉框选；也可随时 Shift+左键拖拽")
+                    .clicked()
+                {
+                    self.toggle_box_mode(app);
+                }
+            });
+        app.register_viewer_overlay(shown.response.rect);
+    }
+
+    fn compass_roll_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        let t = Tokens::get();
+        let width = 104.0;
+        let height = (t.control_height + t.space_4).max(26.0);
+        let rect = if let Some(compass) = app.viewer_compass_rect() {
+            let left = (compass.center().x - width * 0.5).clamp(view.left() + t.space_4, (view.right() - width - t.space_4).max(view.left()));
+            let top = (compass.bottom() + t.space_4).min((view.bottom() - height - t.space_8).max(view.top()));
+            Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height))
+        } else {
+            Rect::from_min_size(egui::pos2((view.right() - width - t.space_12).max(view.left()), view.top() + 88.0), egui::vec2(width, height))
+        };
+        let mut chip = ui.new_child(UiBuilder::new().id_salt("viewer-compass-roll").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+        let shown = Container::completion_notice_frame(ui.ctx())
+            .inner_margin(egui::Margin::symmetric(t.space_4 as i8, t.space_2 as i8))
+            .show(&mut chip, |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_4;
+                if kit::button(ui, "↺15°", kit::Button::Small).on_hover_text("逆时针平面滚转 15°").clicked() {
+                    if !app.preferences.navigation.free_orbit {
+                        apply_orbit_style(app, true);
+                        let _ = start::set_free_orbit(true);
+                    }
+                    app.roll_viewer_view(-15.0);
+                }
+                if kit::button(ui, "↻15°", kit::Button::Small).on_hover_text("顺时针平面滚转 15°").clicked() {
+                    if !app.preferences.navigation.free_orbit {
+                        apply_orbit_style(app, true);
+                        let _ = start::set_free_orbit(true);
+                    }
+                    app.roll_viewer_view(15.0);
+                }
+            });
+        app.register_viewer_overlay(shown.response.rect);
+    }
+
+    fn box_pick_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        let Some(pending) = self.box_pending.as_ref() else { return };
+        let t = Tokens::get();
+        let total = pending.hits.len();
+        let extra_count = pending.hits.iter().filter(|hit| hit.rows.is_empty()).count();
+        let bom_hit_count = total - extra_count;
+        let affected_rows: BTreeSet<u32> = pending.hits.iter().flat_map(|hit| hit.rows.iter().copied()).collect();
+        let full_row_positions: usize = self
+            .rows
+            .iter()
+            .filter(|row| affected_rows.contains(&row.bom_row))
+            .map(|row| row.candidates.iter().flat_map(|group| &group.occurrences).collect::<BTreeSet<_>>().len())
+            .sum();
+        let any_selected = pending.hits.iter().any(|hit| self.panel.box_hit_selected(&self.rows, hit));
+        let crossing = pending.crossing;
+
+        let nav_top = app.viewer_navigation_rect().map_or(view.bottom() - t.space_12, |nav| nav.top());
+        let width = 470.0_f32.min((view.width() - t.space_24).max(260.0));
+        let height = 74.0;
+        let left = (view.center().x - width * 0.5).max(view.left() + t.space_12);
+        let top = (nav_top - height - t.space_12).max(view.top() + STATUS_HEIGHT + t.space_8);
+        let area = Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+        let mut action = None;
+        let mut card = ui.new_child(UiBuilder::new().id_salt("viewer-box-actions").max_rect(area).layout(Layout::top_down(Align::Min)));
+        let shown = Container::completion_notice_frame(ui.ctx())
+            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
+            .show(&mut card, |ui| {
+                ui.horizontal(|ui| {
+                    let summary = if extra_count > 0 {
+                        format!("框选命中 {total} 处（含 {extra_count} 件清单外）")
+                    } else {
+                        format!("框选命中 {total} 处")
+                    };
+                    kit::text(ui, &summary, kit::Text::Inline);
+                    kit::settings_state_badge(
+                        ui,
+                        if crossing { "交叉框选" } else { "窗口全包" },
+                        if crossing { kit::SettingsBadgeTone::Success } else { kit::SettingsBadgeTone::Accent },
+                    );
+                });
+                ui.add_space(t.space_4);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    if kit::primary_button(ui, &format!("仅看这 {total} 处")).clicked() {
+                        action = Some("only");
+                    }
+                    if kit::button(ui, "加入组合", kit::Button::Small).clicked() {
+                        action = Some("add");
+                    }
+                    if !affected_rows.is_empty()
+                        && full_row_positions > bom_hit_count
+                        && kit::button(ui, format!("按整行 BOM 选 ({full_row_positions} 处)"), kit::Button::Small).clicked()
+                    {
+                        action = Some("rows");
+                    }
+                    if any_selected && kit::button(ui, "移出组合", kit::Button::Small).clicked() {
+                        action = Some("remove");
+                    }
+                    if kit::button(ui, "取消", kit::Button::Small).clicked() {
+                        action = Some("cancel");
+                    }
+                });
+            });
+        app.register_viewer_overlay(shown.response.rect);
+        let Some(chosen) = action else { return };
+        let Some(pending) = self.box_pending.take() else { return };
+        let changed = match chosen {
+            "only" => self.panel.apply_box_local(&self.rows, &pending.hits, true, true),
+            "add" => self.panel.apply_box_local(&self.rows, &pending.hits, false, false),
+            "rows" => self.panel.apply_box_rows(&self.rows, &pending.hits),
+            "remove" => self.panel.remove_box_hits(&self.rows, &pending.hits),
+            _ => false,
+        };
+        if changed {
+            self.update_selection(app, true);
+        } else {
+            app.session.selection.clear();
+        }
+        ui.ctx().request_repaint();
     }
 
     pub(crate) fn material_command(&mut self, app: &mut SolveApp, id: &str) {
@@ -477,6 +734,7 @@ impl Viewer {
         if self.panel.counting() || self.panel.editing() || self.focus.choosing() {
             return;
         }
+        self.box_pending = None;
         if let Err(error) = self.focus.reset(app) {
             app.set_status(error, true);
             return;
@@ -524,6 +782,7 @@ impl Viewer {
             Err(error) => return app.set_status(format!("无法核对保存位置：{error}"), true),
         };
         app.viewport.cancel_part_pick();
+        self.box_pending = None;
         // A picked part is drawn in the selection colour.
         let selection = std::mem::take(&mut app.session.selection);
         let clean = app.is_clean();
@@ -785,6 +1044,7 @@ impl Viewer {
         if !self.prepare_display(app) {
             return;
         }
+        self.box_pending = None;
         app.session.selection.clear();
         if !self.panel.counting() && !self.panel.has_selection() {
             self.focus.reset_scope();
@@ -807,7 +1067,7 @@ impl Viewer {
 
     /// The menu of the part right-clicked in the view.
     fn part_menu(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        if self.panel.counting() || self.panel.editing() || self.focus.choosing() {
+        if self.panel.counting() || self.panel.editing() || self.focus.choosing() || self.box_pending.is_some() {
             self.menu = None;
             app.viewer_menu = None;
             return;
@@ -995,7 +1255,8 @@ impl viewer::Viewer for Viewer {
             return;
         }
         let counting = self.panel.counting();
-        let changed = self.panel.show(ui, &self.rows, picked(app).as_ref(), app.viewport.picking_part());
+        let picked_part = if self.box_pending.is_some() { None } else { picked(app) };
+        let changed = self.panel.show(ui, &self.rows, picked_part.as_ref(), app.viewport.picking_part());
         if self.update_selection(app, changed) {
             if counting && !self.panel.counting() && self.display_error.is_none() {
                 app.fit_view();
@@ -1022,11 +1283,20 @@ impl viewer::Viewer for Viewer {
         if self.positions.is_some() && !app.is_clean() {
             self.position_bar(app, ui, view);
         }
+        if !app.is_clean() && !app.home.open {
+            self.viewport_controls_bar(app, ui, view);
+            self.compass_roll_bar(app, ui, view);
+            if self.box_pending.is_some() {
+                self.box_pick_bar(app, ui, view);
+            }
+        }
         self.part_menu(app, ui.ctx());
         let busy = self.loading.is_some()
             || self.picture.is_some()
             || self.menu.is_some()
             || self.positions.is_some()
+            || self.box_pending.is_some()
+            || app.viewer_box_mode()
             || self.editing()
             || self.panel.has_notes()
             || self.focus.has_hidden();
@@ -1240,5 +1510,18 @@ mod tests {
         viewer.present_context(app, false);
         assert!(viewer.display_error.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn orbit_style_toggles_between_360_free_arcball_and_level_turntable() {
+        let mut h = Harness::new();
+        apply_orbit_style(&mut h.app, true);
+        assert!(h.app.preferences.navigation.free_orbit);
+        assert!(h.app.preferences.navigation.arcball_orbit);
+        assert_eq!(h.app.preferences.navigation.roll_key, "alt");
+        apply_orbit_style(&mut h.app, false);
+        assert!(!h.app.preferences.navigation.free_orbit);
+        assert!(!h.app.preferences.navigation.arcball_orbit);
+        assert_eq!(h.app.preferences.navigation.roll_key, "none");
     }
 }

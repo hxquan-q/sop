@@ -144,6 +144,9 @@ impl Viewer {
         if app.is_loading_parts() || self.viewport.contains(&0) {
             return Err("装配仍在加载".into());
         }
+        if !self.panel.extra_selected().is_empty() {
+            return Err("当前组合含清单外零件，保存视图仅支持清单内物料；请先移出清单外零件".into());
+        }
         let mut focus = Vec::new();
         for (&key, ids) in self.panel.selected() {
             let row = self.rows.iter().find(|r| r.bom_row == key).ok_or("找不到已选行")?;
@@ -243,6 +246,7 @@ impl Viewer {
             app.ui.visual_style = display.style;
         }
         self.positions = None;
+        self.box_pending = None;
         self.shown = paths;
         self.display_error = None;
         self.remember_display(app);

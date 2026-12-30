@@ -182,7 +182,7 @@ impl Panel {
     }
 
     pub fn summaries_enabled(&self) -> bool {
-        self.has_selection() && self.selection.keys().all(|&key| self.labels.enabled(key))
+        !self.selection.is_empty() && self.selection.keys().all(|&key| self.labels.enabled(key))
     }
 
     pub fn toggle_summaries(&mut self) {
@@ -296,7 +296,7 @@ impl Panel {
             return;
         }
         if self.labels.locate {
-            let roots = position_roots(self.selection.values().flatten().map(String::as_str));
+            let roots = position_roots(self.selected_paths.iter().map(String::as_str));
             if roots.len() <= 12 {
                 for path in roots {
                     if let Ok(path) = crate::import::path_ids(path) {

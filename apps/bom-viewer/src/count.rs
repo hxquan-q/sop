@@ -274,6 +274,7 @@ impl Panel {
             if paths.is_empty() {
                 self.remove_row(draft.key);
             } else {
+                self.push_history();
                 self.selection.insert(draft.key, paths);
                 self.selected_changed(draft.key);
             }
@@ -301,6 +302,7 @@ impl Panel {
     pub(super) fn choose_siblings(&mut self, row: &ViewerMaterial, path: &str) -> bool {
         let Some(placement) = placement(row, path) else { return false };
         let paths: Vec<_> = occurrences(row).into_iter().filter(|p| parent_of(p) == parent_of(placement)).map(str::to_owned).collect();
+        self.push_history();
         self.selection.insert(row.bom_row, paths);
         self.selected_changed(row.bom_row);
         true

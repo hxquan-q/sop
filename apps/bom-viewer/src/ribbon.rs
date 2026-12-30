@@ -88,6 +88,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
     let panel = &viewer.panel;
     let idle = !viewer.editing();
     let selected = panel.has_selection();
+    let bom_selected = !panel.selected().is_empty();
     let auto = if selected { panel.automatic() } else { app.session.colored_components.is_some() };
     let style =
         |index: u8, label, tip, picture, icon| command(STYLES[usize::from(index)], label, tip, picture, icon).pressed(app.ui.visual_style == index);
@@ -114,7 +115,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
         name: "物料",
         commands: vec![
             tool("count", "点选计数", "list").on_if(idle && ready),
-            tool("summaries", "物料标注", "bom").on_if(selected && idle).pressed(panel.summaries_enabled()),
+            tool("summaries", "物料标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
             tool("note", "单件标注", "pin").on_if(one_part && idle),
         ],
     };
@@ -128,6 +129,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
         ],
     };
     if tab == 0 {
+        let free_orbit = app.preferences.navigation.free_orbit;
         vec![
             Group {
                 name: "视图",
@@ -137,6 +139,8 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                     command("view.front", "前视", "前视图", 3, "square"),
                     command("view.top", "俯视", "俯视图", 4, "square"),
                     command("view.right", "右视", "右视图", 5, "square"),
+                    tool("orbit.free", if free_orbit { "360°自由" } else { "水平转台" }, "orbit").pressed(free_orbit),
+                    tool("view.level", "摆正水平", "rotate-ccw"),
                 ],
             },
             Group {
@@ -165,8 +169,11 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                 ],
             },
             Group {
-                name: "逐处查看",
+                name: "组合查看",
                 commands: vec![
+                    tool("box.select", "框选组合", "square")
+                        .on_if(idle && !app.is_loading_parts())
+                        .pressed(app.viewer_box_mode()),
                     tool("view.locate", "定位选件", "focus").on_if(idle && ready && viewer.can_locate(app)).pressed(viewer.locating()),
                     tool("view.return", "返回组合", "rotate-ccw").on_if(idle && viewer.locating()),
                 ],
@@ -190,7 +197,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
             Group {
                 name: "配色",
                 commands: vec![
-                    tool("appearance", "物料配色", "palette").on_if(selected && idle),
+                    tool("appearance", "物料配色", "palette").on_if(bom_selected && idle),
                     command("auto", "自动区分", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
                     tool("original", "恢复原色", "box").on_if(idle),
                 ],
@@ -219,7 +226,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                 name: "颜色",
                 commands: vec![
                     command("auto", "自动区分", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
-                    tool("appearance", "物料配色", "palette").on_if(selected && idle),
+                    tool("appearance", "物料配色", "palette").on_if(bom_selected && idle),
                     tool("original", "恢复原色", "box").on_if(idle),
                 ],
             },
@@ -421,6 +428,18 @@ impl Viewer {
         app.viewport.cancel_part_pick();
         let result = match id {
             "view.locate" => return self.locate_selected(app),
+            "orbit.free" => {
+                self.toggle_orbit_mode(app);
+                return;
+            }
+            "view.level" => {
+                let _ = app.run("view.level", json!({}));
+                return;
+            }
+            "box.select" => {
+                self.toggle_box_mode(app);
+                return;
+            }
             "parallel" | "perspective" => {
                 let enabled = id == "perspective";
                 if enabled == app.perspective_view() {

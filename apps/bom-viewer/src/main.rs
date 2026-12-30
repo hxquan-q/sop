@@ -61,6 +61,7 @@ impl Host {
         shell.ui.ground_shadow = true;
         shell.preferences.theme = if shell.ui.dark { "dark" } else { "light" }.into();
         shell.preferences.navigation.choose_preset(prefs::nav_preset(prefs::OPENSCAD_NAV));
+        crate::viewer::apply_orbit_style(&mut shell, start::free_orbit());
         shell.preferences.navigation_bar.slots = VIEW_BAR.map(str::to_owned).to_vec();
         shell.home.open = true;
         let mut host = Self {

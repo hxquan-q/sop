@@ -16,6 +16,8 @@ mod count;
 mod labels;
 
 const INSTANCE_LIST_HEIGHT: f32 = 220.0;
+const SPLITTER_HEIGHT: f32 = 10.0;
+const HISTORY_LIMIT: usize = 24;
 
 /// The viewport applies an exact pick before the next frame consumes the selection.
 pub(crate) fn pick_actions(ui: &mut Ui, ready: bool) -> Option<bool> {
@@ -82,6 +84,21 @@ enum Reveal {
     Review,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PanelTab {
+    #[default]
+    List,
+    Selected,
+}
+
+/// A visible assembly occurrence returned by a 3D marquee drag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxHit {
+    pub path: String,
+    pub rows: Vec<u32>,
+    pub name: String,
+}
+
 /// The part picked in the view.
 #[derive(Clone)]
 pub struct Picked {
@@ -89,7 +106,7 @@ pub struct Picked {
     pub name: String,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ViewRequest {
     Only,
     Whole,
@@ -112,6 +129,14 @@ pub struct Panel {
     /// BOM 行号到选中实例完整 ID，不保留空列表。
     selection: BTreeMap<u32, Vec<String>>,
     presented: BTreeMap<u32, Vec<String>>,
+    /// 3D 框选命中但未挂接任何 BOM 行的装配实例（路径 → 零件名称）。
+    extra_selection: BTreeMap<String, String>,
+    presented_extra: BTreeMap<String, String>,
+    history: Vec<(BTreeMap<u32, Vec<String>>, BTreeMap<String, String>)>,
+    tab: PanelTab,
+    pinned_height: Option<f32>,
+    locate_cursor: BTreeMap<u32, usize>,
+    combo_expanded: BTreeSet<u32>,
     request: Option<ViewRequest>,
     selected_indices: OnceCell<Vec<usize>>,
     selected_paths: BTreeSet<String>,
@@ -133,7 +158,7 @@ pub struct Panel {
 
 impl Panel {
     pub fn new(bom: bool) -> Self {
-        Self { bom, ..Self::default() }
+        Self { bom, pinned_height: crate::start::pinned_height(), ..Self::default() }
     }
 
     pub fn request(&mut self) -> Option<ViewRequest> {
@@ -144,8 +169,36 @@ impl Panel {
         &self.selection
     }
 
+    pub(crate) fn extra_selected(&self) -> &BTreeMap<String, String> {
+        &self.extra_selection
+    }
+
+    pub fn can_undo_selection(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub(super) fn push_history(&mut self) {
+        let entry = (self.selection.clone(), self.extra_selection.clone());
+        if self.history.last() == Some(&entry) {
+            return;
+        }
+        if self.history.len() >= HISTORY_LIMIT {
+            self.history.remove(0);
+        }
+        self.history.push(entry);
+    }
+
+    pub fn undo_selection(&mut self) -> bool {
+        let Some((selection, extra)) = self.history.pop() else { return false };
+        self.selection = selection;
+        self.extra_selection = extra;
+        self.refresh_selection(None);
+        true
+    }
+
     pub(crate) fn restore_selection(&mut self, selection: BTreeMap<u32, Vec<String>>) {
         self.selection = selection;
+        self.extra_selection.clear();
         self.refresh_selection(None);
         self.request = None;
     }
@@ -167,6 +220,7 @@ impl Panel {
     }
 
     pub fn find(&mut self) {
+        self.tab = PanelTab::List;
         self.find = true;
     }
 
@@ -195,6 +249,19 @@ impl Panel {
             return false;
         }
         let t = Tokens::get();
+        let list_tab = format!("{} {}", if self.bom { "物料清单" } else { "零件清单" }, rows.len());
+        let combo_tab = if self.has_selection() {
+            format!("已选组合 · {}处", self.selected_positions)
+        } else {
+            "已选组合".to_owned()
+        };
+        let mut tab_index = usize::from(self.tab == PanelTab::Selected);
+        let tab_labels = [list_tab.as_str(), combo_tab.as_str()];
+        kit::segmented(ui, &mut tab_index, &tab_labels, kit::Segments { small: true, compact: true, proportional: true, ..Default::default() });
+        self.tab = if tab_index == 1 { PanelTab::Selected } else { PanelTab::List };
+        if self.tab == PanelTab::Selected {
+            return self.selected_page(ui, rows);
+        }
         let mut changed = false;
         let mut searched = false;
         let mut enter = false;
@@ -227,24 +294,42 @@ impl Panel {
         let mut top = ui.available_rect_before_wrap();
         let mut jump = None;
         let mut removed = false;
-        if !self.selection.is_empty() {
+        if self.has_selection() {
             // Reserve from the bottom, so the next checkbox remains under the pointer.
-            let header = t.control_height + t.space_12;
-            let row_height = material_height(ui, self.bom) + t.space_2;
-            let cap = if self.selected_collapsed {
-                0.0
-            } else {
-                (top.height() * 0.36)
-                    .min(top.height() - header - t.control_height * 3.0)
-                    .max(0.0)
-                    .min(row_height * self.selection.len().min(5) as f32)
-            };
+            let item_count = self.selection.len() + self.extra_selection.len();
+            let header = t.control_height + ui.spacing().item_spacing.y + t.space_8;
+            let row_height = material_height(ui, self.bom || !self.extra_selection.is_empty()) + t.space_2;
+            let (cap, min_cap, max_cap) =
+                pinned_layout(top.height(), header, row_height, item_count, self.selected_collapsed, self.pinned_height, t.control_height * 3.0);
             let mut bottom = top;
             bottom.min.y = (bottom.bottom() - header - cap).max(top.top());
-            top.max.y = bottom.top();
+            let splitter_top = (bottom.top() - SPLITTER_HEIGHT).max(top.top());
+            let splitter_rect = egui::Rect::from_min_max(egui::pos2(top.left(), splitter_top), egui::pos2(top.right(), bottom.top()));
+            top.max.y = splitter_top;
+            if !self.selected_collapsed && splitter_rect.height() >= 4.0 && max_cap > min_cap {
+                let drag = ui.interact(splitter_rect, ui.make_persistent_id("bom-pinned-splitter"), egui::Sense::drag());
+                let active = drag.hovered() || drag.dragged();
+                if active {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                let line_y = splitter_rect.center().y;
+                ui.painter().hline(splitter_rect.x_range(), line_y, egui::Stroke::new(1.0, t.border));
+                let grip = egui::Rect::from_center_size(splitter_rect.center(), egui::vec2(34.0, 3.0));
+                ui.painter().rect_filled(grip, 2.0, if active { t.accent } else { t.text_dim.gamma_multiply(0.45) });
+                if drag.dragged() {
+                    let next = (cap - drag.drag_delta().y).clamp(min_cap, max_cap);
+                    self.pinned_height = Some(next);
+                }
+                if drag.drag_stopped()
+                    && let Some(height) = self.pinned_height
+                {
+                    let _ = crate::start::set_pinned_height(height);
+                }
+            } else {
+                ui.painter().hline(splitter_rect.x_range(), splitter_rect.center().y, egui::Stroke::new(1.0, t.border));
+            }
             let mut pinned = ui.new_child(egui::UiBuilder::new().id_salt("pinned").max_rect(bottom).layout(Layout::top_down(Align::Min)));
             pinned.shrink_clip_rect(bottom);
-            pinned.separator();
             (removed, jump) = self.selected_section(&mut pinned, rows, cap);
         }
         let mut list = ui.new_child(egui::UiBuilder::new().id_salt("catalogue").max_rect(top).layout(Layout::top_down(Align::Min)));
@@ -331,16 +416,200 @@ impl Panel {
 
     fn selection_summary(&self) -> String {
         let positions = self.selected_positions;
-        format!("已选 {} {} · {positions} 处", self.selection.len(), if self.bom { "行" } else { "种" })
+        let unit = if self.bom { "行" } else { "种" };
+        match (self.selection.len(), self.extra_selection.len()) {
+            (rows, 0) => format!("已选 {rows} {unit} · {positions} 处"),
+            (0, extra) => format!("已选 {extra} 清单外 · {positions} 处"),
+            (rows, extra) => format!("已选 {rows} {unit} + {extra} 清单外 · {positions} 处"),
+        }
+    }
+
+    fn cycle_locate_row(&mut self, key: u32) {
+        let Some(paths) = self.selection.get(&key) else { return };
+        if paths.is_empty() {
+            return;
+        }
+        let next = self.locate_cursor.get(&key).map_or(0, |&last| (last + 1) % paths.len());
+        self.locate_cursor.insert(key, next);
+        let target = paths[next].clone();
+        self.locate(&target);
+    }
+
+    fn select_all_row(&mut self, row: &ViewerMaterial) -> bool {
+        if !selectable(row) {
+            return false;
+        }
+        let all: Vec<String> = occurrences(row).into_iter().map(str::to_owned).collect();
+        if self.selection.get(&row.bom_row) == Some(&all) {
+            return false;
+        }
+        self.push_history();
+        self.selection.insert(row.bom_row, all);
+        self.selected_changed(row.bom_row);
+        true
+    }
+
+    fn keep_current_instance(&mut self, row: &ViewerMaterial) -> bool {
+        let Some(paths) = self.selection.get(&row.bom_row) else { return false };
+        if paths.len() <= 1 {
+            return false;
+        }
+        let keep = self
+            .position
+            .as_deref()
+            .and_then(|pos| paths.iter().find(|path| path.as_str() == pos))
+            .or_else(|| self.locate_cursor.get(&row.bom_row).and_then(|&idx| paths.get(idx)))
+            .unwrap_or(&paths[0])
+            .clone();
+        let kept: Vec<String> = occurrences(row).into_iter().filter(|path| within(path, &keep)).map(str::to_owned).collect();
+        if kept.is_empty() || kept.len() == paths.len() {
+            return false;
+        }
+        self.push_history();
+        self.selection.insert(row.bom_row, kept);
+        self.locate_cursor.insert(row.bom_row, 0);
+        self.selected_changed(row.bom_row);
+        true
+    }
+
+    fn remove_extra(&mut self, path: &str) -> bool {
+        if !self.extra_selection.contains_key(path) {
+            return false;
+        }
+        self.push_history();
+        self.extra_selection.remove(path);
+        self.refresh_selection(None);
+        true
+    }
+
+    pub(crate) fn box_hit_selected(&self, rows: &[ViewerMaterial], hit: &BoxHit) -> bool {
+        if hit.rows.is_empty() {
+            return self.extra_selection.contains_key(&hit.path);
+        }
+        hit.rows.iter().any(|&key| {
+            rows.iter()
+                .find(|row| row.bom_row == key)
+                .and_then(|row| placement(row, &hit.path))
+                .is_some_and(|own| self.selection.get(&key).is_some_and(|paths| paths.iter().any(|path| path == own)))
+        })
+    }
+
+    pub(crate) fn apply_box_local(&mut self, rows: &[ViewerMaterial], hits: &[BoxHit], replace: bool, only_view: bool) -> bool {
+        if hits.is_empty() {
+            return false;
+        }
+        let mut next_selection = if replace { BTreeMap::new() } else { self.selection.clone() };
+        let mut next_extra = if replace { BTreeMap::new() } else { self.extra_selection.clone() };
+        let mut last_row = None;
+        for hit in hits {
+            let mut matched_row = false;
+            for &key in &hit.rows {
+                let Some(row) = rows.iter().find(|row| row.bom_row == key) else { continue };
+                if !selectable(row) {
+                    continue;
+                }
+                let Some(own) = placement(row, &hit.path) else { continue };
+                matched_row = true;
+                last_row = Some(key);
+                let all = occurrences(row);
+                let current = next_selection.remove(&key).unwrap_or_default();
+                let merged: Vec<String> = all
+                    .into_iter()
+                    .filter(|path| current.iter().any(|selected| selected == path) || within(path, own))
+                    .map(str::to_owned)
+                    .collect();
+                if !merged.is_empty() {
+                    next_selection.insert(key, merged);
+                }
+            }
+            if !matched_row {
+                next_extra.entry(hit.path.clone()).or_insert_with(|| hit.name.clone());
+            }
+        }
+        let changed = next_selection != self.selection || next_extra != self.extra_selection;
+        if changed {
+            self.push_history();
+            self.selection = next_selection;
+            self.extra_selection = next_extra;
+            self.refresh_selection(last_row);
+        }
+        if only_view && self.has_selection() {
+            self.request = Some(ViewRequest::Only);
+            return true;
+        }
+        changed
+    }
+
+    pub(crate) fn apply_box_rows(&mut self, rows: &[ViewerMaterial], hits: &[BoxHit]) -> bool {
+        if hits.is_empty() {
+            return false;
+        }
+        let mut next_selection = self.selection.clone();
+        let mut next_extra = self.extra_selection.clone();
+        let mut last_row = None;
+        for hit in hits {
+            let mut matched_row = false;
+            for &key in &hit.rows {
+                let Some(row) = rows.iter().find(|row| row.bom_row == key) else { continue };
+                if !selectable(row) {
+                    continue;
+                }
+                matched_row = true;
+                last_row = Some(key);
+                next_selection.insert(key, occurrences(row).into_iter().map(str::to_owned).collect());
+            }
+            if !matched_row {
+                next_extra.entry(hit.path.clone()).or_insert_with(|| hit.name.clone());
+            }
+        }
+        let changed = next_selection != self.selection || next_extra != self.extra_selection;
+        if changed {
+            self.push_history();
+            self.selection = next_selection;
+            self.extra_selection = next_extra;
+            self.refresh_selection(last_row);
+        }
+        changed
+    }
+
+    pub(crate) fn remove_box_hits(&mut self, rows: &[ViewerMaterial], hits: &[BoxHit]) -> bool {
+        if hits.is_empty() {
+            return false;
+        }
+        let mut next_selection = self.selection.clone();
+        let mut next_extra = self.extra_selection.clone();
+        for hit in hits {
+            next_extra.remove(&hit.path);
+            for &key in &hit.rows {
+                let Some(row) = rows.iter().find(|row| row.bom_row == key) else { continue };
+                let Some(own) = placement(row, &hit.path) else { continue };
+                let Some(previous) = next_selection.remove(&key) else { continue };
+                let kept: Vec<String> = previous.into_iter().filter(|path| !within(path, own) && !within(own, path)).collect();
+                if !kept.is_empty() {
+                    next_selection.insert(key, kept);
+                }
+            }
+        }
+        let changed = next_selection != self.selection || next_extra != self.extra_selection;
+        if changed {
+            self.push_history();
+            self.selection = next_selection;
+            self.extra_selection = next_extra;
+            self.refresh_selection(None);
+        }
+        changed
     }
 
     fn selected_section(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], cap: f32) -> (bool, Option<u32>) {
         let t = Tokens::get();
         let mut clear = false;
+        let mut open_tab = false;
         let summary = self.selection_summary();
+        ui.add_space(t.space_2);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 clear = kit::compact_icon_label_button(ui, "显示整机", "isolate_off", !self.editing()).clicked();
+                open_tab = kit::icon_action(ui, "在「已选组合」页完整查看", "expand", true, false).clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let header = kit::Row {
                         label: &summary,
@@ -362,9 +631,14 @@ impl Panel {
             self.request = Some(ViewRequest::Whole);
             return (true, None);
         }
+        if open_tab {
+            self.tab = PanelTab::Selected;
+            return (false, None);
+        }
         let mut remove = None;
+        let mut remove_extra = None;
         let mut jump = None;
-        let cap = cap.min(ui.available_height());
+        let cap = cap.min(ui.available_height()).max(0.0);
         if !self.selected_collapsed && cap > 0.0 {
             let selected = self.selected_rows(rows);
             let target = match self.reveal_selected.take() {
@@ -380,8 +654,13 @@ impl Panel {
                     let dismiss = format!("bom-remove:{key}");
                     let edit = format!("bom-paint:{key}");
                     let locate = format!("bom-locate:{key}");
+                    let locate_label = match (self.locate_cursor.get(&key), self.selection.get(&key)) {
+                        (Some(&idx), Some(paths)) if paths.len() > 1 && idx < paths.len() => format!("循环定位 ({}/{})", idx + 1, paths.len()),
+                        (_, Some(paths)) if paths.len() > 1 => format!("循环定位 (共 {} 处)", paths.len()),
+                        _ => "定位已选位置".to_owned(),
+                    };
                     let actions = [
-                        kit::TreeAction { icon: "focus", hover_only: false, label: "定位已选位置", reason: None, target: &locate },
+                        kit::TreeAction { icon: "focus", hover_only: false, label: &locate_label, reason: None, target: &locate },
                         kit::TreeAction { icon: "palette", hover_only: false, label: "物料配色与标注", reason: None, target: &edit },
                         kit::TreeAction { icon: "close", hover_only: false, label: "移出已选", reason: None, target: &dismiss },
                     ];
@@ -408,8 +687,7 @@ impl Panel {
                         ui.scroll_to_rect(rect, Some(Align::Center));
                     }
                     if shown.actions.first().is_some_and(egui::Response::clicked) {
-                        let path = self.selection[&key][0].clone();
-                        self.locate(&path);
+                        self.cycle_locate_row(key);
                     } else if shown.actions.get(1).is_some_and(egui::Response::clicked) {
                         self.palette.editor = Some(key);
                     } else if shown.actions.get(2).is_some_and(egui::Response::clicked) {
@@ -418,12 +696,201 @@ impl Panel {
                         jump = Some(key);
                     }
                 }
+                let extras: Vec<(String, String)> = self.extra_selection.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (path, name) in extras {
+                    let handle = format!("bom-extra:{path}");
+                    let locate = format!("bom-extra-locate:{path}");
+                    let dismiss = format!("bom-extra-remove:{path}");
+                    let actions = [
+                        kit::TreeAction { icon: "focus", hover_only: false, label: "定位零件", reason: None, target: &locate },
+                        kit::TreeAction { icon: "close", hover_only: false, label: "移出已选", reason: None, target: &dismiss },
+                    ];
+                    let entry = kit::Row {
+                        label: &name,
+                        name: true,
+                        handle: Some(&handle),
+                        subtitle: "清单外零件",
+                        count: "1 处",
+                        selected: true,
+                        actions: &actions,
+                        ..Default::default()
+                    };
+                    let shown = kit::tree_row(ui, ui.make_persistent_id(("bom-extra", &path)), &entry);
+                    if shown.actions.first().is_some_and(egui::Response::clicked) {
+                        self.locate(&path);
+                    } else if shown.actions.get(1).is_some_and(egui::Response::clicked) {
+                        remove_extra = Some(path);
+                    }
+                }
+                ui.add_space(t.space_2);
             });
         }
         if let Some(key) = jump {
             self.reveal_row(rows, key);
         }
-        (remove.is_some_and(|key| self.remove_row(key)), jump)
+        let mut changed = remove.is_some_and(|key| self.remove_row(key));
+        if let Some(path) = remove_extra {
+            changed |= self.remove_extra(&path);
+        }
+        (changed, jump)
+    }
+
+    fn selected_page(&mut self, ui: &mut Ui, rows: &[ViewerMaterial]) -> bool {
+        let t = Tokens::get();
+        let mut changed = false;
+        let has_sel = self.has_selection();
+        ui.add_space(t.space_4);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            if kit::compact_icon_label_button(ui, "仅选件", "isolate", has_sel && !self.editing()).clicked() {
+                self.request = Some(ViewRequest::Only);
+                changed = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::compact_icon_label_button(ui, "显示整机", "isolate_off", has_sel && !self.editing()).clicked() {
+                    self.request = Some(ViewRequest::Whole);
+                    changed = true;
+                }
+            });
+        });
+        ui.separator();
+        if !has_sel {
+            ui.add_space(t.space_16);
+            kit::text(ui, "当前未选零件", kit::Text::Hint("combo-empty"));
+            kit::text(ui, "勾选清单物料，或按住 Shift 在 3D 视图拉框组合", kit::Text::Note("combo-tip"));
+            return changed;
+        }
+        let mut remove_row = None;
+        let mut remove_extra = None;
+        let mut jump_to_list = None;
+        let selected_rows = self.selected_rows(rows);
+        let target = match self.reveal_selected.take() {
+            Some(Reveal::Review) => selected_rows.iter().find(|row| row.state == BomMatchState::NeedsReview).map(|row| row.bom_row),
+            Some(Reveal::Row(key)) => Some(key),
+            None => None,
+        };
+        let selected_keys: Vec<u32> = selected_rows.into_iter().map(|row| row.bom_row).collect();
+        ScrollArea::vertical().id_salt("bom-combo-page").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = t.space_4;
+            for key in selected_keys {
+                let Some(row) = rows.iter().find(|row| row.bom_row == key) else { continue };
+                ui.push_id(key, |ui| {
+                    let open = self.combo_expanded.contains(&key);
+                    let handle = format!("combo-row:{key}");
+                    let locate = format!("combo-locate:{key}");
+                    let edit = format!("combo-paint:{key}");
+                    let reveal = format!("combo-reveal:{key}");
+                    let dismiss = format!("combo-remove:{key}");
+                    let locate_label = match (self.locate_cursor.get(&key), self.selection.get(&key)) {
+                        (Some(&idx), Some(paths)) if paths.len() > 1 && idx < paths.len() => format!("循环定位 ({}/{})", idx + 1, paths.len()),
+                        (_, Some(paths)) if paths.len() > 1 => format!("循环定位 (共 {} 处)", paths.len()),
+                        _ => "定位已选位置".to_owned(),
+                    };
+                    let actions = [
+                        kit::TreeAction { icon: "focus", hover_only: false, label: &locate_label, reason: None, target: &locate },
+                        kit::TreeAction { icon: "palette", hover_only: false, label: "物料配色与标注", reason: None, target: &edit },
+                        kit::TreeAction { icon: "search", hover_only: false, label: "在物料清单中查看", reason: None, target: &reveal },
+                        kit::TreeAction { icon: "close", hover_only: false, label: "移出已选", reason: None, target: &dismiss },
+                    ];
+                    let review = row.state == BomMatchState::NeedsReview;
+                    let count = self.position_count(row);
+                    let subtitle =
+                        if self.bom { format!("{}{} · 第 {key} 行", if review { "待复核 · " } else { "" }, row.name) } else { String::new() };
+                    let entry = kit::Row {
+                        label: title(row),
+                        name: true,
+                        handle: Some(&handle),
+                        subtitle: &subtitle,
+                        count: &count,
+                        fold: Some(open),
+                        selected: true,
+                        actions: &actions,
+                        swatch: self.palette.swatch(key),
+                        status: review.then_some(kit::Status::Warning),
+                        ..Default::default()
+                    };
+                    let shown = kit::tree_row(ui, ui.make_persistent_id(("bom-combo", key)), &entry);
+                    if target == Some(key)
+                        && let Some(rect) = shown.rect
+                    {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
+                    if shown.fold {
+                        if !self.combo_expanded.remove(&key) {
+                            self.combo_expanded.insert(key);
+                        }
+                        ui.ctx().request_repaint();
+                    } else if shown.actions.first().is_some_and(egui::Response::clicked) {
+                        self.cycle_locate_row(key);
+                    } else if shown.actions.get(1).is_some_and(egui::Response::clicked) {
+                        self.palette.editor = Some(key);
+                    } else if shown.actions.get(2).is_some_and(egui::Response::clicked) || shown.clicked {
+                        jump_to_list = Some(key);
+                    } else if shown.actions.get(3).is_some_and(egui::Response::clicked) {
+                        remove_row = Some(key);
+                    }
+                    if self.combo_expanded.contains(&key) {
+                        let (total_paths, roots) = self.total(row);
+                        let chosen = self.selection.get(&key).map_or(0, Vec::len);
+                        if total_paths > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = t.space_4;
+                                ui.add_space(t.space_16);
+                                if kit::button(ui, format!("全选此行 ({total_paths})"), kit::Button::Enabled(chosen < total_paths)).clicked() {
+                                    changed |= self.select_all_row(row);
+                                }
+                                if kit::button(ui, "仅留当前位置", kit::Button::Enabled(chosen > 1)).clicked() {
+                                    changed |= self.keep_current_instance(row);
+                                }
+                            });
+                        }
+                        changed |= self.instances(ui, row, roots);
+                    }
+                });
+            }
+            if !self.extra_selection.is_empty() {
+                ui.add_space(t.space_6);
+                kit::text(ui, &format!("清单外零件 · {} 件", self.extra_selection.len()), kit::Text::Note("combo-extra-head"));
+                let extras: Vec<(String, String)> = self.extra_selection.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (path, name) in extras {
+                    let handle = format!("combo-extra:{path}");
+                    let locate = format!("combo-extra-locate:{path}");
+                    let dismiss = format!("combo-extra-remove:{path}");
+                    let actions = [
+                        kit::TreeAction { icon: "focus", hover_only: false, label: "定位零件", reason: None, target: &locate },
+                        kit::TreeAction { icon: "close", hover_only: false, label: "移出已选", reason: None, target: &dismiss },
+                    ];
+                    let entry = kit::Row {
+                        label: &name,
+                        name: true,
+                        handle: Some(&handle),
+                        subtitle: "3D 框选命中",
+                        count: "1 处",
+                        selected: true,
+                        actions: &actions,
+                        ..Default::default()
+                    };
+                    let shown = kit::tree_row(ui, ui.make_persistent_id(("bom-combo-extra", &path)), &entry);
+                    if shown.actions.first().is_some_and(egui::Response::clicked) {
+                        self.locate(&path);
+                    } else if shown.actions.get(1).is_some_and(egui::Response::clicked) {
+                        remove_extra = Some(path);
+                    }
+                }
+            }
+            ui.add_space(t.space_4);
+        });
+        if let Some(key) = jump_to_list {
+            self.tab = PanelTab::List;
+            self.reveal_row(rows, key);
+        }
+        if let Some(key) = remove_row {
+            changed |= self.remove_row(key);
+        }
+        if let Some(path) = remove_extra {
+            changed |= self.remove_extra(&path);
+        }
+        changed
     }
 
     fn total(&mut self, row: &ViewerMaterial) -> (usize, usize) {
@@ -461,9 +928,11 @@ impl Panel {
     }
 
     fn remove_row(&mut self, key: u32) -> bool {
-        if self.selection.remove(&key).is_none() {
+        if !self.selection.contains_key(&key) {
             return false;
         }
+        self.push_history();
+        self.selection.remove(&key);
         self.refresh_selection(None);
         true
     }
@@ -475,7 +944,9 @@ impl Panel {
     fn refresh_selection(&mut self, reveal: Option<u32>) {
         self.selected_indices.take();
         self.reveal_selected = reveal.map(Reveal::Row);
-        self.selected_paths = self.selected().values().flatten().cloned().collect();
+        self.locate_cursor.retain(|key, _| self.selection.contains_key(key));
+        self.combo_expanded.retain(|key| self.selection.contains_key(key));
+        self.selected_paths = self.selected().values().flatten().chain(self.extra_selection.keys()).cloned().collect();
         self.selected_positions = position_roots(self.selected_paths.iter().map(String::as_str)).len();
         self.set_position(None);
     }
@@ -509,12 +980,16 @@ impl Panel {
     pub fn selection_shown(&mut self) {
         if !self.counting() {
             self.presented.clone_from(&self.selection);
+            self.presented_extra.clone_from(&self.extra_selection);
         }
     }
 
     pub fn restore_shown(&mut self) {
         self.counter = None;
-        self.restore_selection(self.presented.clone());
+        self.selection = self.presented.clone();
+        self.extra_selection = self.presented_extra.clone();
+        self.refresh_selection(None);
+        self.request = None;
     }
 
     /// A name for a picture of what is shown: its only row's, else how many kinds there are.
@@ -548,7 +1023,7 @@ impl Panel {
                 }
                 items.push(action("count", "从此处点选计数", "list"));
             }
-            if !self.selection.is_empty() {
+            if self.has_selection() {
                 let shown = self.selection.get(&row.bom_row).is_some_and(|paths| paths.iter().any(|own| own == id));
                 items.push(if shown { action("toggle", "移出显示", "eye_off") } else { action("toggle", "加入显示", "eye") });
             }
@@ -569,9 +1044,16 @@ impl Panel {
         match verb {
             "only" => (self.only(row, own), None),
             "kind" => {
-                self.clear();
+                self.push_history();
+                self.selection.clear();
+                self.extra_selection.clear();
+                self.counter = None;
+                self.count_search = None;
+                self.palette.editor = None;
                 self.request = Some(ViewRequest::Only);
-                (self.toggle_row(row), None)
+                self.selection.insert(row.bom_row, occurrences(row).into_iter().map(str::to_owned).collect());
+                self.selected_changed(row.bom_row);
+                (true, None)
             }
             "toggle" => (self.toggle_instance(row, own), None),
             "siblings" => (self.choose_siblings(row, path), None),
@@ -603,6 +1085,9 @@ impl Panel {
 
     /// 恢复整机，保留搜索词和展开状态。
     pub fn clear(&mut self) {
+        if self.has_selection() {
+            self.push_history();
+        }
         self.restore_selection(BTreeMap::new());
         self.counter = None;
         self.count_search = None;
@@ -822,6 +1307,7 @@ impl Panel {
         if selected == all.len() {
             return self.remove_row(row.bom_row);
         }
+        self.push_history();
         let paths = all.into_iter().map(str::to_owned).collect();
         self.selection.insert(row.bom_row, paths);
         self.selected_changed(row.bom_row);
@@ -833,6 +1319,7 @@ impl Panel {
         if !selectable(row) || !all.contains(&id) {
             return false;
         }
+        self.push_history();
         let previous = self.selection.remove(&row.bom_row).unwrap_or_default();
         let was_selected = previous.iter().any(|path| path == id);
         let next: Vec<String> = all
@@ -864,11 +1351,34 @@ impl Panel {
         self.request = Some(ViewRequest::Only);
         let paths: Vec<String> = all.into_iter().filter(|path| within(path, id)).map(str::to_owned).collect();
         let next = BTreeMap::from([(row.bom_row, paths)]);
-        let changed = next != self.selection;
+        let changed = next != self.selection || !self.extra_selection.is_empty();
+        if changed {
+            self.push_history();
+        }
         self.selection = next;
+        self.extra_selection.clear();
         self.selected_changed(row.bom_row);
         changed
     }
+}
+
+fn pinned_layout(
+    available: f32,
+    header: f32,
+    row_height: f32,
+    item_count: usize,
+    collapsed: bool,
+    preferred: Option<f32>,
+    min_catalogue: f32,
+) -> (f32, f32, f32) {
+    if collapsed || item_count == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let max_cap = (available * 0.72).min(available - SPLITTER_HEIGHT - header - min_catalogue).max(0.0);
+    let default_cap = (row_height * item_count.min(4) as f32 + 4.0).min(max_cap);
+    let min_cap = (row_height + 4.0).min(max_cap);
+    let cap = preferred.map_or(default_cap, |height| height.clamp(min_cap, max_cap));
+    (cap, min_cap, max_cap)
 }
 
 fn adjacent(visible: &[usize], current: Option<usize>, next: bool) -> usize {
@@ -904,7 +1414,7 @@ fn detail(ui: &mut Ui, inset: f32, value: &str, hit: Option<Range<usize>>) {
 }
 
 /// The BOM rows of the part at `path`, or of the nearest assembly around it that has one.
-fn rows_of(rows: &[ViewerMaterial], path: &str) -> Vec<u32> {
+pub(crate) fn rows_of(rows: &[ViewerMaterial], path: &str) -> Vec<u32> {
     let mut nearest = 0;
     let mut lit = Vec::new();
     for row in rows {
@@ -1665,5 +2175,64 @@ pub(crate) mod tests {
         assert!(panel.warnings(&rows).is_empty());
         panel.toggle_instance(&rows[0], "2");
         assert_eq!(panel.warnings(&rows), ["AB-1 盖板 · 已选 1/3 个候选位置，用量 2 件 · 件数 BOM 2 / 模型 3"]);
+    }
+
+    #[test]
+    fn pinned_selection_budget_fits_two_full_rows_without_clipping() {
+        let row_height = 43.0;
+        let header = 38.0;
+        let (cap, min_cap, max_cap) = pinned_layout(760.0, header, row_height, 2, false, None, 78.0);
+        assert!(cap >= row_height * 2.0 + 4.0, "cap {cap} must fit 2 full rows without slicing the second subtitle");
+        assert!(min_cap >= row_height && max_cap > cap);
+        let (dragged, _, _) = pinned_layout(760.0, header, row_height, 2, false, Some(300.0), 78.0);
+        assert_eq!(dragged, 300.0);
+        assert_eq!(pinned_layout(760.0, header, row_height, 2, true, Some(300.0), 78.0).0, 0.0);
+    }
+
+    #[test]
+    fn box_select_supports_local_positions_full_rows_removal_non_bom_and_undo() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2", "3", "4"]), material(2, "CD-1", "支架", &["5", "6", "7"])];
+        let mut panel = Panel::new(true);
+        let hits = vec![
+            BoxHit { path: "2".into(), rows: vec![1], name: "盖板".into() },
+            BoxHit { path: "6".into(), rows: vec![2], name: "支架".into() },
+            BoxHit { path: "99".into(), rows: Vec::new(), name: "定位销".into() },
+        ];
+        assert!(panel.apply_box_local(&rows, &hits, true, true));
+        assert_eq!(panel.request(), Some(ViewRequest::Only));
+        assert_eq!(shown(&panel), ["2", "6", "99"]);
+        assert_eq!(panel.selection_summary(), "已选 2 行 + 1 清单外 · 3 处");
+        assert!(panel.box_hit_selected(&rows, &hits[0]));
+        assert!(panel.box_hit_selected(&rows, &hits[2]));
+
+        assert!(panel.apply_box_rows(&rows, &hits[..2]));
+        assert_eq!(shown(&panel), ["1", "2", "3", "4", "5", "6", "7", "99"]);
+        assert!(panel.remove_box_hits(&rows, &hits[1..]));
+        assert_eq!(shown(&panel), ["1", "2", "3", "4", "5", "7"]);
+        assert!(panel.extra_selected().is_empty());
+        assert_eq!(panel.selection_summary(), "已选 2 行 · 6 处");
+
+        assert!(panel.undo_selection());
+        assert_eq!(shown(&panel), ["1", "2", "3", "4", "5", "6", "7", "99"]);
+        assert!(panel.undo_selection());
+        assert_eq!(shown(&panel), ["2", "6", "99"]);
+        assert!(panel.undo_selection());
+        assert!(!panel.has_selection());
+    }
+
+    #[test]
+    fn cycle_locate_and_keep_current_instance_preserve_other_selected_rows() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2", "3"]), material(2, "CD-1", "支架", &["4", "5"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_row(&rows[0]);
+        panel.toggle_row(&rows[1]);
+        panel.cycle_locate_row(1);
+        assert_eq!(panel.request(), Some(ViewRequest::Locate("1".into())));
+        panel.cycle_locate_row(1);
+        assert_eq!(panel.request(), Some(ViewRequest::Locate("2".into())));
+        assert!(panel.keep_current_instance(&rows[0]));
+        assert_eq!(shown(&panel), ["2", "4", "5"]);
+        assert!(panel.select_all_row(&rows[0]));
+        assert_eq!(shown(&panel), ["1", "2", "3", "4", "5"]);
     }
 }

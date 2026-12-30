@@ -22,6 +22,7 @@ fn settings(file: &str) -> Option<PathBuf> {
 
 /// The window is dark while this file is there.
 const DARK: &str = "dark";
+const PREFS: &str = "prefs.json";
 
 pub fn dark() -> bool {
     settings(DARK).is_some_and(|file| file.exists())
@@ -36,6 +37,51 @@ pub fn set_dark(dark: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     solidcraft_engine::io::safe_write::write_atomic_no_follow(&file, &[])
+}
+
+fn read_prefs() -> serde_json::Map<String, serde_json::Value> {
+    let Some(file) = settings(PREFS) else { return serde_json::Map::new() };
+    let Some(path) = file.to_str() else { return serde_json::Map::new() };
+    let Ok(bytes) = solidcraft_engine::io::vfs::read(path, 64 * 1024) else {
+        return serde_json::Map::new();
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_pref(key: &str, value: serde_json::Value) -> std::io::Result<()> {
+    let Some(file) = settings(PREFS) else { return Ok(()) };
+    let mut map = read_prefs();
+    map.insert(key.to_owned(), value);
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(map))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    solidcraft_engine::io::safe_write::write_atomic_no_follow(&file, &bytes)
+}
+
+/// 360-degree free orbit is enabled by default for unconstrained assembly inspection.
+pub fn free_orbit() -> bool {
+    read_prefs().get("free_orbit").and_then(serde_json::Value::as_bool).unwrap_or(true)
+}
+
+pub fn set_free_orbit(free: bool) -> std::io::Result<()> {
+    write_pref("free_orbit", serde_json::Value::Bool(free))
+}
+
+pub fn pinned_height() -> Option<f32> {
+    let value = read_prefs().get("pinned_height").and_then(serde_json::Value::as_f64)? as f32;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+pub fn set_pinned_height(height: f32) -> std::io::Result<()> {
+    if !height.is_finite() || height <= 0.0 {
+        return Ok(());
+    }
+    write_pref("pinned_height", serde_json::json!(height.round()))
 }
 
 #[derive(Default)]
