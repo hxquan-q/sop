@@ -85,6 +85,11 @@ pub struct Capturer {
     lost: Arc<AtomicBool>,
 }
 
+enum CapturePass {
+    Colour(u64),
+    Identifiers,
+}
+
 struct State {
     /// The device and what draws on it; `None` once closed ([`Capturer::close`]).
     gpu: Option<Gpu>,
@@ -140,7 +145,8 @@ impl Capturer {
         let samples =
             if samples > 1 && flags(FORMAT).sample_count_supported(samples) && flags(depth).sample_count_supported(samples) { samples } else { 1 };
         let scopes = error_scopes(&device);
-        let renderer = Renderer::new(&device, GpuTarget { format: FORMAT, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
+        let renderer =
+            Renderer::for_capture(&device, GpuTarget { format: FORMAT, depth: Some(depth), samples, tess: false, oit: false, edges: false });
         let background = background_pipeline(&device, samples, depth);
         caught(scopes).map_or(Ok(()), |e| Err(GpuError::Pipeline(e)))?;
         let max_side = device.limits().max_texture_dimension_2d.min(MAX_SIDE);
@@ -286,6 +292,78 @@ impl Capturer {
     /// turn on the device, so another thread's picture can't put its counts in their place.
     pub fn rgba_with_stats(&self, scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<(Vec<u8>, DrawStats)> {
         self.draw(scene, None, cam, [width, height], 0.0)
+    }
+
+    /// One upload, camera, target and depth convention for the lit and RGB24 pictures.
+    /// The ID pass draws just the opaque triangles, clearing both colour and depth first.
+    pub fn rgba_identified(&self, scene: &Scene, ids: &[u32], cam: &Camera, width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.samples != 1 || !scene.clip.is_empty() || scene.analysis.is_some() || scene.transparent {
+            return Err(GpuError::Render("identified pictures require one sample, an opaque background, no analysis and no section".into()));
+        }
+        if !(1..=self.max_side).contains(&width) || !(1..=self.max_side).contains(&height) {
+            return Err(GpuError::Render(format!("a picture is 1 to {} pixels a side, not {width} × {height}", self.max_side)));
+        }
+        let mut unique = std::collections::HashSet::new();
+        if ids.len() != scene.meshes.len() || ids.len() > 0x00ff_fffe || ids.iter().any(|id| !(1..=0x00ff_fffe).contains(id) || !unique.insert(*id)) {
+            return Err(GpuError::Render("identified pictures require one distinct ID from 1 to 16777214 per mesh".into()));
+        }
+        if !cam.is_valid() || !scene.radius.is_finite() || scene.meshes.is_empty() {
+            return Err(GpuError::Render("identified pictures require a valid camera and nonempty scene".into()));
+        }
+        if scene.meshes.iter().any(|m| m.glass() || m.values.is_some()) {
+            return Err(GpuError::Render("identified pictures require opaque meshes without analysis values".into()));
+        }
+        for m in &scene.meshes {
+            let mesh = &m.mesh;
+            if mesh.triangle_count() == 0
+                || mesh.triangle_indices().iter().flatten().any(|&i| i as usize >= mesh.positions.len())
+                || mesh.positions.iter().any(|p| !(*p - cam.target).to_f32().iter().all(|x| x.is_finite()))
+            {
+                return Err(GpuError::Render("missing or invalid display triangles in identified picture".into()));
+            }
+        }
+        let mut state = self.state.lock().map_err(|_| GpuError::Render("an earlier picture failed on this device".into()))?;
+        let gpu = state.gpu.as_ref().ok_or_else(closed)?;
+        if self.probe_lost(gpu) {
+            return Err(GpuError::DeviceLost);
+        }
+        let size = [width, height];
+        let scopes = error_scopes(&gpu.device);
+        let targets = self.create_targets(gpu, scene.background.unwrap_or(BACKGROUND), scene.background_middle, size);
+        if let Some(e) = caught(scopes) {
+            return Err(GpuError::Render(e));
+        }
+        let targets = targets?;
+        state.key = state.key.wrapping_add(1);
+        // Keep sub-millimetre features far from the origin distinct. Shift both faces
+        // and edges in f64, before the vertex upload and camera matrix become f32.
+        let slot = Arc::new(Mutex::new(Some(build_geometry(scene, ids, cam.target))));
+        let relative = Camera { target: Vec3::ZERO, ..*cam };
+        // frame_with_slot also fixes SSAA to 1: resolving subpixels would blend different IDs.
+        let frame = frame_with_slot(scene, &relative, size, state.key, slot, None);
+        if !frame.view_proj.iter().flatten().all(|x| x.is_finite()) || !frame.eye.iter().all(|x| x.is_finite()) {
+            return Err(GpuError::Render("camera exceeds GPU precision".into()));
+        }
+        let result = (|| {
+            let (colour, _) = self.draw_into_targets(&mut state, &targets, &frame, false, size, CapturePass::Colour(0))?;
+            let (map, _) = self.draw_into_targets(&mut state, &targets, &frame, false, size, CapturePass::Identifiers)?;
+            Ok((colour, map))
+        })();
+        let state = &mut *state;
+        if let Some(gpu) = &mut state.gpu {
+            gpu.renderer.retain_views(&state.active_sequences);
+        }
+        result
+    }
+
+    /// Render opaque identification alone, ignoring the source appearance and its lines.
+    pub fn rgba_ids(&self, scene: &Scene, ids: &[u32], cam: &Camera, width: u32, height: u32) -> Result<Vec<u8>> {
+        if !scene.clip.is_empty() {
+            return Err(GpuError::Render("identification does not support section cuts".into()));
+        }
+        let meshes = scene.meshes.iter().map(|m| SceneMesh { closed: m.closed, ..SceneMesh::solid(Arc::clone(&m.mesh), m.color) }).collect();
+        let plain = Scene { meshes, radius: scene.radius, ..Default::default() };
+        self.rgba_identified(&plain, ids, cam, width, height).map(|(_, map)| map)
     }
 
     /// The picture and what it drew, both read while this call has the device to itself.
@@ -437,7 +515,7 @@ impl Capturer {
             }
             res?
         };
-        self.draw_into_targets(state, &targets, frame, transparent, [width, height], 0)
+        self.draw_into_targets(state, &targets, frame, transparent, [width, height], CapturePass::Colour(0))
     }
 
     fn draw_into_targets(
@@ -447,7 +525,7 @@ impl Capturer {
         frame: &Frame,
         transparent: bool,
         [width, height]: [u32; 2],
-        slot: u64,
+        pass_kind: CapturePass,
     ) -> Result<(Vec<u8>, DrawStats)> {
         let Gpu { device, queue, renderer, background: background_pipeline } = state.gpu.as_mut().ok_or_else(closed)?;
         let (device, queue) = (&*device, &*queue);
@@ -461,7 +539,9 @@ impl Capturer {
         {
             state.resolve_clears += _cleared;
         }
-        renderer.prepare_slot(slot, device, queue, &mut encoder, frame);
+        if let CapturePass::Colour(slot) = pass_kind {
+            renderer.prepare_slot(slot, device, queue, &mut encoder, frame);
+        }
         if let Some(reason) = renderer.take_refused_upload() {
             let _ = caught(scopes);
             return Err(GpuError::Render(reason));
@@ -471,6 +551,10 @@ impl Capturer {
                 Some(ms) => (ms, Some(&targets.resolved_view), wgpu::StoreOp::Discard),
                 None => (&targets.resolved_view, None, wgpu::StoreOp::Store),
             };
+            let clear = match pass_kind {
+                CapturePass::Colour(_) => wgpu::Color::TRANSPARENT,
+                CapturePass::Identifiers => wgpu::Color::BLACK,
+            };
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sc_capture"),
@@ -478,7 +562,7 @@ impl Capturer {
                         view,
                         depth_slice: None,
                         resolve_target,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &targets.depth_view,
@@ -495,12 +579,17 @@ impl Capturer {
                 .forget_lifetime();
             // The background first, as the viewport paints it before the model (none for a
             // transparent picture: the pass cleared to transparent black).
-            if !transparent {
-                pass.set_pipeline(background_pipeline);
-                pass.set_vertex_buffer(0, targets.background.slice(..));
-                pass.draw(0..targets.background_count, 0..1);
+            match pass_kind {
+                CapturePass::Colour(slot) => {
+                    if !transparent {
+                        pass.set_pipeline(background_pipeline);
+                        pass.set_vertex_buffer(0, targets.background.slice(..));
+                        pass.draw(0..targets.background_count, 0..1);
+                    }
+                    renderer.paint_view(slot, frame, &mut pass, [0.0, 0.0, width as f32, height as f32]);
+                }
+                CapturePass::Identifiers => renderer.paint_ids(&mut pass)?,
             }
-            renderer.paint_view(slot, frame, &mut pass, [0.0, 0.0, width as f32, height as f32]);
         }
         encoder.copy_texture_to_buffer(
             targets.resolved.as_image_copy(),
@@ -624,7 +713,14 @@ impl CaptureSequence {
         self.template.motions = crate::view::Motions::new(motions.iter().copied());
         let _keep_alive = (&self.targets.resolved, &self.targets.multisampled, &self.targets.depth);
         self.capturer
-            .draw_into_targets(&mut state, &self.targets, &self.template, self.transparent, [self.width, self.height], self.seq_key)
+            .draw_into_targets(
+                &mut state,
+                &self.targets,
+                &self.template,
+                self.transparent,
+                [self.width, self.height],
+                CapturePass::Colour(self.seq_key),
+            )
             .map(|(rgba, _)| rgba)
     }
 }
@@ -846,6 +942,10 @@ fn frame_with_slot(
 /// made: the face is drawn with the entry its colour already has, and no entry's finish is
 /// written.
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
+    build_geometry(scene, &[], Vec3::ZERO)
+}
+
+fn build_geometry(scene: &Scene, ids: &[u32], origin: Vec3) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
@@ -934,12 +1034,15 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             // A mesh with values gives each vertex its own ([`SceneMesh::values`]), a triangle
             // only when all three corners have a finite one: a corner without (a point not
             // measured) would spread into the others'.
-            let values = m.values.as_ref().and_then(|v| match t.map(|k| v.get(k as usize).copied().filter(|x| x.is_finite())) {
-                [Some(x), Some(y), Some(z)] => Some([x, y, z]),
-                _ => None,
+            let values = ids.get(mi).map(|id| [*id as f32; 3]).or_else(|| {
+                m.values.as_ref().and_then(|v| match t.map(|k| v.get(k as usize).copied().filter(|x| x.is_finite())) {
+                    [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+                    _ => None,
+                })
             });
             for ((k, p), value) in t.iter().zip([a, b, c]).zip(values.map_or([None; 3], |v| v.map(Some))) {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
+                let p = p - origin;
                 // A closed see-through body's cut is capped as a solid one's (#20870).
                 match value {
                     _ if m.glass() && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, value),
@@ -957,7 +1060,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     for l in &scene.grid {
         let col = sc.color([l.color.0, l.color.1, l.color.2, alpha(l.alpha)]);
         for w in l.points.windows(2) {
-            sc.under_line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32);
+            sc.under_line((w[0] - origin).to_f32(), (w[1] - origin).to_f32(), col, l.width as f32);
         }
     }
     for l in &scene.lines {
@@ -969,12 +1072,12 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             Arc::make_mut(&mut sc.palette).set_solid(col, true);
             let word = crate::view::sided_width(sides, true);
             for w in l.points.windows(2) {
-                sc.lifted_line_word(w[0].to_f32(), w[1].to_f32(), col, word);
+                sc.lifted_line_word((w[0] - origin).to_f32(), (w[1] - origin).to_f32(), col, word);
             }
             continue;
         }
         for w in l.points.windows(2) {
-            sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
+            sc.line((w[0] - origin).to_f32(), (w[1] - origin).to_f32(), col, l.width as f32, l.on_top);
         }
     }
     sc
@@ -1117,6 +1220,136 @@ mod tests {
             tri_face: vec![0],
             ..Default::default()
         })
+    }
+
+    fn single_sample() -> Option<Capturer> {
+        match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(c) => Some(c),
+            Err(e @ GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => None,
+            Err(e) => panic!("single-sample capture: {e}"),
+        }
+    }
+
+    #[test]
+    fn identification_retains_small_parts_far_from_the_world_origin() {
+        let Some(capturer) = single_sample() else { return };
+        let at = |target| {
+            let positions = sheet().positions.iter().map(|p| *p * 0.025 + target).collect();
+            let body = SceneMesh::solid(Arc::new(Mesh { positions, ..(*sheet()).clone() }), Rgb(90, 150, 70));
+            let scene = Scene { meshes: vec![body], radius: 1., ..Default::default() };
+            let cam = Camera { target, yaw: 0., pitch: 0., distance: 0.25, fov: 0., ..Default::default() };
+            capturer.rgba_identified(&scene, &[7], &cam, 400, 400).unwrap()
+        };
+        let (colour, map) = at(Vec3::ZERO);
+        assert!(map.as_chunks::<4>().0.iter().filter(|p| p[2] == 7).count() > 1000);
+        assert_eq!(at(Vec3::new(1_048_576., 0., 0.)), (colour, map));
+    }
+
+    #[test]
+    fn identification_refuses_broken_mesh_buffers() {
+        let Some(capturer) = single_sample() else { return };
+        let cam = Camera::default();
+        for mesh in [Mesh::default(), Mesh { triangles: vec![[0, 1, 99]], ..(*sheet()).clone() }] {
+            let body = SceneMesh::solid(Arc::new(mesh), Rgb(90, 150, 70));
+            let scene = Scene { meshes: vec![body], radius: 1., ..Default::default() };
+            assert!(capturer.rgba_identified(&scene, &[7], &cam, 16, 16).is_err());
+        }
+    }
+
+    #[test]
+    fn identification_has_exact_bytes_and_depth_without_lighting_or_edges() {
+        let Some(capturer) = single_sample() else { return };
+        let at = |x, y| {
+            let mesh = Mesh { positions: sheet().positions.iter().map(|p| *p + Vec3::new(x, y, 0.0)).collect(), ..(*sheet()).clone() };
+            let mut body = SceneMesh::solid(Arc::new(mesh), Rgb(210, 150, 80));
+            body.face_colors = vec![(0, Rgb(255, 255, 255), None)];
+            body.opacity = 0.2;
+            body
+        };
+        let scene = Scene { meshes: vec![at(-0.4, 0.0), at(0.4, -0.2)], radius: 3.0, ..Default::default() };
+        let cam = Camera { yaw: 0.0, pitch: 0.0, distance: 5.0, fov: 0.0, ..Default::default() };
+        let rgba = capturer.rgba_ids(&scene, &[1, 2], &cam, 96, 80).unwrap();
+        let mut counts = [0; 3];
+        for pixel in rgba.as_chunks::<4>().0 {
+            assert_eq!(&pixel[..2], &[0, 0], "no lit or blended ID bytes");
+            assert_eq!(pixel[3], 255);
+            counts[pixel[2] as usize] += 1;
+        }
+        assert!(counts.iter().all(|n| *n > 20), "both instances and background show: {counts:?}");
+        let center = (40 * 96 + 48) * 4;
+        assert_eq!(&rgba[center..center + 4], &[0, 0, 2, 255], "the nearer instance occludes the rear one");
+        assert_eq!(capturer.rgba_ids(&scene, &[1, 2], &cam, 96, 80).unwrap(), rgba);
+    }
+
+    #[test]
+    fn identification_preserves_both_high_rgb24_bytes() {
+        let Some(capturer) = single_sample() else { return };
+        let mut meshes = Vec::new();
+        for (index, x) in [(0, -2.8), (1, 0.0), (2, 2.8)] {
+            let mesh = Mesh { positions: sheet().positions.iter().map(|p| *p + Vec3::new(x, 0.0, 0.0)).collect(), ..(*sheet()).clone() };
+            let mut body = SceneMesh::solid(Arc::new(mesh), Rgb(200, 30, 30));
+            body.closed = index != 1;
+            meshes.push(body);
+        }
+        let scene = Scene { meshes, radius: 5.0, ..Default::default() };
+        let cam = Camera { yaw: 0.0, pitch: 0.0, distance: 12.0, fov: 0.0, ..Default::default() };
+        let rgba = capturer.rgba_ids(&scene, &[1, 256, 65537], &cam, 96, 80).unwrap();
+        let mut counts = [0; 4];
+        for pixel in rgba.as_chunks::<4>().0 {
+            assert_eq!(pixel[3], 255);
+            let id = (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
+            let slot = match id {
+                0 => 0,
+                1 => 1,
+                256 => 2,
+                65537 => 3,
+                _ => panic!("unexpected RGB24 identifier {id}"),
+            };
+            counts[slot] += 1;
+        }
+        assert!(counts.iter().all(|count| *count > 20), "both high bytes survive the GPU pass: {counts:?}");
+        let subset = Scene {
+            meshes: scene.meshes.iter().skip(1).map(|m| SceneMesh { closed: m.closed, ..SceneMesh::solid(Arc::clone(&m.mesh), m.color) }).collect(),
+            radius: scene.radius,
+            ..Default::default()
+        };
+        let hidden = capturer.rgba_ids(&subset, &[256, 65537], &cam, 96, 80).unwrap();
+        for (before, after) in rgba.as_chunks::<4>().0.iter().zip(hidden.as_chunks::<4>().0) {
+            if before[..3] == [0, 0, 1] {
+                assert_eq!(after, &[0, 0, 0, 255]);
+            } else {
+                assert_eq!(before, after, "hiding the first leaf must not renumber remaining IDs");
+            }
+        }
+        for invalid in [&[1, 1, 2][..], &[0, 256, 65537], &[1, 256, 0x00ff_ffff], &[1, 256]] {
+            assert!(capturer.rgba_ids(&scene, invalid, &cam, 96, 80).is_err());
+        }
+    }
+
+    #[test]
+    fn identification_keeps_full_ids_for_identically_coloured_meshes_and_bypasses_supersampling() {
+        let Some(capturer) = single_sample() else { return };
+        let same = Rgb(150, 70, 10);
+        let meshes = [-1.5, 1.5].map(|x| {
+            let positions = sheet().positions.iter().map(|p| *p + Vec3::new(x, 0.0, 0.0)).collect();
+            SceneMesh::solid(Arc::new(Mesh { positions, ..(*sheet()).clone() }), same)
+        });
+        let scene = Scene { meshes: meshes.into(), radius: 6.0, supersample: Some(2), ..Default::default() };
+        let cam = Camera { yaw: 0.0, pitch: 0.0, distance: 9.0, fov: 0.0, ..Default::default() };
+        let ids = [0x010203, 0xfffffe];
+        let (colour, map) = capturer.rgba_identified(&scene, &ids, &cam, 133, 97).unwrap();
+        let mut seen = [0; 2];
+        for (rgba, pixel) in colour.as_chunks::<4>().0.iter().zip(map.as_chunks::<4>().0) {
+            let id = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+            assert_eq!(pixel[3], 255);
+            if id != 0 {
+                let i = ids.iter().position(|x| *x == id).expect("ID must not blend at edges");
+                seen[i] += 1;
+                assert_ne!(&rgba[..3], &[0, 0, 0]);
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 5));
+        assert_eq!(map, capturer.rgba_ids(&scene, &ids, &cam, 133, 97).unwrap());
     }
 
     /// The colour of a triangle `scene_geometry` wrote (its first vertex's palette entry).

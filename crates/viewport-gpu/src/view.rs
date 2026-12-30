@@ -3836,6 +3836,7 @@ pub struct Renderer {
     ao: ao::Resources,
     ground_ao: wgpu::RenderPipeline,
     tri: wgpu::RenderPipeline,
+    tri_id: Option<wgpu::RenderPipeline>,
     /// `tri` and `tri_cut` for planned bodies (positions and normals from the GPU evaluation,
     /// colours per vertex, indexed).
     tri_planned: wgpu::RenderPipeline,
@@ -4516,6 +4517,14 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
+        Self::pipelines(device, t, window, tess, false)
+    }
+
+    pub(crate) fn for_capture(device: &wgpu::Device, t: GpuTarget) -> Self {
+        Self::pipelines(device, t, t, None, t.samples == 1)
+    }
+
+    fn pipelines(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>, identified: bool) -> Self {
         let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
         let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
@@ -4821,7 +4830,7 @@ impl Renderer {
         let evaluated = [Some(planned_layout()), Some(color_layout())];
         let placed = [Some(shared_layout()), Some(instance_layout())];
         // `colour`: whether the pipeline writes colour (the cap's depth pass writes none).
-        let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
+        let solid_writes = |label: &str, (vs, fs): (&str, &str), cull, ds, source: TriSource, colour: bool| {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
@@ -4830,7 +4839,7 @@ impl Renderer {
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some(source.entry()),
+                    entry_point: Some(vs),
                     buffers: match source {
                         TriSource::Built => &built[..],
                         TriSource::Planned => &evaluated[..],
@@ -4856,7 +4865,7 @@ impl Renderer {
             })
         };
         let solid = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource| {
-            solid_writes(label, fs, cull, ds, source, true)
+            solid_writes(label, (source.entry(), fs), cull, ds, source, true)
         };
         // While a section is shown, the depth states of the crossing count and the cap (see `Cut`,
         // drawn with the stencil reference `STENCIL_BASE`), where the depth buffer has a stencil.
@@ -4889,7 +4898,7 @@ impl Renderer {
         let marks = |source: TriSource| {
             cut_states.as_ref().map(|(count, fill, rest, _)| {
                 (
-                    solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false),
+                    solid_writes("sc_tris_count", (source.entry(), "fs_section_count"), None, Some(count.clone()), source, false),
                     solid("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(fill.clone()), source),
                     solid("sc_tris_rest", "fs_solid_open", None, rest.clone(), source),
                 )
@@ -4899,9 +4908,9 @@ impl Renderer {
         // one drawn paint the cut, other bodies behind it included (their colours and outlines
         // showed through it, #6328).
         let cap = |source: TriSource| {
-            cut_states
-                .as_ref()
-                .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false))
+            cut_states.as_ref().map(|(_, _, _, cap)| {
+                solid_writes("sc_tris_cap", (source.entry(), "fs_solid_cut"), Some(wgpu::Face::Front), Some(cap.clone()), source, false)
+            })
         };
         type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
         let cut =
@@ -5255,6 +5264,7 @@ impl Renderer {
                 cloud_pipes: cloud_pipes.join(),
                 clouds: Default::default(),
                 tri,
+                tri_id: identified.then(|| solid_writes("sc_tris_id", ("vs_tri_id", "fs_tri_id"), None, opaque(), TriSource::Built, true)),
                 tri_cut: cut(tri_marks, tri_cap),
                 tri_planned,
                 tri_cut_planned: cut(planned_marks, planned_cap),
@@ -6299,6 +6309,23 @@ impl Renderer {
 }
 
 impl Renderer {
+    /// The preceding capture prepared these same opaque triangles in slot zero.
+    pub(crate) fn paint_ids(&self, pass: &mut wgpu::RenderPass<'static>) -> crate::Result<()> {
+        let pipeline = self.tri_id.as_ref().ok_or_else(|| crate::GpuError::Render("capture has no identification pipeline".into()))?;
+        let model = &self.pic.model;
+        pass.set_bind_group(0, scene_bind(model, &self.bind), &[]);
+        pass.set_bind_group(1, &self.access_bind, &[]);
+        pass.set_bind_group(2, &self.ao.maps.bind, &[]);
+        pass.set_pipeline(pipeline);
+        for batch in [&model.tris, &model.open_tris].into_iter().flatten() {
+            for (buffer, count) in &batch.parts {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+        }
+        Ok(())
+    }
+
     /// Draw the frame's scenes into `pass` (its viewport already set), counting what it draws.
     fn draw(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, phase: Phase, tally: &Tally) {
         let res = self;

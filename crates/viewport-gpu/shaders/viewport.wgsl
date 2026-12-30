@@ -228,6 +228,22 @@ fn vs_tri(@location(0) local: vec3<f32>, @location(1) n: vec3<f32>, @location(2)
     return o;
 }
 
+// The opaque identification pass shares the colour pass's vertex data and depth bias.
+// The otherwise unused analysis word holds an exact 24-bit integer. Pass it flat.
+@vertex
+fn vs_tri_id(@location(0) local: vec3<f32>, @location(1) n: vec3<f32>, @location(2) c: u32, @location(3) value: u32) -> TOut {
+    var o = tri_vertex(local, n, c);
+    o.hv = u32(bitcast<f32>(value));
+    return o;
+}
+
+// R is the high byte. A linear UNORM target stores these bytes without lighting or blending.
+@fragment
+fn fs_tri_id(i: TOut) -> @location(0) vec4<f32> {
+    let id = i.hv;
+    return vec4<f32>(f32(id >> 16u), f32((id >> 8u) & 255u), f32(id & 255u), 255.0) / 255.0;
+}
+
 /// A vertex evaluated from a display plan on the GPU (no value).
 @vertex
 fn vs_tri_planned(@location(0) local: vec3<f32>, @location(1) n: vec3<f32>, @location(2) c: u32) -> TOut {
