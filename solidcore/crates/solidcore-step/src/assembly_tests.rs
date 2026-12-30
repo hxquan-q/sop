@@ -2493,10 +2493,12 @@ fn a_cancelled_read_measures_no_round_face() {
     let cancelled = || "STEP import cancelled".to_owned();
     solidcore_ops::cancel::within(&token, || {
         assert_eq!(asm.add_seams(&mut [vec![(0, true)]]), Err(cancelled()));
-        assert_eq!((asm.split_long_wound_edges(), asm.turn_frames()), (Err(cancelled()), Err(cancelled())));
+        let mut extents = asm.round_extents();
+        assert_eq!((asm.split_long_wound_edges(&mut extents), asm.turn_frames(extents)), (Err(cancelled()), Err(cancelled())));
     });
     assert_eq!(asm.add_seams(&mut [vec![(0, true)]]), Ok((1, 0)));
-    assert_eq!((asm.split_long_wound_edges(), asm.turn_frames()), (Ok(0), Ok(0)));
+    let mut extents = asm.round_extents();
+    assert_eq!((asm.split_long_wound_edges(&mut extents), asm.turn_frames(extents)), (Ok(0), Ok(0)));
 }
 
 /// #25900: a three-band cylinder face with a rectangular window cutout inside the middle band

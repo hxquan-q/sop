@@ -704,7 +704,7 @@ fn a_loop_whose_ends_are_apart_is_still_refused() {
 }
 
 /// A builder over `ex` at its 1e-7 mm uncertainty, for reading single bounds and edges.
-fn with_builder<T>(ex: &p21::Exchange, f: impl FnOnce(&mut Builder<'_, '_>) -> T) -> T {
+fn with_builder<T>(ex: &p21::Exchange, f: impl FnOnce(&mut Builder<'_, '_, '_>) -> T) -> T {
     let mut reader = crate::read::Reader::new(ex, crate::read::Units::default());
     let mut budget = MAX_FILE_FACES;
     let edge_partners = EdgePartners::new();
@@ -14007,6 +14007,46 @@ impl Beside for Threads {
     }
 }
 
+/// Recovery keeps both listings of an unreadable face and all six box faces in file order,
+/// even when the workers leave the first good face for the reader.
+#[test]
+fn parallel_face_recovery_matches_serial_with_a_skipped_job() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SkipFirst(AtomicBool);
+    impl Beside for SkipFirst {
+        fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+            Threads.join(here, there);
+        }
+
+        fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+            self.0.store(true, Ordering::Relaxed);
+            Threads.each(count - 1, &|i| work(count - 1 - i));
+        }
+    }
+
+    let mut w = W::default();
+    let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let bad = w.add("ORIENTED_FACE('',*,#999999,.T.)");
+    faces.insert(2, bad);
+    faces.push(bad);
+    let shell = closed_shell(&mut w, &faces);
+    let item = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let ex = w.file(&[item]);
+    let (_, context) = the_item(&ex);
+    let serial = read_faces_with(&ex, item, context, &KernelTrims).unwrap();
+    let workers = SkipFirst(AtomicBool::new(false));
+    let parallel = read_faces_with_beside(&ex, item, context, &KernelTrims, Some(&workers)).unwrap();
+    assert!(workers.0.load(Ordering::Relaxed));
+    assert_eq!(serial.len(), faces.len());
+    assert_eq!(parallel.len(), faces.len());
+    for ((a, b), f) in serial.iter().zip(&parallel).zip(faces) {
+        assert_eq!(a.face, f);
+        assert_eq!(a.record.is_err(), f == bad);
+        assert_eq!((b.face, &b.record, &b.carried), (a.face, &a.record, &a.carried));
+    }
+}
+
 /// The file's one solid item and the context it is read in, as [`read_solids`] finds them.
 fn the_item(ex: &p21::Exchange) -> (u64, units::Context) {
     let item = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).min().unwrap();
@@ -14055,6 +14095,64 @@ impl Trims for PanicsAhead {
         }
         self.0.trims(face)
     }
+}
+
+/// Eight listings of a patch with a spline edge. Scale the byte budget to the patch instead of
+/// constructing a multi-megabyte surface for the test.
+#[test]
+fn face_recovery_keeps_every_patch_across_byte_limits_and_worker_replay() {
+    #[derive(Default)]
+    struct Batches(std::sync::Mutex<Vec<usize>>);
+    impl Beside for Batches {
+        fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+            Threads.join(here, there);
+        }
+
+        fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+            self.0.lock().unwrap().push(count);
+            Threads.each(count, work);
+        }
+    }
+
+    let mut sides = patch_sides();
+    sides[3] = Run::Bulge;
+    let mut ex = patch_sheet(2e-5, &[sides]);
+    let (item, context) = the_item(&ex);
+    let shell = item_shells(&ex, item).unwrap().0[0];
+    let face = shell_faces(&ex, shell).unwrap().0[0];
+    ex.entities.get_mut(&shell).unwrap().records[0].params[1] = Param::List(vec![Param::Ref(face); 8]);
+    let bytes = with_builder(&ex, |b| {
+        b.face(face, 0).unwrap();
+        let all = prepared_face_bytes(&b.asm);
+        // Four poles in the bilinear patch and four in its cubic edge. Clearing keeps the list capacities.
+        let poles = 4 * std::mem::size_of::<V>();
+        b.asm.faces.clear();
+        let edges = prepared_face_bytes(&b.asm);
+        assert!(all >= edges + poles);
+        b.asm.edges.clear();
+        assert!(edges >= prepared_face_bytes(&b.asm) + poles);
+        all
+    });
+    let trims = OnPatch(Default::default());
+    let serial = read_faces_with(&ex, item, context, &trims).unwrap();
+    assert_eq!(serial.len(), 8);
+    assert!(serial.iter().all(|f| f.record.is_ok()));
+    let check = |reads: Vec<FaceRead>| {
+        assert_eq!(reads.len(), serial.len());
+        for (a, b) in serial.iter().zip(reads) {
+            assert_eq!((a.face, &a.record, &a.carried), (b.face, &b.record, &b.carried));
+        }
+    };
+    // At two patches the third runs here, leaving five below the parallel threshold.
+    for (limit, expected) in [(2 * bytes, vec![2]), (bytes - 1, vec![])] {
+        let batches = Batches::default();
+        check(read_faces_once(&ex, item, context, &trims, Some(&batches), limit).unwrap().unwrap());
+        assert_eq!(batches.0.into_inner().unwrap(), expected);
+    }
+
+    let panics = PanicsAhead(OnPatch(Default::default()), Default::default());
+    check(read_faces_with_beside(&ex, item, context, &panics, Some(&Threads)).unwrap());
+    assert!(panics.1.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 /// A face whose making ahead panics is made again in order: the read neither waits on it for
@@ -14741,6 +14839,11 @@ fn a_chord_is_read_as_its_arc_however_loose_the_stated_accuracy() {
     let s = &read.solids[0];
     let finer = "a face with edges as short as 8.724e-1 mm has an edge off its surface: read at 2.181e-1 mm";
     assert!(!s.sheet && s.notes.iter().any(|n| n.contains(finer)), "{:?}", s.notes);
+    let (item, context) = the_item(&ring.file);
+    let serial = read_solid_with(&ring.file, item, context, &FoldedTrims);
+    let parallel = read_solid_with_beside(&ring.file, item, context, &FoldedTrims, &Threads);
+    assert!(parallel.as_ref().unwrap().notes.iter().any(|n| n.contains(finer)));
+    assert_eq!(read_as_text(parallel), read_as_text(serial));
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
     let volume = body.mass_properties(1e-8).unwrap().volume;
     assert!((volume - ring.volume).abs() <= 1e-5 * ring.volume, "{volume} vs {}", ring.volume);

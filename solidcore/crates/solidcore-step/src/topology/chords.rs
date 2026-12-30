@@ -286,7 +286,7 @@ fn face_beside(crossings: &BTreeMap<(u64, u64), Crossing>, angle: f64, ccw: bool
     (next.slack <= slack).then_some(if ccw { next.cw } else { next.ccw })
 }
 
-impl Builder<'_, '_> {
+impl Builder<'_, '_, '_> {
     /// The arcs of an item's edges that are written as their chords ([`Builder::chord_arcs`]), from
     /// the faces of all of its `shells`. A list that names more faces than the file has entities
     /// names some again and again: it gets none.

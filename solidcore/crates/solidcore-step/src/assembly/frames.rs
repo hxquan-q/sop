@@ -31,7 +31,7 @@ use std::f64::consts::TAU;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Curve as BCurve};
 
-use super::{Assembly, Bound, R};
+use super::{Assembly, Bound, R, RoundExtent};
 
 /// A circle edge bounds a face about the circle's own axis: the faces it joins share a grid.
 fn about_axis(edge: &BCurve, interval: [f64; 2], frame: &brep::Frame, tol: f64) -> bool {
@@ -106,8 +106,8 @@ impl Assembly<'_> {
     /// forms would run past one turn, with the faces their circle edges join them to, so that
     /// each starts on a quarter line; a torus face whose tube would, its tube start too. Returns
     /// how many faces were turned.
-    pub(crate) fn turn_frames(&mut self) -> R<usize> {
-        let about_axis = self.turn_about_axes()?;
+    pub(super) fn turn_frames(&mut self, extents: Vec<RoundExtent>) -> R<usize> {
+        let about_axis = self.turn_about_axes(extents)?;
         Ok(about_axis + self.turn_tubes())
     }
 
@@ -175,13 +175,13 @@ impl Assembly<'_> {
     }
 
     /// Measure the round faces' boxes and turn the groups that spill about their axes.
-    fn turn_about_axes(&mut self) -> R<usize> {
+    fn turn_about_axes(&mut self, extents: Vec<RoundExtent>) -> R<usize> {
         let n = self.faces.len();
         let frames: Vec<Option<brep::Frame>> = self.faces.iter().map(|f| crate::kernel::form::frame_of(&f.surface)).collect();
-        for fi in 0..n {
+        for (fi, slot) in extents.into_iter().enumerate() {
             if frames.get(fi).is_some_and(Option::is_some) {
                 super::go_on()?;
-                let extent = self.face_extent(fi)?;
+                let extent = slot.into_inner().unwrap_or_else(|| self.face_extent(fi))?;
                 if let Some(f) = self.faces.get_mut(fi) {
                     f.extent = extent;
                 }

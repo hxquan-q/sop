@@ -513,9 +513,21 @@ pub trait Beside: Sync {
 /// solid that cannot be read or made whole, its faces still sharing their edges. With any face
 /// left out it is a surface model of open shells (`sheet`), none of them bounding a region.
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
+    read_solid_without_beside(ex, item, context, trims, left_out, None)
+}
+
+/// [`read_solid_without`] using the same caller-provided parallelism as the initial read.
+pub fn read_solid_without_beside(
+    ex: &Exchange,
+    item: u64,
+    context: units::Context,
+    trims: &dyn Trims,
+    left_out: &HashSet<u64>,
+    beside: Option<&dyn Beside>,
+) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new(), None)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new(), beside)
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -778,7 +790,20 @@ fn read_with<'a>(
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let (first, ahead) = first_and_fine_ahead(ex, reader, item, stated, budget, trims, left_out, sheets, edge_partners, beside);
+    let (first, mut ahead) = first_and_fine_ahead(ex, reader, item, stated, budget, trims, left_out, sheets, edge_partners, beside);
+    // A refused face may also ask for the read we prepared alongside the stated one.
+    // Only a complete read at the exact tolerance can supply its record and remaining budget.
+    let mut reread = |reader: &mut Reader<'a>, fine: f64, budget: &mut usize| {
+        *budget = before;
+        if let Some((at, Ok(_), _)) = &ahead
+            && at.to_bits() == fine.to_bits()
+            && let Some((_, solid, left)) = ahead.take()
+        {
+            *budget = left;
+            return solid;
+        }
+        read_at_joined(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners, None, beside)
+    };
     let first = match first {
         Ok(solid) => solid,
         Err(why) => {
@@ -794,16 +819,14 @@ fn read_with<'a>(
                 let Some(fault) = unresolved(&refusal, tried) else { break };
                 let Some(size) = named_face(&refusal).and_then(|face| shortest_face_edge(ex, reader, face)) else { break };
                 let Some(fine) = resolving_tolerance(size, stated).filter(|fine| *fine < tried) else { break };
-                *budget = before;
-                match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
+                match reread(reader, fine, budget) {
                     Ok(mut solid) => {
                         let mut read = fine;
                         // Its other features set the tolerance as they do after any read.
                         if let Some(finer) = feature_tolerance(&solid.brep, fine) {
                             let (smallest, _) = smallest_feature(&solid.brep);
                             let spent = *budget;
-                            *budget = before;
-                            match read_at(ex, reader, item, finer, stated, budget, trims, left_out, sheets, edge_partners) {
+                            match reread(reader, finer, budget) {
                                 Ok(again) if fine_read_holds(&again.brep, smallest) => (solid, read) = (again, finer),
                                 Err(why) if solidcore_ops::cancel::is_cancelled() => return Err(why),
                                 _ => *budget = spent,
@@ -842,17 +865,7 @@ fn read_with<'a>(
     }
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
-    *budget = before;
-    // The read worked out ahead is this very read where it was made at this tolerance and came
-    // out whole; else it is made here.
-    let second = match ahead {
-        Some((at, Ok(solid), left)) if at.to_bits() == fine.to_bits() => {
-            *budget = left;
-            Ok(solid)
-        }
-        _ => read_at_joined(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners, None, beside),
-    };
-    match second {
+    match reread(reader, fine, budget) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
             *budget = after;
@@ -925,7 +938,7 @@ fn first_and_fine_ahead<'a>(
     };
     let mut there = || {
         let Some(shortest) = rx.take().and_then(|rx| rx.recv().ok()) else { return };
-        let Some(fine) = fine_for(shortest, stated) else { return };
+        let Some(fine) = resolving_tolerance(shortest, stated) else { return };
         let read = || {
             let mut reader = Reader::new(ex, units);
             let mut left = before;
@@ -940,15 +953,6 @@ fn first_and_fine_ahead<'a>(
     };
     beside.join(&mut here, &mut there);
     (first.unwrap_or_else(|| Err("the stated read did not run".into())), ahead)
-}
-
-/// [`feature_tolerance`] for a solid whose smallest feature is its shortest edge, `shortest`.
-fn fine_for(shortest: f64, stated: f64) -> Option<f64> {
-    if shortest >= 2.0 * stated * (1.0 - 1e-9) {
-        return None;
-    }
-    let fine = (FEATURE_MARGIN * shortest).max(MIN_TOLERANCE);
-    (fine < stated).then_some(fine)
 }
 
 /// The notes with the faces left out for one reason named together: a part with many narrow
@@ -1088,6 +1092,74 @@ pub struct FaceRead {
 /// own gaps only) but the curves its item has for them ([`Builder::item_chord_arcs`]); a face that
 /// cannot be read on its own says why and the others are still read.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
+    read_faces_with_beside(ex, item, context, trims, None)
+}
+
+/// [`read_faces_with`] with independent one-face assemblies finished on the caller's workers.
+pub fn read_faces_with_beside(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, beside: Option<&dyn Beside>) -> R<Vec<FaceRead>> {
+    let mut workers = beside;
+    loop {
+        // Only a lost worker requests a replay. Drop the whole attempt, including its reader and
+        // completed records, before starting again in file order without workers.
+        if let Some(faces) = read_faces_once(ex, item, context, trims, workers.take(), FACE_BATCH_BYTES)? {
+            return Ok(faces);
+        }
+        if solidcore_ops::cancel::is_cancelled() {
+            return Err("STEP import cancelled".into());
+        }
+    }
+}
+
+// Limit queued geometry in addition to the face count. The face being read can itself exceed this.
+const FACE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Storage already held by a prepared STEP face, before the assembly makes its pcurves and edge forms.
+fn prepared_face_bytes(asm: &Assembly<'_>) -> usize {
+    fn list<T>(v: &Vec<T>) -> usize {
+        v.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
+    fn net<T>(rows: &Vec<Vec<T>>) -> usize {
+        rows.iter().fold(list(rows), |n, row| n.saturating_add(list(row)))
+    }
+    fn curve(c: &BCurve) -> usize {
+        match c {
+            BCurve::Polyline { points } => list(points),
+            BCurve::Spline { knots, points } => list(knots).saturating_add(list(points)),
+            BCurve::RationalSpline { knots, homogeneous } => list(knots).saturating_add(list(homogeneous)),
+            _ => 0,
+        }
+    }
+    fn surface(s: &BSurface) -> usize {
+        match s {
+            BSurface::Spline { u_knots, v_knots, points } => net(points).saturating_add(list(u_knots)).saturating_add(list(v_knots)),
+            BSurface::RationalSpline { u_knots, v_knots, homogeneous } => {
+                net(homogeneous).saturating_add(list(u_knots)).saturating_add(list(v_knots))
+            }
+            BSurface::PlacedRevolution { profile, .. } => curve(profile),
+            _ => 0,
+        }
+    }
+    let mut bytes = list(&asm.edges).saturating_add(list(&asm.vertices));
+    for face in &asm.faces {
+        bytes = bytes.saturating_add(surface(&face.surface));
+        if let Some((other, _)) = face.one_way.as_deref() {
+            bytes = bytes.saturating_add(surface(other));
+        }
+    }
+    asm.edges.iter().fold(bytes, |n, edge| n.saturating_add(curve(&edge.curve)))
+}
+
+/// `None` only when a guarded worker panicked after taking its assembly.
+fn read_faces_once(
+    ex: &Exchange,
+    item: u64,
+    context: units::Context,
+    trims: &dyn Trims,
+    beside: Option<&dyn Beside>,
+    batch_bytes: usize,
+) -> R<Option<Vec<FaceRead>>> {
+    use std::sync::Mutex;
+
     let (shells, _) = item_shells(ex, item)?;
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
@@ -1095,25 +1167,105 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let edge_partners = EdgePartners::new();
     let arcs = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners).item_chord_arcs(&shells);
     let arcs = std::sync::Arc::new(arcs);
+    let mut curveless_edge_faces = None;
+    let token = solidcore_ops::cancel::current();
+    let counted = token.as_ref().is_some_and(|t| t.counts_polls());
+    let cancelled = || token.as_ref().is_some_and(|t| t.is_explicitly_cancelled());
+    // Keep the reader's cache, depth checks and budget in file order. Only the assembly leaves the builder.
+    let mut prepare = |f, flip| {
+        let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
+        b.chords = std::sync::Arc::clone(&arcs);
+        b.curveless_edge_faces = curveless_edge_faces.take();
+        let made = b.face(f, 0);
+        let carried = (b.asm.carried.clone(), b.asm.chords_rounded.clone());
+        curveless_edge_faces = b.curveless_edge_faces.take();
+        let ready = made.and_then(|(face, forward)| {
+            b.join_vertices()?;
+            b.asm.source_bytes = ex.source_bytes as u64;
+            Ok((b.asm, (face, forward != flip)))
+        });
+        (carried, ready)
+    };
+    let record = |f, read: R<Solid>, (carried, chords)| {
+        let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
+        match read {
+            Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
+            Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
+        }
+    };
+    let mut jobs = Vec::new();
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
-        for f in faces {
-            if out.len() >= MAX_FACES {
-                return Err(format!("more than {MAX_FACES} faces"));
+        let mut faces = faces.into_iter();
+        while !faces.as_slice().is_empty() {
+            let together = beside.filter(|_| !counted && faces.len() >= 8);
+            let mut left = batch_bytes;
+            let mut single = None;
+            for f in faces.by_ref().take(64) {
+                if out.len() + jobs.len() >= MAX_FACES {
+                    return Err(format!("more than {MAX_FACES} faces"));
+                }
+                if cancelled() {
+                    return Err("STEP import cancelled".into());
+                }
+                let (carried, ready) = prepare(f, flip);
+                let bytes = match (&ready, together) {
+                    (Ok((asm, _)), Some(_)) => prepared_face_bytes(asm),
+                    _ => 0,
+                };
+                let finish = move || ready.and_then(|(asm, face)| asm.finish_as_closed(item, String::new(), vec![vec![face]], Kind::Model));
+                if together.is_none() {
+                    out.push(record(f, finish(), carried));
+                } else if let Some(rest) = left.checked_sub(bytes) {
+                    left = rest;
+                    jobs.push((f, carried, Mutex::new((Some(finish), None))));
+                } else {
+                    // Finish this face here after the earlier ones. Never read it into the builder twice.
+                    single = Some((f, carried, finish));
+                    break;
+                }
             }
-            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
-            b.chords = std::sync::Arc::clone(&arcs);
-            let made = b.face(f, 0);
-            let (carried, chords) = (b.asm.carried.clone(), b.asm.chords_rounded.clone());
-            let read = made.and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
-            let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
-            out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
-                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
-            });
+            if let Some(beside) = together.filter(|_| jobs.len() > 1) {
+                let (fuel, certify) = (solidcore_ops::fuel::current(), solidcore_ops::session::certifies());
+                beside.each(jobs.len(), &|i| {
+                    if !cancelled()
+                        && let Some((_, _, job)) = jobs.get(i)
+                        && let Ok(mut job) = job.lock()
+                        && let Some(finish) = job.0.take()
+                    {
+                        job.1 = Some(solidcore_ops::session::certifying(certify, || {
+                            solidcore_ops::fuel::within(fuel, || match &token {
+                                Some(token) => solidcore_ops::cancel::within(token, finish),
+                                None => finish(),
+                            })
+                        }));
+                    }
+                });
+            }
+            for (f, carried, job) in jobs.drain(..) {
+                if cancelled() {
+                    return Err("STEP import cancelled".into());
+                }
+                // A skipped job still owns its assembly.
+                let read = match job.into_inner() {
+                    Ok((_, Some(read))) => read,
+                    Ok((Some(finish), _)) => finish(),
+                    _ => return Ok(None),
+                };
+                out.push(record(f, read, carried));
+            }
+            if let Some((f, carried, finish)) = single {
+                if cancelled() {
+                    return Err("STEP import cancelled".into());
+                }
+                out.push(record(f, finish(), carried));
+            }
         }
     }
-    Ok(out)
+    if cancelled() {
+        return Err("STEP import cancelled".into());
+    }
+    Ok(Some(out))
 }
 
 /// A surface model's shells the file calls closed and the others, in its order.
@@ -1219,11 +1371,11 @@ fn shell_faces(ex: &Exchange, id: u64) -> R<(Vec<u64>, bool)> {
 
 /// The STEP side of reading a solid: the file, and which of its entities are already read into
 /// the [`Assembly`] that makes the record.
-struct Builder<'b, 'a> {
+struct Builder<'b, 'a, 't> {
     ex: &'a Exchange,
     reader: &'b mut Reader<'a>,
     budget: &'b mut usize,
-    asm: Assembly<'b>,
+    asm: Assembly<'t>,
     vertex_ids: HashMap<u64, u32>,
     /// STEP edge → schema edge, and whether the schema edge runs with the STEP edge.
     edge_ids: HashMap<u64, (u32, bool)>,
@@ -1256,13 +1408,13 @@ struct Builder<'b, 'a> {
     chords: std::sync::Arc<HashMap<u64, chords::ChordArc>>,
 }
 
-impl<'b, 'a> Builder<'b, 'a> {
+impl<'b, 'a, 't> Builder<'b, 'a, 't> {
     fn new(
         ex: &'a Exchange,
         reader: &'b mut Reader<'a>,
         tol: f64,
         budget: &'b mut usize,
-        trims: Option<&'b dyn Trims>,
+        trims: Option<&'t dyn Trims>,
         edge_partners: &'b EdgePartners,
     ) -> Self {
         Builder {
@@ -1861,14 +2013,6 @@ impl<'b, 'a> Builder<'b, 'a> {
             return self.asm.finish_exterior_facets(item, name, facets);
         }
         self.asm.finish(item, name, shells, kind)
-    }
-
-    /// [`Self::finish`] for one face read on its own: refused where its spline surface, closed as
-    /// far as it meets itself, is ([`Assembly::finish`]).
-    fn finish_alone(mut self, item: u64, face: (u32, bool)) -> R<Solid> {
-        self.join_vertices()?;
-        self.asm.source_bytes = self.ex.source_bytes as u64;
-        self.asm.finish_as_closed(item, String::new(), vec![vec![face]], Kind::Model)
     }
 
     /// A use's start and end vertices, each its joined set's root ([`Builder::meet`]).

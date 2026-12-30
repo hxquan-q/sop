@@ -586,21 +586,17 @@ impl Lexer<'_> {
     }
     fn number(&mut self) -> Result<Param, Error> {
         let st = self.i;
+        let mut real = false;
         while let Some(c) = self.peek() {
-            if c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'E' | b'e') {
-                self.i += 1;
-            } else {
-                break;
+            match c {
+                b'0'..=b'9' | b'+' | b'-' => {}
+                b'.' | b'E' | b'e' => real = true,
+                _ => break,
             }
+            self.i += 1;
         }
         let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
-        // Part 21 numbers start with a digit after the sign; a lone `.` or `+.` (or `-.E3`)
-        // would otherwise become 0.0 through the `1.` fix-up below.
-        let mantissa = t.split(['E', 'e']).next().unwrap_or("");
-        if !mantissa.bytes().any(|c| c.is_ascii_digit()) {
-            return self.fail(&format!("bad number `{t}`"));
-        }
-        if !t.contains(['.', 'E', 'e']) {
+        if !real {
             return match t.parse::<i64>() {
                 Ok(i) => Ok(Param::Int(i)),
                 // An integer is a count or an index: one beyond i64 is refused, not rounded
@@ -616,14 +612,7 @@ impl Lexer<'_> {
                 Err(_) => self.fail(&format!("bad number `{t}`")),
             };
         }
-        // STEP allows `1.` and `1.E-3`.
-        let fixed = t.replace(".E", ".0E").replace(".e", ".0e");
-        let fixed = if fixed.ends_with('.') {
-            format!("{fixed}0")
-        } else {
-            fixed
-        };
-        match fixed.parse::<f64>() {
+        match t.parse::<f64>() {
             Ok(x) => Ok(Param::Real(x)),
             Err(_) => self.fail(&format!("bad number `{t}`")),
         }
@@ -1513,6 +1502,26 @@ ENDSEC;END-ISO-10303-21;",
     /// A DATA section holding `data`, with no header.
     fn data(data: &str) -> String {
         format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;")
+    }
+
+    #[test]
+    fn parses_number_boundaries() {
+        let text =
+            data("#1=A(-9223372036854775808,+9223372036854775807,1.,1.E-3,-2.e+2,+1.25,.5,-.5);");
+        let ex = parse(&text).unwrap();
+        assert_eq!(
+            ex.get(1).unwrap().params(),
+            &[
+                Param::Int(i64::MIN),
+                Param::Int(i64::MAX),
+                Param::Real(1.0),
+                Param::Real(1e-3),
+                Param::Real(-200.0),
+                Param::Real(1.25),
+                Param::Real(0.5),
+                Param::Real(-0.5),
+            ]
+        );
     }
 
     fn recovering(text: &str) -> Result<(Exchange, Recovery), Error> {

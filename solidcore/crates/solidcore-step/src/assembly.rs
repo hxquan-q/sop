@@ -27,6 +27,7 @@
 use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::sync::OnceLock;
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::curve_gap::GapFace;
@@ -586,6 +587,8 @@ pub struct Assembly<'t> {
     /// the edge is split ([`Assembly::split_long_wound_edges`]).
     whole_wound_points: usize,
 }
+
+type RoundExtent = OnceLock<R<Option<[[f64; 2]; 2]>>>;
 
 impl<'t> Assembly<'t> {
     /// An empty assembly at tolerance `tolerance` (mm): the record's, and every vertex's and
@@ -1716,7 +1719,8 @@ impl<'t> Assembly<'t> {
         if seams > 0 {
             notes.push(format!("{seams} seam edges added to faces that wind around their surface"));
         }
-        let long = self.split_long_wound_edges()?;
+        let mut extents = self.round_extents();
+        let long = self.split_long_wound_edges(&mut extents)?;
         if long > 0 {
             notes.push(format!("{long} edges of faces that wind round their axis split so each one's pcurve fits in a spline"));
         }
@@ -1772,7 +1776,7 @@ impl<'t> Assembly<'t> {
         }
         // Round faces whose forms would run past one turn start on a quarter line of their
         // frames, before their edges are labelled on them.
-        self.turn_frames()?;
+        self.turn_frames(extents)?;
         // Each edge's label and NURBS form: a circle about a revolved face's axis labelled on that
         // face's frame, so its form lies on the face's quarter grid.
         // A circle round a torus face's tube is labelled from its tube start likewise.
@@ -2835,6 +2839,24 @@ impl<'t> Assembly<'t> {
         self.loops_extent(fi, None)
     }
 
+    /// Splitting wound edges and choosing quarter frames ask for the same boundary.
+    /// Keep even a failed projection until a split changes that face.
+    fn round_extents(&self) -> Vec<RoundExtent> {
+        let extents: Vec<RoundExtent> = self.faces.iter().map(|_| OnceLock::new()).collect();
+        if let Some(beside) = self.beside.filter(|_| self.faces.len() > 1) {
+            let token = solidcore_ops::cancel::current();
+            beside.each(self.faces.len(), &|i| {
+                if !token.as_ref().is_some_and(solidcore_ops::cancel::CancelToken::is_cancelled)
+                    && let (Some(face), Some(slot)) = (self.faces.get(i), extents.get(i))
+                    && crate::kernel::form::frame_of(&face.surface).is_some()
+                {
+                    let _ = slot.get_or_init(|| self.face_extent(i));
+                }
+            });
+        }
+        extents
+    }
+
     /// [`Self::face_extent`] over the face's loop `only` alone where given: each loop is followed
     /// from its own first point, so a loop's box is wider than a turn only where the loop itself
     /// goes round its axis more than once (a thread's helix and back).
@@ -3397,7 +3419,7 @@ impl<'t> Assembly<'t> {
     /// spread evenly along it, so each part's pcurve fits with room to spare. The parts share
     /// their new vertices with every face the edge bounds. Returns how many edges were split. A
     /// pcurve that cannot be made is left for the face's own pcurves to refuse.
-    fn split_long_wound_edges(&mut self) -> R<usize> {
+    fn split_long_wound_edges(&mut self, extents: &mut [RoundExtent]) -> R<usize> {
         let mut split = 0;
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
@@ -3410,7 +3432,8 @@ impl<'t> Assembly<'t> {
                 face.loops.iter().filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }).flatten().map(|u| u.0).collect();
             edges.sort_unstable();
             edges.dedup();
-            if !matches!(self.face_extent(fi), Ok(Some(e)) if crate::kernel::form::winds(e)) {
+            let extent = extents.get(fi).ok_or("face reference")?.get_or_init(|| self.face_extent(fi));
+            if !matches!(extent, Ok(Some(e)) if crate::kernel::form::winds(*e)) {
                 continue;
             }
             for e in edges {
@@ -3436,6 +3459,15 @@ impl<'t> Assembly<'t> {
                     .filter_map(|j| pieces.checked_mul(j).and_then(|n| n.checked_div(parts)).and_then(|i| ends.get(i)).copied())
                     .filter(|t| lo < *t && *t < hi)
                     .collect();
+                if cuts.is_empty() {
+                    continue;
+                }
+                // A shared edge is split on each of its incident faces.
+                for (face, slot) in self.faces.iter().zip(extents.iter_mut()) {
+                    if face.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == e))) {
+                        slot.take();
+                    }
+                }
                 for t in cuts {
                     self.split_edge(e, t)?;
                     split += 1;
