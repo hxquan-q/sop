@@ -13,7 +13,7 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
+use solidcraft_engine::doc::{progress, tolerance::DIAMETER_SIGN};
 use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
@@ -26,7 +26,7 @@ const MAX_SUMMED: usize = 200;
 pub struct QuickMeasure {
     /// The selection and design the measurement is for.
     key: Option<Key>,
-    job: Option<std::sync::mpsc::Receiver<Option<Value>>>,
+    job: Option<Job>,
     result: Option<Value>,
     /// The X, Y and Z distances are open (a click on the readout of a distance opens them).
     details: bool,
@@ -40,6 +40,9 @@ struct Key {
     document_id: String,
     doc: usize,
     model_revision: u64,
+    /// Whole parts are a viewer-only selection. An exploded pose can change
+    /// without a new evaluation of the design.
+    viewer_pose: Option<u64>,
     /// The section and where it cuts the parts, for a selection that holds a cut face.
     cuts: Option<crate::cut_face::CutBy>,
 }
@@ -57,6 +60,22 @@ impl QuickMeasure {
             }
         }
         rows
+    }
+
+    /// An overlay can read this before the next poll, immediately after a click.
+    pub(crate) fn current_lines(&self, app: &SolveApp) -> Option<Vec<(String, String)>> {
+        let key = self.key.as_ref()?;
+        if !wanted(app)
+            || key.selection != app.session.selection
+            || key.document_id != app.session.document_id
+            || key.doc != std::sync::Arc::as_ptr(&app.session.doc) as usize
+            || key.model_revision != app.session.model_revision()
+            || key.viewer_pose.is_some_and(|rev| rev != app.session.revision)
+        {
+            return None;
+        }
+        let rows = self.lines(app);
+        (!rows.is_empty()).then_some(rows)
     }
 
     /// The measurement whose X, Y and Z distances are open, for the view to draw them.
@@ -107,14 +126,18 @@ fn measurable(sel: &Sel) -> bool {
 
 /// Each frame: start measuring a selection that changed, take a measurement that is in.
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
-    let selection: Vec<Sel> = app.session.selection.iter().filter(|s| measurable(s)).cloned().collect();
-    if !wanted(app) || selection.is_empty() || selection.len() != app.session.selection.len() {
+    let selection = &app.session.selection;
+    let whole = app.viewer.is_some()
+        && (1..=2).contains(&selection.len())
+        && selection.iter().all(|s| matches!(s, Sel::Body { .. } | Sel::Occurrence { .. }));
+    if !wanted(app) || selection.is_empty() || (!whole && !selection.iter().all(measurable)) || (whole && app.session.drag_preview.is_some()) {
         app.quick_measure = QuickMeasure::default();
         return;
     }
     let key = Key {
-        cuts: crate::cut_face::cut_by(&app.session, &selection),
-        selection,
+        cuts: crate::cut_face::cut_by(&app.session, selection),
+        selection: selection.clone(),
+        viewer_pose: whole.then_some(app.session.revision),
         document_id: app.session.document_id.clone(),
         doc: std::sync::Arc::as_ptr(&app.session.doc) as usize,
         model_revision: app.session.model_revision(),
@@ -127,38 +150,156 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         app.quick_measure = QuickMeasure { job, key: found.then_some(key), ..QuickMeasure::default() };
     }
     if let Some(job) = &app.quick_measure.job {
-        match job.try_recv() {
-            Ok(result) => {
-                app.quick_measure.result = result;
-                app.quick_measure.job = None;
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                return;
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(30)),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => app.quick_measure.job = None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) if whole => Err("快测任务意外停止".into()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
+        };
+        app.quick_measure.job = None;
+        match result {
+            Ok(value) => app.quick_measure.result = value,
+            Err(error) => app.set_status(format!("快测失败，{error}"), true),
+        }
+    }
+}
+
+struct Job {
+    result: std::sync::mpsc::Receiver<Result<Option<Value>, String>>,
+    stop: Option<std::sync::Arc<progress::Progress>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.cancel();
         }
     }
 }
 
 /// Measure the selection of `key` on a copy of the session, off the window thread.
-fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
+fn start(app: &mut SolveApp, key: &Key) -> Option<Job> {
     let mut session = app.session.scratch();
     // A cut face is measured where the section on show cuts, on the parts where they show.
     if key.cuts.is_some() {
         session.cut_as(&app.session);
-        session.pending_poses.clone_from(&app.session.pending_poses);
         session.drag_preview.clone_from(&app.session.drag_preview);
     }
+    if key.viewer_pose.is_some() || key.cuts.is_some() {
+        session.pending_poses.clone_from(&app.session.pending_poses);
+    }
     let selection = key.selection.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = key.viewer_pose.map(|_| std::sync::Arc::new(progress::Progress::default()));
+    let watching = stop.clone();
+    let (tx, result) = std::sync::mpsc::channel();
     let measure = move || {
-        let _ = tx.send(measure(&session, &selection));
+        let readout = if let Some(watching) = watching {
+            progress::watch(watching, || viewer_measure(&session, &selection)).map(Some)
+        } else {
+            Ok(measure(&session, &selection))
+        };
+        let _ = tx.send(readout);
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new().name("quick measure".into()).spawn(measure).ok()?;
+        if let Err(e) = std::thread::Builder::new().name("quick measure".into()).spawn(measure) {
+            stop.as_ref()?;
+            app.set_status(format!("快测无法启动，{e}"), true);
+            return None;
+        }
     }
     #[cfg(target_arch = "wasm32")]
     measure();
-    Some(rx)
+    Some(Job { result, stop })
+}
+
+/// A part can have several bodies. Keep their world-space extents together, but
+/// ask the engine for the actual gap; a box gap alone is only a lower bound.
+fn viewer_measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Result<Value, String> {
+    use solidcraft_engine::geom::{Aabb3, Vec3Geom as _};
+    let world = session.world_state().map_err(|e| e.to_string())?;
+    let bodies = world.bodies_by_name();
+    let part = |sel: &Sel| -> Result<_, String> {
+        let names = match sel {
+            Sel::Body { name } => vec![name.clone()],
+            Sel::Occurrence { path } => session.occurrence_bodies(path, true).map_err(|e| e.to_string())?,
+            _ => return Err("请选择零件".into()),
+        };
+        let mut bounds = Aabb3::EMPTY;
+        let mut solids = Vec::with_capacity(names.len());
+        for name in names {
+            if progress::cancelled() {
+                return Err("快测已取消".into());
+            }
+            let body = bodies.get(name.as_str()).ok_or_else(|| format!("找不到实体 {name}"))?;
+            let bb = body.body.exact_bounds().map_err(|e| format!("{name}，{e}"))?;
+            if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+                return Err(format!("无法确定 {name} 的外形尺寸"));
+            }
+            bounds = bounds.union(&bb);
+            solids.push((Sel::Body { name }, bb));
+        }
+        if solids.is_empty() {
+            return Err("选中的零件没有可测量的实体".into());
+        }
+        Ok((bounds, solids))
+    };
+    let (a, left) = part(selection.first().ok_or("请选择零件")?)?;
+    let Some(second) = selection.get(1) else {
+        let dims: [f64; 3] = a.size().into();
+        return Ok(json!({"viewer_size_mm":dims}));
+    };
+    let (b, right) = part(second)?;
+    let mut best = f64::INFINITY;
+    let mut result = None;
+    let mut approximate = false;
+    for (from, bb) in &left {
+        for (to, other) in &right {
+            if progress::cancelled() {
+                return Err("快测已取消".into());
+            }
+            if bb.distance_to_box(other) >= best {
+                continue;
+            }
+            let pair = session.measure_items(&[from.clone(), to.clone()]);
+            let distance = pair["distance_mm"].as_f64().ok_or_else(|| pair["error"].as_str().unwrap_or("无法测量零件间距").to_owned())?;
+            approximate |= pair["closest_exact"].as_bool() == Some(false);
+            if distance < best {
+                best = distance;
+                result = Some(pair);
+            }
+        }
+    }
+    let mut answer = result.ok_or("无法测量零件间距")?;
+    if approximate {
+        answer["closest_exact"] = json!(false);
+    }
+    answer["center_distance"] = json!(a.center().dist(b.center()));
+    Ok(answer)
+}
+
+#[cfg(all(test, feature = "solidcore"))]
+#[test]
+fn viewer_quick_measure_uses_real_surfaces_inside_overlapping_part_boxes() {
+    let mut session = solidcraft_engine_app::session();
+    session.execute("component.create", &json!({"name":"Pair"})).unwrap();
+    let path = vec![session.doc.occurrences[0].id];
+    for x in [0, 24] {
+        session.execute("solid.box", &json!({"length":4,"width":4,"height":2,"operation":"new","corner":[x,0,0]})).unwrap();
+    }
+    session.execute("component.activate.parent", &json!({})).unwrap();
+    session.execute("solid.box", &json!({"length":2,"width":4,"height":2,"corner":[12,0,0],"operation":"new","body_name":"Middle"})).unwrap();
+    let part = Sel::Occurrence { path };
+    let body = Sel::Body { name: "Middle".into() };
+    let size = |sel| viewer_measure(&session, std::slice::from_ref(sel)).unwrap()["viewer_size_mm"].clone();
+    assert_eq!(size(&part), json!([28., 4., 2.]));
+    assert_eq!(size(&body), json!([2., 4., 2.]));
+    let measured = viewer_measure(&session, &[part, body]).unwrap();
+    assert!((measured["distance_mm"].as_f64().unwrap() - 8.).abs() < 1e-6, "{measured}");
+    assert!(viewer_measure(&session, &[Sel::Body { name: "Missing".into() }]).is_err());
 }
 
 /// One or two items as the Measure tool measures them; more, their count and total length (edges
@@ -344,6 +485,9 @@ pub(crate) fn approximate_note(r: &Value) -> Option<String> {
 
 /// The readout's rows for a measurement.
 fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
+    if let Some(size) = triple(&r["viewer_size_mm"]) {
+        return ["X", "Y", "Z"].into_iter().zip(size).map(|(axis, mm)| (axis.to_owned(), crate::prefs::show_mm(app, mm, 1))).collect();
+    }
     let split = |line: String| match line.split_once("  ") {
         Some((label, value)) => (label.to_string(), value.to_string()),
         None => (String::new(), line),

@@ -2479,6 +2479,17 @@ fn selection_orbits(app: &SolveApp) -> bool {
     app.preferences.navigation.orbit_around_selection && (!app.session.selection.is_empty() || kept_selection_pivot(app).is_some())
 }
 
+/// A selection can move without changing identity during a viewer preview.
+pub(crate) fn viewer_placement_changed(app: &mut SolveApp) {
+    app.viewport.kept_selection_pivot = None;
+    app.viewport.orbit_pivot = None;
+    app.viewport.orbit_pivot_at = None;
+    app.viewport.spin_pivot = None;
+    app.viewport.spin_pivot_at = None;
+    app.viewport.device_pivot = None;
+    set_centred_pivot(app, None);
+}
+
 /// The middle of the box around what is selected now, where the view shows it. None when nothing
 /// is selected or the selection has no place in the view (a parameter, a hidden body).
 fn live_selection_pivot(app: &SolveApp) -> Option<Vec3> {

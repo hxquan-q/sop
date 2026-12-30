@@ -5,10 +5,88 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use egui::{Painter, Pos2, Rect, Ui};
+use solidcraft_engine::{
+    Sel, Session,
+    doc::{Document, Mat, ModelState, world_body_paths},
+};
 
 use crate::{SolveApp, ui_kit::Item};
+
+/// Display feedback for the host. Clicks always use the exact selection ray.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewerHover {
+    pub occurrence_path: Option<Vec<u64>>,
+    pub body_name: Option<String>,
+    pub display_name: String,
+    pub screen_pos: Pos2,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewerInteraction {
+    pub(crate) hover: Option<ViewerHover>,
+    pub(crate) hover_sample: Option<(Pos2, f64)>,
+    pub(crate) double_click: Option<Sel>,
+    // Whole-part selection stays intact while the exact face answers Look At.
+    pub(crate) picked_face: Option<(Sel, Sel)>,
+    slider_down: bool,
+    explosion: Option<Explosion>,
+}
+
+struct Explosion {
+    doc: Arc<Document>,
+    model: Arc<ModelState>,
+    // An explicit explode.show may have replaced this preview since the last frame.
+    shown: BTreeMap<u64, Mat>,
+    layout: solidcraft_engine::AutomaticExplode,
+    paths: HashMap<String, Vec<u64>>,
+    factor: f64,
+    // A drag can be interrupted by another display change. Its last committed
+    // factor still describes the pending positions until the slider is released.
+    dragging: Option<f64>,
+    previous_view: Option<u64>,
+}
+
+impl Explosion {
+    fn prepare(session: &Session) -> Result<Self, String> {
+        let layout = session.prepare_automatic_explode().map_err(|e| plain(&e.to_string()))?;
+        let model = session.model.state();
+        let world = session.world_state().map_err(|e| plain(&e.to_string()))?;
+        let paths = world_body_paths(&session.doc, &model);
+        if paths.len() != world.bodies.len() {
+            return Err("模型与装配位置不一致".into());
+        }
+        let paths = world.bodies.iter().zip(paths).filter(|(_, path)| !path.is_empty()).map(|(b, path)| (b.name.clone(), path)).collect();
+        Ok(Self { doc: session.doc.clone(), model, layout, paths, factor: 0., dragging: None, previous_view: None, shown: BTreeMap::new() })
+    }
+
+    fn matches(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.doc, &session.doc) && Arc::ptr_eq(&self.model, &session.model.state())
+    }
+
+    fn owns(&self, session: &Session) -> bool {
+        self.matches(session) && self.shown == session.exploded && (self.shown.is_empty() || session.exploded_view.is_none())
+    }
+
+    // As in explode.show, preserve all pending moves that are not the display's.
+    fn display(&mut self, session: &mut Session, moves: BTreeMap<u64, Mat>) {
+        let mut pending = session.uncaptured_moves().into_owned();
+        pending.extend(&moves);
+        session.pending_moves = pending;
+        // explode.show distinguishes named views that happen to place the
+        // parts identically. Keep the last named view across this transient one.
+        if moves.is_empty() {
+            session.exploded_view = self.previous_view.take();
+        } else if self.shown.is_empty() {
+            self.previous_view = session.exploded_view.take();
+        }
+        self.shown.clone_from(&moves);
+        session.exploded = moves;
+        session.revision = session.revision.wrapping_add(1);
+    }
+}
 
 /// Visible assembly occurrences collected by a viewer marquee drag.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +173,7 @@ impl SolveApp {
         }
         self.home.open = false;
         self.viewer_colours = Colours::default();
+        self.viewport.viewer_interaction = Default::default();
         self.viewer_menu = None;
         self.quick_measure = Default::default();
         self.viewport.boxsel = None;
@@ -128,6 +207,212 @@ impl SolveApp {
         self.viewport.viewer_upload_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
+    /// Last display hit; absent over another control or while navigating.
+    pub fn viewer_hovered_part(&self) -> Option<&ViewerHover> {
+        if self.viewer.is_none() || self.home.open || self.viewer_menu.is_some() || self.is_clean() {
+            return None;
+        }
+        self.viewport.viewer_interaction.hover.as_ref()
+    }
+
+    /// Take the exact primary double-click once the pick worker has finished.
+    pub fn take_viewer_double_click(&mut self) -> Option<solidcraft_engine::Sel> {
+        self.viewport.viewer_interaction.double_click.take()
+    }
+
+    /// The same formatted and localized rows as the Quick Measure readout.
+    pub fn viewer_quick_measure_summary(&self) -> Option<String> {
+        self.viewer.as_ref()?;
+        self.quick_measure
+            .current_lines(self)
+            .map(|rows| rows.into_iter().map(|(key, value)| format!("{key} {value}")).collect::<Vec<_>>().join(" · "))
+    }
+
+    /// Use the last exact face pick when the viewer kept the whole part selected.
+    pub fn viewer_normal_to_selection(&mut self) -> bool {
+        if self.viewer.is_none() || self.session.selection.is_empty() {
+            return false;
+        }
+        let face = self
+            .viewport
+            .viewer_interaction
+            .picked_face
+            .as_ref()
+            .and_then(|(part, face)| (self.session.selection.as_slice() == std::slice::from_ref(part)).then(|| face.clone()));
+        let original = face.map(|face| std::mem::replace(&mut self.session.selection, vec![face]));
+        let turned = self.run("view.normal_to", serde_json::json!({"camera":self.cam})).is_ok();
+        if let Some(original) = original {
+            self.session.selection = original;
+        }
+        if turned {
+            self.show_normal_view(crate::viewport::selection_bounds(self));
+        }
+        turned
+    }
+
+    /// Fraction of the automatic assembly separation currently on display.
+    pub fn viewer_explode_factor(&self) -> f64 {
+        let Some(shown) = &self.viewport.viewer_interaction.explosion else { return 0. };
+        if self.viewer.is_none() || !shown.owns(&self.session) {
+            return 0.;
+        }
+        shown.dragging.filter(|_| crate::viewport::joint_motions::playing_preview(self)).unwrap_or(shown.factor)
+    }
+
+    /// Both the host and the motion renderer can end a display between
+    /// slider events. Only the renderer knows whether its base still applies.
+    fn follow_viewer_explosion(&mut self) {
+        let Some(preview) = self.viewport.viewer_interaction.explosion.as_ref() else { return };
+        let interrupted = preview.dragging.is_some() && !crate::viewport::joint_motions::playing_preview(self);
+        let restored = !preview.shown.is_empty() && self.session.exploded.is_empty();
+        if !interrupted && !restored {
+            return;
+        }
+        if interrupted {
+            crate::viewport::joint_motions::follow(self);
+        }
+        if let Some(preview) = &mut self.viewport.viewer_interaction.explosion {
+            preview.dragging = None;
+            if restored {
+                if preview.matches(&self.session) && self.session.exploded_view.is_none() {
+                    self.session.exploded_view = preview.previous_view.take();
+                }
+                preview.shown.clear();
+                preview.factor = 0.;
+            }
+        }
+        self.viewer_placement_changed();
+    }
+
+    /// The layout comes from the engine's scratch design. No feature, saved
+    /// exploded view, or undo step is added to the open document.
+    pub fn set_viewer_explode_factor(&mut self, factor: f64) -> Result<(), String> {
+        if self.viewer.is_none() {
+            return Err("拆解预览仅用于装配查看器".into());
+        }
+        if !factor.is_finite() {
+            return Err("拆解比例无效".into());
+        }
+        self.follow_viewer_explosion();
+        let factor = factor.clamp(0., 1.);
+        if factor <= 1e-6 {
+            if let Some(preview) = self.viewport.viewer_interaction.explosion.as_mut().filter(|p| p.factor > 0. || p.dragging.is_some()) {
+                if preview.dragging.take().is_some() {
+                    self.session.drag_preview = None;
+                    self.session.play_preview = None;
+                }
+                if !preview.shown.is_empty() && preview.owns(&self.session) {
+                    preview.display(&mut self.session, BTreeMap::new());
+                }
+                preview.shown.clear();
+                preview.factor = 0.;
+                self.viewer_placement_changed();
+            }
+            return Ok(());
+        }
+        if self.is_loading_parts() {
+            return Err("零件加载中".into());
+        }
+        if self.viewer_explode_factor() == factor {
+            return Ok(());
+        }
+        let preview = &mut self.viewport.viewer_interaction.explosion;
+        let session = &mut self.session;
+        if (session.drag_preview.is_some() || session.play_preview.is_some()) && !preview.as_ref().is_some_and(|p| p.dragging.is_some()) {
+            return Err("请先结束当前移动".into());
+        }
+        if !session.exploded.is_empty() && preview.as_ref().is_none_or(|p| !p.owns(session)) {
+            return Err("请先还原现有拆解视图".into());
+        }
+        if preview.as_ref().is_none_or(|p| !p.matches(session)) {
+            *preview = Some(Explosion::prepare(session)?);
+        }
+        let preview = preview.as_mut().ok_or("拆解预览不可用")?;
+        let moves = preview.layout.placements(factor).map_err(|e| plain(&e.to_string()))?;
+        if moves.is_empty() {
+            return Err("没有可拆解的组件".into());
+        }
+        if session.uncaptured_moves().keys().any(|id| moves.contains_key(id)) {
+            return Err("所选组件已有未完成的移动".into());
+        }
+        // Let the viewport's motion slots update an existing GPU scene while
+        // the slider is held. The same DragPreview places exact bodies for queries.
+        if self.viewport.viewer_interaction.slider_down && self.viewport.gpu.is_some() {
+            if preview.dragging.is_none() {
+                let world = session.world_state().map_err(|error| plain(&error.to_string()))?;
+                session.play_preview = Some(solidcraft_engine::PlayPreview {
+                    design: session.doc.clone(),
+                    world,
+                    pending: session.pending_moves.clone(),
+                    poses: false,
+                    warm: None,
+                });
+            }
+            session.drag_preview = Some(solidcraft_engine::DragPreview { design: session.doc.clone(), moves });
+            preview.dragging = Some(factor);
+        } else {
+            preview.display(session, moves);
+            preview.factor = factor;
+        }
+        self.viewer_placement_changed();
+        Ok(())
+    }
+
+    pub(crate) fn viewer_slider_frame(&mut self, down: bool) {
+        self.follow_viewer_explosion();
+        let input = &mut self.viewport.viewer_interaction;
+        if input.picked_face.as_ref().is_some_and(|(part, _)| self.session.selection.as_slice() != std::slice::from_ref(part)) {
+            input.picked_face = None;
+        }
+        input.slider_down = down;
+        if down {
+            return;
+        }
+        let Some(preview) = input.explosion.as_mut() else { return };
+        let Some(factor) = preview.dragging.take() else { return };
+        let session = &mut self.session;
+        let start = session.play_preview.take();
+        let pose = session.drag_preview.take();
+        if let (Some(start), Some(pose)) = (start, pose)
+            && Arc::ptr_eq(&start.design, &session.doc)
+            && Arc::ptr_eq(&pose.design, &session.doc)
+            && session.pending_moves == start.pending
+            && preview.owns(session)
+        {
+            preview.display(session, pose.moves);
+            preview.factor = factor;
+        }
+        self.viewer_placement_changed();
+    }
+
+    pub(crate) fn viewer_body_path(&self, body: &str) -> Option<Vec<u64>> {
+        // The browser deliberately does not walk paths during pending moves.
+        self.viewport
+            .viewer_interaction
+            .explosion
+            .as_ref()
+            .filter(|p| p.matches(&self.session))
+            .and_then(|p| p.paths.get(body))
+            .cloned()
+            .or_else(|| crate::browser::placed_body_path(self, body))
+    }
+
+    fn viewer_placement_changed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.viewport.cancel_part_pick();
+        let input = &mut self.viewport.viewer_interaction;
+        input.hover = None;
+        input.hover_sample = None;
+        input.double_click = None;
+        input.picked_face = None;
+        self.viewport.last_pick = None;
+        self.viewport.hover = None;
+        self.viewport.viewer_box_pick = None;
+        self.viewer_menu = None;
+        self.quick_measure = Default::default();
+        crate::navigation::viewer_placement_changed(self);
+    }
+
     pub fn viewer_box_mode(&self) -> bool {
         self.viewport.viewer_box_mode
     }
@@ -135,6 +420,8 @@ impl SolveApp {
     pub fn set_viewer_box_mode(&mut self, on: bool) {
         self.viewport.viewer_box_mode = on;
         if on {
+            self.viewport.viewer_interaction.hover = None;
+            self.viewport.viewer_interaction.hover_sample = None;
             self.viewport.nav = None;
             self.viewport.primary_nav = None;
             #[cfg(not(target_arch = "wasm32"))]
@@ -159,6 +446,8 @@ impl SolveApp {
     }
 
     pub fn set_viewer_box_preview(&mut self, paths: &[Vec<u64>]) {
+        self.viewport.viewer_interaction.picked_face = None;
+        self.viewport.viewer_interaction.double_click = None;
         self.session.selection = paths.iter().map(|path| solidcraft_engine::Sel::Occurrence { path: path.clone() }).collect();
     }
 
@@ -253,6 +542,8 @@ impl SolveApp {
             self.viewport.boxsel = None;
         } else if escape && self.viewport.nav.take().is_some() {
         } else if escape && self.dialog.is_none() && !crate::ui_kit::Menu::any_open(ctx) && !self.session.selection.is_empty() {
+            self.viewport.viewer_interaction.picked_face = None;
+            self.viewport.viewer_interaction.double_click = None;
             self.session.selection.clear();
         }
     }
