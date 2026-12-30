@@ -10,7 +10,11 @@ pub(super) struct Comparison {
 }
 
 impl Viewer {
-    pub(super) fn comparison_label(&self) -> &'static str {
+    pub(crate) fn comparing(&self) -> bool {
+        self.comparison.is_some()
+    }
+
+    pub(crate) fn comparison_label(&self) -> &'static str {
         match &self.comparison {
             None => "暂存为视图 A",
             Some(pair) if pair.showing_a => "切换到视图 B",
@@ -18,7 +22,7 @@ impl Viewer {
         }
     }
 
-    pub(super) fn can_compare(&self, app: &SolveApp) -> bool {
+    pub(crate) fn can_compare(&self, app: &SolveApp) -> bool {
         self.source.is_some()
             && !app.home.open
             && !app.is_loading_parts()
@@ -52,23 +56,25 @@ impl Viewer {
         self.comparison = Some(pair);
     }
 
-    pub(crate) fn quick_actions(&self, app: &SolveApp, width: f32) -> Vec<TabButton<'static>> {
-        let mut actions = Vec::new();
-        if width >= 650.0 {
-            let loaded = self.source.as_ref().is_some_and(|source| source.bom.is_some());
-            let ready = (!self.editing() && !app.is_loading_parts() && self.picture.is_none()).then_some(()).ok_or("当前操作未结束");
-            actions.push(TabButton { id: "bom.change", label: if loaded { "更换清单" } else { "关联清单" }, ready });
+    pub(crate) fn quick_actions(&self, app: &SolveApp, compact: bool) -> Vec<TabButton<'static>> {
+        let loaded = self.source.as_ref().is_some_and(|source| source.bom.is_some());
+        let ready = (!self.editing() && !app.is_loading_parts() && !self.saving_picture()).then_some(()).ok_or("当前操作未结束");
+        let mut actions = vec![
+            TabButton { id: "bom.change", label: if loaded { "更换清单" } else { "关联清单" }, ready },
+            TabButton {
+                id: "view.compare", label: self.comparison_label(), ready: self.can_compare(app).then_some(()).ok_or("当前视图不可切换")
+            },
+        ];
+        if self.comparing() {
+            actions.push(TabButton { id: "view.end_compare", label: "结束对比", ready: Ok(()) });
         }
-        if width >= 460.0 {
-            let ready = self.can_compare(app).then_some(()).ok_or("当前视图不可暂存");
-            actions.push(TabButton { id: "view.compare", label: self.comparison_label(), ready });
-            if self.comparison.is_some() {
-                actions.push(TabButton { id: "view.end_compare", label: "结束对比", ready: Ok(()) });
-            }
+        if compact {
+            actions.push(TabButton { id: "picture", label: "保存图片", ready });
         }
-        if width >= 760.0 {
-            actions.push(TabButton { id: "dark", label: if app.ui.dark { "浅色界面" } else { "深色界面" }, ready: Ok(()) });
+        if compact || self.viewbook_open {
+            actions.push(TabButton { id: "viewbook", label: if self.viewbook_open { "收起视图册" } else { "视图册" }, ready });
         }
+        actions.push(TabButton { id: "dark", label: if app.ui.dark { "浅色界面" } else { "深色界面" }, ready: Ok(()) });
         actions
     }
 }

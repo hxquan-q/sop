@@ -13,6 +13,55 @@ mod previews;
 
 const RECENT_LIMIT: usize = 6;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Input {
+    Step,
+    Bom,
+    View,
+}
+
+impl Input {
+    pub(crate) fn of(path: &Path) -> Result<Self, &'static str> {
+        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        match extension.to_ascii_lowercase().as_str() {
+            "stp" | "step" => Ok(Self::Step),
+            "xls" | "xlsx" => Ok(Self::Bom),
+            "json" if path.file_stem().map(Path::new).and_then(Path::extension).is_some_and(|s| s.eq_ignore_ascii_case("view")) => Ok(Self::View),
+            "csv" => Err("当前物料清单仅支持 .xlsx/.xls"),
+            _ => Err("请选择 STEP 图纸、Excel 清单或 .view.json 视图"),
+        }
+    }
+}
+
+pub(crate) fn drop_highlight(app: &mut SolveApp, ui: &Ui, view: egui::Rect) {
+    let label = ui.input(|input| match input.raw.hovered_files.as_slice() {
+        [] => None,
+        [file] => Some(match file.path.as_deref().map(Input::of) {
+            Some(Ok(Input::Step)) => "松开以打开图纸",
+            Some(Ok(Input::Bom)) => "松开以关联物料清单",
+            Some(Ok(Input::View)) if app.home.open => "请先打开对应的 STEP 图纸",
+            Some(Ok(Input::View)) => "松开以载入视图",
+            Some(Err(message)) => message,
+            None => "松开以打开图纸、清单或视图",
+        }),
+        _ => Some("松开以打开图纸和物料清单"),
+    });
+    let Some(label) = label else { return };
+    let t = Tokens::get();
+    let rect = view.shrink(t.space_12);
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect(rect, t.radius_lg, t.accent.gamma_multiply(0.08), (2.0, t.accent), egui::StrokeKind::Inside);
+    let font = egui::FontId::proportional(t.font_body);
+    let text = painter.layout(label.to_owned(), font, t.text, (rect.width() - t.space_24).max(1.0));
+    let card = egui::Rect::from_center_size(rect.center(), text.size() + egui::vec2(t.space_24, t.space_16));
+    painter.rect(card, t.radius_sm, t.panel, (1.0, t.accent), egui::StrokeKind::Inside);
+    painter.galley(card.min + egui::vec2(t.space_12, t.space_8), text, t.text);
+    app.register_viewer_overlay(rect);
+}
+
 /// A STEP file, and the BOM opened with it.
 pub type Pair = (PathBuf, Option<PathBuf>);
 
@@ -45,18 +94,14 @@ fn read_prefs() -> serde_json::Map<String, serde_json::Value> {
     let Ok(bytes) = solidcraft_engine::io::vfs::read(path, 64 * 1024) else {
         return serde_json::Map::new();
     };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+    serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default()
 }
 
 fn write_pref(key: &str, value: serde_json::Value) -> std::io::Result<()> {
     let Some(file) = settings(PREFS) else { return Ok(()) };
     let mut map = read_prefs();
     map.insert(key.to_owned(), value);
-    let bytes = serde_json::to_vec(&serde_json::Value::Object(map))
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -208,7 +253,7 @@ impl Viewer {
                 id: "assembly-step".into(),
                 icon: "design".into(),
                 title: if fresh { "直接打开图纸" } else { "STEP 装配图" }.into(),
-                hint: self.step.as_deref().map_or_else(|| ".stp · .step".into(), name).into(),
+                hint: self.step.as_deref().map_or_else(|| "拖入 .stp 或 .step".into(), name).into(),
                 primary: self.step.is_none(),
                 chosen: if fresh { Action::Direct } else { Action::Step },
             },
@@ -216,7 +261,7 @@ impl Viewer {
                 id: "assembly-bom".into(),
                 icon: "sheet".into(),
                 title: if fresh { "图纸与物料清单" } else { "生产物料清单" }.into(),
-                hint: self.bom.as_deref().map_or_else(|| if fresh { "STEP + Excel".into() } else { ".xls · .xlsx".into() }, name).into(),
+                hint: self.bom.as_deref().map_or_else(|| if fresh { "STEP + .xlsx / .xls".into() } else { ".xls · .xlsx".into() }, name).into(),
                 primary: false,
                 chosen: if fresh { Action::Pair } else { Action::Bom },
             },
