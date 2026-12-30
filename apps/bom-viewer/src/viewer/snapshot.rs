@@ -138,14 +138,20 @@ impl Viewer {
         if self.editing() || self.display_error.is_some() || app.viewport.picking_part() {
             return Err("请先完成选择和标注，确认模型显示正常".into());
         }
-        if !app.session.pending_moves.is_empty() || !app.session.exploded.is_empty() {
+        let explode = if app.viewer.is_some() { app.viewer_explode_factor() } else { self.explode_factor };
+        let foreign_explode = (!app.session.pending_moves.is_empty() || !app.session.exploded.is_empty()) && explode <= 1e-6;
+        if foreign_explode {
             return Err("请先退出爆炸视图".into());
         }
         if app.is_loading_parts() || self.viewport.contains(&0) {
             return Err("装配仍在加载".into());
         }
-        if !self.panel.extra_selected().is_empty() {
-            return Err("当前组合含清单外零件，保存视图仅支持清单内物料；请先移出清单外零件".into());
+        let mut extra_selection = Vec::new();
+        for id in self.panel.extra_selection() {
+            if id.starts_with("body:") {
+                return Err("单实体模型暂不支持清单外选件保存，请先取消选中".into());
+            }
+            extra_selection.push(source.assembly.placement(id)?);
         }
         let mut focus = Vec::new();
         for (&key, ids) in self.panel.selected() {
@@ -179,8 +185,8 @@ impl Viewer {
             rows: self.panel.save_styles(&self.rows),
             notes: self.panel.save_notes(&source.assembly)?,
             sections,
-            extra_selection: Vec::new(),
-            explode_factor: None,
+            extra_selection,
+            explode_factor: (explode > 1e-6).then_some(explode),
             label_offsets: self.panel.save_label_offsets(&source.assembly)?,
             inset_offset: self.locator.saved_offset(),
         };
@@ -209,6 +215,10 @@ impl Viewer {
         }
         let source = self.source.as_ref().ok_or("请先打开装配")?;
         let selection = resolve(view, source, &self.rows)?;
+        self.check_extras(view, &source.assembly)?;
+        if let Some(display) = &view.display {
+            validate_sections(&display.sections)?;
+        }
         let mut camera = camera_from(&view.camera, app.cam)?;
         if camera.fov > 0.0 && (camera.fov - solidcraft_ui_egui::prefs::perspective_fov(&app.preferences)).abs() > 1e-8 {
             return Err("透视视场角与当前设置不一致".into());
@@ -218,7 +228,12 @@ impl Viewer {
         panel.restore_selection(selection);
         let mut focus = Focus::default();
         let mut others = IsolateShow::Hidden;
+        let mut saved_explode = 0.0;
         if let Some(display) = &view.display {
+            if !display.extra_selection.is_empty() {
+                panel.set_extra_selection(display.extra_selection.iter().map(|p| p.id.clone()).collect());
+            }
+            saved_explode = display.explode_factor.unwrap_or(0.0);
             focus = Focus::restore(&source.assembly, display)?;
             panel.restore_styles(&self.rows, display)?;
             panel.restore_notes(&display.notes, &source.assembly, app)?;
@@ -232,6 +247,9 @@ impl Viewer {
         // Keep the current panel and visibility until all names and kernel updates succeed.
         let paths = focus.paths(&panel);
         let visibility = app.session.visibility.clone();
+        let prev_section = app.session.section_state();
+        let prev_explode_open = self.explode_open;
+        let prev_explode_factor = self.explode_factor;
         let mut previous = self.focus.clone();
         if let Err(error) = previous
             .reset(app)
@@ -245,6 +263,9 @@ impl Viewer {
             .and_then(|()| panel.try_refresh_colours(app, true).map(|_| ()))
         {
             app.session.visibility = visibility;
+            app.session.set_section_state(prev_section);
+            self.explode_open = prev_explode_open;
+            let _ = self.try_apply_explode_factor(app, prev_explode_factor);
             return Err(error);
         }
         if panel.no_placement_colours() {
@@ -254,7 +275,23 @@ impl Viewer {
             && let Err(error) = self.apply_sections(app, &display.sections)
         {
             app.session.visibility = visibility;
+            app.session.set_section_state(prev_section);
+            self.explode_open = prev_explode_open;
+            let _ = self.try_apply_explode_factor(app, prev_explode_factor);
             return Err(error);
+        }
+        if saved_explode > 1e-6 {
+            if let Err(error) = self.try_apply_explode_factor(app, saved_explode) {
+                app.session.visibility = visibility;
+                app.session.set_section_state(prev_section);
+                self.explode_open = prev_explode_open;
+                let _ = self.try_apply_explode_factor(app, prev_explode_factor);
+                return Err(error);
+            }
+            self.explode_open = true;
+        } else {
+            self.explode_open = false;
+            let _ = self.try_apply_explode_factor(app, 0.0);
         }
         self.focus = focus;
         self.panel = panel;
@@ -279,39 +316,20 @@ impl Viewer {
 
     /// Apply the saved cut planes, refusing any that would leave the model undefined.
     fn apply_sections(&self, app: &mut SolveApp, sections: &[ViewerSectionPlane]) -> Result<(), String> {
-        for plane in sections {
-            if !plane.origin.iter().chain(plane.normal.iter()).all(|value| value.is_finite()) {
-                return Err("视图中的剖切平面无效".into());
-            }
+        validate_sections(sections)?;
+        for (index, plane) in sections.iter().enumerate() {
             let length = plane.normal.iter().map(|value| value * value).sum::<f64>().sqrt();
-            if length <= 1e-9 {
-                return Err("视图中的剖切平面无效".into());
-            }
             let normal: Vec<f64> = plane.normal.iter().map(|value| value / length).collect();
-            app.run("inspect.section", serde_json::json!({ "plane": { "origin": plane.origin, "normal": normal } })).map_err(|e| e.to_string())?;
+            let mut params = serde_json::json!({ "plane": { "origin": plane.origin, "normal": normal } });
+            if index > 0 {
+                params["add"] = serde_json::json!(true);
+            }
+            app.run("inspect.section", params).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
-    /// A snapshot that also records the parts outside the list and the explode progress: rows a
-    /// window shows when it can take them. The saved fields stay empty here.
-    #[allow(dead_code)]
-    pub(super) fn snapshot_with_extras(
-        &self,
-        app: &SolveApp,
-        extras: Vec<sop_model::ViewerPlacement>,
-        explode: Option<f64>,
-    ) -> Result<ViewerSnapshot, String> {
-        let mut view = self.snapshot(app)?;
-        if let Some(display) = view.display.as_mut() {
-            display.extra_selection = extras;
-            display.explode_factor = explode.filter(|factor| (0.0..=1.0).contains(factor));
-        }
-        Ok(view)
-    }
-
     /// Check what a view saved outside the list would restore, before any window applies it.
-    #[allow(dead_code)]
     pub(super) fn check_extras(&self, view: &ViewerSnapshot, source: &crate::import::Assembly) -> Result<(), String> {
         let Some(display) = &view.display else { return Ok(()) };
         for placement in &display.extra_selection {
@@ -348,6 +366,19 @@ impl Viewer {
             Err(error) => app.set_status(error, true),
         }
     }
+}
+
+fn validate_sections(sections: &[ViewerSectionPlane]) -> Result<(), String> {
+    for plane in sections {
+        if !plane.origin.iter().chain(plane.normal.iter()).all(|value| value.is_finite()) {
+            return Err("视图中的剖切平面无效".into());
+        }
+        let length = plane.normal.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if length <= 1e-9 {
+            return Err("视图中的剖切平面无效".into());
+        }
+    }
+    Ok(())
 }
 
 fn protect_sources<'a>(path: &Path, sources: impl Iterator<Item = &'a Path>) -> Result<(), String> {

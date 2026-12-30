@@ -59,8 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!(
                 r#"1 ICON "{}"
 1 VERSIONINFO
-FILEVERSION 0,3,1,0
-PRODUCTVERSION 0,3,1,0
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
 FILETYPE 1
 BEGIN
 BLOCK "StringFileInfo"
@@ -69,8 +69,8 @@ BLOCK "040904B0"
 BEGIN
 VALUE "ProductName", "BOM Assembly Viewer"
 VALUE "FileDescription", "BOM Assembly Viewer"
-VALUE "ProductVersion", "0.3.1"
-VALUE "FileVersion", "0.3.1"
+VALUE "ProductVersion", "0.4.0"
+VALUE "FileVersion", "0.4.0"
 END
 END
 END

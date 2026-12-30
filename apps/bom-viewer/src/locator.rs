@@ -158,8 +158,8 @@ fn keep_inside(mut card: Rect, view: Rect) -> Rect {
     card
 }
 
-/// The offset that puts a released card into the nearest corner of `view`, when it is near one.
-fn snapped(card: Rect, view: Rect) -> Option<[f32; 2]> {
+/// The offset relative to `auto.min` that puts a released card into the nearest corner of `view`.
+fn snapped(card: Rect, auto: Rect, view: Rect) -> Option<[f32; 2]> {
     let area = view.shrink(Tokens::get().space_16);
     let (right, bottom) = (area.right() - card.width(), area.bottom() - card.height());
     let corners = [pos2(area.left(), area.top()), pos2(right, area.top()), pos2(area.left(), bottom), pos2(right, bottom)];
@@ -168,7 +168,7 @@ fn snapped(card: Rect, view: Rect) -> Option<[f32; 2]> {
         .map(|at| (at, (at - card.min).length()))
         .filter(|(_, distance)| *distance <= SNAP)
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(at, _)| [at.x - card.min.x, at.y - card.min.y])
+        .map(|(at, _)| [at.x - auto.min.x, at.y - auto.min.y])
 }
 
 fn render_layers(world: &doc::ModelState, mut camera: Camera, names: &BTreeSet<String>, redraw_base: bool) -> Result<Layers, String> {
@@ -233,7 +233,6 @@ impl Locator {
         self.offset = offset.filter(|offset| offset.iter().all(|value| value.is_finite()));
     }
 
-    #[allow(dead_code)]
     pub fn reset_offset(&mut self) {
         self.offset = None;
     }
@@ -342,7 +341,7 @@ impl Locator {
                 }
             }
             if response.drag_stopped() {
-                self.offset = snapped(rect, view).or(self.offset);
+                self.offset = snapped(rect, auto, view).or(self.offset);
             }
             if response.double_clicked() {
                 self.offset = None;
@@ -388,5 +387,19 @@ mod tests {
         let clear = choose_corner(corners, std::iter::once(mirrored.to_vec()), &[notice]);
         assert!(!clear.intersects(notice));
         assert!(mirrored.iter().all(|&p| !clear.contains(p)));
+    }
+
+    #[test]
+    fn releasing_near_another_corner_snaps_relative_to_auto_corner() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let margin = Tokens::get().space_16;
+        let size = vec2(180.0, 127.0);
+        let auto = Rect::from_min_size(pos2(view.right() - margin - size.x, view.bottom() - margin - size.y), size);
+        let top_left_corner = pos2(view.left() + margin, view.top() + margin);
+        let dropped = Rect::from_min_size(top_left_corner + vec2(10.0, 12.0), size);
+        let offset = snapped(dropped, auto, view).expect("should snap to top-left");
+        let landed = keep_inside(auto.translate(vec2(offset[0], offset[1])), view);
+        assert!((landed.min.x - top_left_corner.x).abs() < 1e-3);
+        assert!((landed.min.y - top_left_corner.y).abs() < 1e-3);
     }
 }

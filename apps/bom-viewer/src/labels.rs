@@ -85,7 +85,7 @@ pub(super) struct Labels {
     notes: BTreeMap<Target, String>,
     /// Where the user dragged each callout, in logical pixels from its packed place.
     offsets: BTreeMap<OffsetKey, [f32; 2]>,
-    editing_summary: Option<u32>,
+    pub(super) editing_summary: Option<u32>,
     summary_text: String,
     summary_focus: bool,
     pub(super) editor: Option<Editor>,
@@ -135,14 +135,16 @@ fn saved_offset(offset: [f32; 2]) -> [f32; 2] {
 impl Panel {
     /// Put every callout back where its packing put it. Wired to the viewer's own menu when the
     /// view book is attached; kept here so the offsets have one owner.
-    #[allow(dead_code)]
     pub fn reset_label_offsets(&mut self) {
         self.labels.offsets.clear();
     }
 
-    #[allow(dead_code)]
     pub fn has_label_offsets(&self) -> bool {
         !self.labels.offsets.is_empty()
+    }
+
+    pub fn cancel_summary_editor(&mut self) {
+        self.labels.editing_summary = None;
     }
 
     pub(crate) fn save_label_offsets(&self, source: &crate::import::Assembly) -> Result<Vec<ViewerLabelOffset>, String> {
@@ -495,11 +497,11 @@ impl Panel {
             self.labels.summary_text = self.labels.titles.get(&row).cloned().unwrap_or_default();
             self.labels.summary_focus = true;
         }
-        self.summary_editor(ui, rows);
+        self.summary_editor(app, ui, rows);
     }
 
     /// The editor a double click on a summary callout opens: that row's label text.
-    fn summary_editor(&mut self, ui: &Ui, rows: &[ViewerMaterial]) {
+    fn summary_editor(&mut self, app: &mut SolveApp, ui: &Ui, rows: &[ViewerMaterial]) {
         let Some(row) = self.labels.editing_summary else { return };
         let Some(material) = rows.iter().find(|r| r.bom_row == row) else {
             self.labels.editing_summary = None;
@@ -509,7 +511,7 @@ impl Panel {
         let at = ui.ctx().content_rect().center();
         let mut close = false;
         let frame = kit::Container::popup_frame(ui.style());
-        kit::Container::new(ui.ctx(), kit::Surface::Popup).area(Id::unique("bom-summary-editor")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+        let shown = kit::Container::new(ui.ctx(), kit::Surface::Popup).area(Id::unique("bom-summary-editor")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(18.0 * t.space_24);
                 kit::text(ui, &default_title(material), kit::Text::Inline);
@@ -535,6 +537,7 @@ impl Panel {
                 });
             });
         });
+        app.register_viewer_overlay(shown.response.rect);
         if close || ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
             self.labels.editing_summary = None;
         }

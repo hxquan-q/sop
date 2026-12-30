@@ -2,7 +2,7 @@
 //! and the review notices over the 3D view.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
@@ -19,7 +19,7 @@ use solidcraft_ui_kit::{self as kit, BackingTooltipExt as _, Container, Item, Me
 use sop_model::{BomCandidateGroup, BomMatchState, ViewerMaterial};
 
 use crate::panel::{BoxHit, Panel, Picked, ReviewAction, ViewRequest, position_roots, rows_of};
-use crate::{TITLE, art, import, ribbon, start};
+use crate::{TITLE, art, import, review, ribbon, start, viewbook};
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 
 #[cfg(feature = "bench-view")]
@@ -140,12 +140,21 @@ pub struct Viewer {
     pub opened: bool,
     query: Option<String>,
     rows: Vec<ViewerMaterial>,
+    baseline_rows: Vec<ViewerMaterial>,
+    review_store: Option<review::ReviewStore>,
+    review_error: Option<String>,
+    reviews_dir: Option<PathBuf>,
     claim: Option<Claim>,
     claimed_rows: BTreeSet<u32>,
     hidden_open: bool,
     pub(crate) explode_open: bool,
     pub(crate) explode_factor: f64,
     pub(crate) viewbook_open: bool,
+    viewbook: viewbook::ViewBook,
+    viewbook_active: Option<usize>,
+    viewbook_error: Option<String>,
+    viewbooks_dir: PathBuf,
+    batch_export: Option<viewbook::BatchExport>,
     source: Option<import::Source>,
     viewport: [u32; 2],
     comparison: Option<compare::Comparison>,
@@ -212,12 +221,21 @@ impl Viewer {
             opened: false,
             query: None,
             rows: Vec::new(),
+            baseline_rows: Vec::new(),
+            review_store: None,
+            review_error: None,
+            reviews_dir: review::default_dir(),
             claim: None,
             claimed_rows: BTreeSet::new(),
             hidden_open: false,
             explode_open: false,
             explode_factor: 0.0,
             viewbook_open: false,
+            viewbook: viewbook::ViewBook::default(),
+            viewbook_active: None,
+            viewbook_error: None,
+            viewbooks_dir: viewbook::books_dir(),
+            batch_export: None,
             source: None,
             viewport: [0; 2],
             comparison: None,
@@ -327,7 +345,7 @@ impl Viewer {
     }
 
     fn change_bom(&mut self, app: &mut SolveApp, ctx: &egui::Context, bom: Option<PathBuf>) {
-        if self.editing() || self.picture.is_some() || self.loading.is_some() {
+        if self.editing() || self.saving_picture() || self.loading.is_some() {
             app.set_status("请先完成点选、标注或存图".to_owned(), true);
             return;
         }
@@ -428,8 +446,48 @@ impl Viewer {
     }
 
     pub fn adopt(&mut self, app: &mut SolveApp, materials: import::Materials, report: Option<serde_json::Value>) {
-        self.source = Some(materials.source);
-        self.show(app, materials.rows, report.unwrap_or_default());
+        let source = materials.source;
+        let baseline = materials.rows;
+        let (loaded_store, load_err) = match self.reviews_dir.as_deref() {
+            Some(dir) => match review::ReviewStore::load_from_dir(dir, &source.assembly.sha256, source.bom_sha256.as_deref())
+                .and_then(|store| store.validate_for(&source, &baseline).map(|()| store))
+            {
+                Ok(store) => (Some(store), None),
+                Err(error) => (None, Some(error)),
+            },
+            None => (Some(review::ReviewStore::empty(&source.assembly.sha256, source.bom_sha256.as_deref())), None),
+        };
+        let display_rows = match &loaded_store {
+            Some(store) => store.projected_rows(&baseline),
+            None => review::ReviewStore::empty(&source.assembly.sha256, source.bom_sha256.as_deref()).projected_rows(&baseline),
+        };
+        let claimed: BTreeSet<u32> = loaded_store
+            .as_ref()
+            .map(|store| {
+                store
+                    .decisions()
+                    .iter()
+                    .filter_map(|(&row, decision)| matches!(decision.verdict, review::ReviewVerdict::Claimed { .. }).then_some(row))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (loaded_book, book_err) = match viewbook::ViewBook::load_from_dir(&self.viewbooks_dir, &source.assembly.sha256, source.bom_sha256.as_deref()) {
+            Ok(book) => (book, None),
+            Err(error) => (viewbook::ViewBook::default(), Some(error)),
+        };
+        self.source = Some(source);
+        self.show(app, display_rows, report.unwrap_or_default());
+        self.baseline_rows = baseline;
+        self.review_store = loaded_store;
+        self.review_error = load_err;
+        self.claimed_rows = claimed;
+        self.viewbook = loaded_book;
+        self.viewbook_error = book_err;
+        if let Some(error) = &self.review_error {
+            app.set_status(format!("历史核对记录未加载：{error}"), true);
+        } else if let Some(error) = &self.viewbook_error {
+            app.set_status(format!("视图册未加载：{error}"), true);
+        }
     }
 
     /// Take over an assembly the shell has just opened.
@@ -437,6 +495,13 @@ impl Viewer {
         if !self.opened {
             app.preferences.quick_measure = true;
         }
+        self.baseline_rows.clear();
+        self.review_store = None;
+        self.review_error = None;
+        self.viewbook = viewbook::ViewBook::default();
+        self.viewbook_active = None;
+        self.viewbook_error = None;
+        self.batch_export = None;
         self.claim = None;
         self.claimed_rows.clear();
         self.face_ray = None;
@@ -491,6 +556,10 @@ impl Viewer {
             if let Some(id) = self.editor_focus.take() {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
+            if self.viewbook.is_renaming() {
+                self.viewbook.cancel_rename();
+            }
+            self.panel.cancel_summary_editor();
             return;
         }
         let no_text_focus = self.editor_focus.is_none();
@@ -549,6 +618,16 @@ impl Viewer {
             ctx.request_repaint();
             return;
         }
+        let _ = app.take_viewer_double_click();
+        if app.viewer.is_some() {
+            let live_explode = app.viewer_explode_factor();
+            if (live_explode - self.explode_factor).abs() > 1e-6 {
+                self.explode_factor = live_explode;
+            }
+        }
+        if self.batch_export.is_some() && self.picture.is_none() && self.writing.is_none() {
+            self.advance_batch_export(app, ctx);
+        }
         if self.focus.choosing() {
             self.follow_references(app, ctx);
         } else if self.panel.counting() {
@@ -586,7 +665,7 @@ impl Viewer {
             app.show_clean(false);
             self.panel.find();
         }
-        if !app.home.open && self.picture.is_none() && !app.is_loading_parts() && !self.editing() {
+        if !app.home.open && !self.saving_picture() && !app.is_loading_parts() && !self.editing() {
             self.position_keys(app, ctx);
             if self.panel.can_undo_selection() && shortcut(ctx, Modifiers::COMMAND, Key::Z) && self.panel.undo_selection() {
                 self.box_pending = None;
@@ -644,6 +723,7 @@ impl Viewer {
             self.clear_box_pending(app);
             app.set_viewer_box_mode(false);
         } else if self.viewbook_open {
+            self.viewbook.cancel_rename();
             self.viewbook_open = false;
         } else if !self.editing()
             && self.positions.is_none()
@@ -752,6 +832,9 @@ impl Viewer {
     }
 
     pub(crate) fn normal_to_selection(&self, app: &mut SolveApp) {
+        if app.viewer_normal_to_selection() {
+            return;
+        }
         let Some(part) = picked(app) else {
             solidcraft_ui_egui::viewport::look_at_selection(app);
             return;
@@ -769,18 +852,40 @@ impl Viewer {
         app.session.selection = whole;
     }
 
-    pub(crate) fn apply_explode_factor(&mut self, app: &mut SolveApp, factor: f64) {
-        if factor.is_finite() {
-            self.explode_factor = factor.clamp(0.0, 1.0);
-            // v0.4.0 integration seam: app.set_viewer_explode_factor(self.explode_factor).
+    pub(crate) fn try_apply_explode_factor(&mut self, app: &mut SolveApp, factor: f64) -> Result<(), String> {
+        if !factor.is_finite() {
+            return Err("拆解比例无效".into());
+        }
+        let clamped = factor.clamp(0.0, 1.0);
+        if app.viewer.is_some() {
+            let result = app.set_viewer_explode_factor(clamped);
+            self.explode_factor = app.viewer_explode_factor();
+            if result.is_err() && clamped > 0.0 && self.explode_factor <= 1e-6 {
+                self.explode_open = false;
+            }
             app.viewport.cancel_part_pick();
+            result
+        } else {
+            self.explode_factor = clamped;
+            app.viewport.cancel_part_pick();
+            Ok(())
         }
     }
 
+    pub(crate) fn apply_explode_factor(&mut self, app: &mut SolveApp, factor: f64) {
+        if let Err(error) = self.try_apply_explode_factor(app, factor) {
+            app.set_status(error, true);
+        }
+    }
+
+    pub(crate) fn has_locator_offset(&self) -> bool {
+        self.locator.saved_offset().is_some()
+    }
+
     pub(crate) fn reset_annotation_positions(&mut self, app: &mut SolveApp) {
-        // v0.4.0 integration seam: self.panel.reset_label_offsets() and self.locator.reset_offset().
-        self.locator = Default::default();
-        app.set_status("定位小窗已复位", false);
+        self.panel.reset_label_offsets();
+        self.locator.reset_offset();
+        app.set_status("标注与定位小窗位置已复位", false);
     }
 
     fn begin_claim(&mut self, app: &mut SolveApp, row: u32) {
@@ -873,64 +978,200 @@ impl Viewer {
         Ok(())
     }
 
-    // v0.4.0 integration seam: wire review::ReviewStore
+    pub(crate) fn export_review_csv_to(&self, path: &Path) -> Result<review::ReviewSummary, String> {
+        if !self.panel.has_bom() {
+            return Err("请先关联物料清单".into());
+        }
+        if let Some(error) = &self.review_error {
+            return Err(format!("核对记录存在错误，请先核查：{error}"));
+        }
+        let store = self.review_store.as_ref().ok_or("当前装配尚未建立核对记录")?;
+        self.check_destination(path)?;
+        review::export_review_csv(path, &self.baseline_rows, store)?;
+        Ok(store.summary(&self.baseline_rows))
+    }
+
     pub(crate) fn review_action(&mut self, app: &mut SolveApp, action: ReviewAction) -> Result<(), String> {
         if !self.panel.has_bom() {
             return Err("请先关联物料清单".into());
         }
         let key = match action {
             ReviewAction::ConfirmRow(k) | ReviewAction::WithdrawRow(k) | ReviewAction::ClaimRow { bom_row: k, .. } => k,
-            ReviewAction::ExportCsv => return Err("当前版本尚未接入核对表导出".into()),
+            ReviewAction::ExportCsv => {
+                if let Some(error) = &self.review_error {
+                    return Err(format!("核对记录存在错误，请先核查：{error}"));
+                }
+                let stem = self
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.bom.as_deref())
+                    .and_then(Path::file_stem)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "物料清单".to_owned());
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CSV 核对表", &["csv"])
+                    .set_file_name(format!("{stem}-核对表.csv"))
+                    .save_file()
+                else {
+                    return Ok(());
+                };
+                let summary = self.export_review_csv_to(&path)?;
+                app.set_status(
+                    format!(
+                        "核对表已导出 · 已匹配 {} / 已确认 {} / 待复核 {} / 未找到 {}",
+                        summary.matched, summary.confirmed, summary.needs_review, summary.not_found
+                    ),
+                    false,
+                );
+                return Ok(());
+            }
         };
         let index = self.rows.iter().position(|r| r.bom_row == key).ok_or("找不到待核对的物料行")?;
         let row = &self.rows[index];
+        if let Some(error) = &self.review_error {
+            return Err(format!("核对记录存在错误，为防覆盖已拒绝修改：{error}"));
+        }
         let mut mapping = false;
-        let message = match action {
-            ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
-                self.rows[index].state = BomMatchState::Confirmed;
-                "已确认匹配".to_owned()
-            }
-            ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
-                if self.claimed_rows.contains(&key) {
-                    self.preview_mapping(app, key, &BTreeSet::new())?;
-                    mapping = true;
-                    self.claimed_rows.remove(&key);
-                    self.rows[index].candidates.clear();
-                    self.rows[index].state = BomMatchState::NotFound;
-                } else {
-                    self.rows[index].state = BomMatchState::NeedsReview;
+        let message = if self.source.is_some() && self.review_store.is_some() {
+            let baseline_index = self.baseline_rows.iter().position(|r| r.bom_row == key).ok_or("找不到原始物料行")?;
+            let mut next_store = self.review_store.as_ref().ok_or("核对记录不可用")?.clone();
+            let mut claimed_now = None;
+            let mut pending_mapping: Option<BTreeSet<String>> = None;
+            let message = match action {
+                ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
+                    next_store.confirm_row(&self.baseline_rows[baseline_index])?;
+                    "已确认匹配".to_owned()
                 }
-                "已退回复核".to_owned()
-            }
-            ReviewAction::ClaimRow { occurrences, .. } if row.state == BomMatchState::NotFound && !occurrences.is_empty() => {
-                let mut by_name = BTreeMap::<String, Vec<String>>::new();
-                let paths: BTreeSet<_> = position_roots(occurrences.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
-                for path in &paths {
-                    let ids = import::path_ids(path)?;
-                    let placed = app.session.occurrence_placement(&ids).map_err(|e| e.to_string())?;
-                    if path_text(&ids) != *path || app.session.occurrence_bodies_shared(&ids, true).map_err(|e| e.to_string())?.is_empty() {
-                        return Err("指定位置没有可显示的零件".into());
+                ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
+                    let was_claimed = self.claimed_rows.contains(&key);
+                    if was_claimed {
+                        pending_mapping = Some(BTreeSet::new());
                     }
-                    by_name.entry(placed.name).or_default().push(path.clone());
+                    next_store.withdraw_row(key)?;
+                    claimed_now = Some(false);
+                    "已退回复核".to_owned()
                 }
-                self.preview_mapping(app, key, &paths)?;
-                let row = &mut self.rows[index];
-                row.candidates = by_name
-                    .into_iter()
-                    .map(|(component, occurrences)| BomCandidateGroup {
-                        component,
-                        count: occurrences.len() as u32,
-                        occurrences,
-                        reason: "3D 指定零件".into(),
-                    })
+                ReviewAction::ClaimRow { occurrences, .. } if row.state == BomMatchState::NotFound && !occurrences.is_empty() => {
+                    let paths: BTreeSet<_> = position_roots(occurrences.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
+                    for path in &paths {
+                        let ids = import::path_ids(path)?;
+                        let _ = app.session.occurrence_placement(&ids).map_err(|e| e.to_string())?;
+                        if path_text(&ids) != *path || app.session.occurrence_bodies_shared(&ids, true).map_err(|e| e.to_string())?.is_empty() {
+                            return Err("指定位置没有可显示的零件".into());
+                        }
+                    }
+                    let ordered: Vec<String> = paths.iter().cloned().collect();
+                    next_store.claim_row(&self.baseline_rows[baseline_index], ordered, None)?;
+                    pending_mapping = Some(paths.clone());
+                    claimed_now = Some(true);
+                    format!("已认领 {} 件", paths.len())
+                }
+                _ => return Err("当前行的核对状态已变更".into()),
+            };
+            let source = self.source.as_ref().ok_or("请先打开装配")?;
+            next_store.validate_for(source, &self.baseline_rows)?;
+            let staged_focus = if let Some(claimed_paths) = &pending_mapping {
+                let primary = self
+                    .panel
+                    .selected()
+                    .iter()
+                    .filter(|(r, _)| **r != key)
+                    .flat_map(|(_, paths)| paths)
+                    .chain(self.panel.extra_selection())
+                    .chain(claimed_paths)
+                    .cloned()
                     .collect();
-                row.state = BomMatchState::Confirmed;
-                mapping = true;
-                self.claimed_rows.insert(key);
-                self.panel.select_all_row(row);
-                format!("已认领 {} 件", paths.len())
+                let prev_visibility = app.session.visibility.clone();
+                if let Some(draft) = &self.claim {
+                    app.session.visibility.clone_from(&draft.visibility);
+                }
+                let mut next_focus = self.focus.clone();
+                if let Err(error) = next_focus.preview_mapping(app, &primary, claimed_paths) {
+                    app.session.visibility = prev_visibility;
+                    return Err(error);
+                }
+                Some((next_focus, prev_visibility))
+            } else {
+                None
+            };
+            if let Some(dir) = self.reviews_dir.as_deref()
+                && let Err(error) = next_store.save_to_dir(dir)
+            {
+                if let Some((_, prev_visibility)) = staged_focus {
+                    app.session.visibility = prev_visibility;
+                }
+                return Err(error);
             }
-            _ => return Err("当前行的核对状态已变更".into()),
+            if let Some((next_focus, prev_visibility)) = staged_focus {
+                if let Err(error) = self.clear_display_tools(app) {
+                    app.session.visibility = prev_visibility;
+                    return Err(error);
+                }
+                if let Some(claimed_paths) = pending_mapping.as_ref() {
+                    self.focus = next_focus;
+                    self.panel.mapping_changed(key, claimed_paths);
+                    mapping = true;
+                }
+            }
+            next_store.apply_to_rows(&self.baseline_rows, &mut self.rows);
+            if let Some(claimed) = claimed_now {
+                if claimed {
+                    self.claimed_rows.insert(key);
+                    self.panel.select_all_row(&self.rows[index]);
+                } else {
+                    self.claimed_rows.remove(&key);
+                }
+            }
+            self.review_store = Some(next_store);
+            message
+        } else {
+            match action {
+                ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
+                    self.rows[index].state = BomMatchState::Confirmed;
+                    "已确认匹配".to_owned()
+                }
+                ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
+                    if self.claimed_rows.contains(&key) {
+                        self.preview_mapping(app, key, &BTreeSet::new())?;
+                        mapping = true;
+                        self.claimed_rows.remove(&key);
+                        self.rows[index].candidates.clear();
+                        self.rows[index].state = BomMatchState::NotFound;
+                    } else {
+                        self.rows[index].state = BomMatchState::NeedsReview;
+                    }
+                    "已退回复核".to_owned()
+                }
+                ReviewAction::ClaimRow { occurrences, .. } if row.state == BomMatchState::NotFound && !occurrences.is_empty() => {
+                    let mut by_name = BTreeMap::<String, Vec<String>>::new();
+                    let paths: BTreeSet<_> = position_roots(occurrences.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
+                    for path in &paths {
+                        let ids = import::path_ids(path)?;
+                        let placed = app.session.occurrence_placement(&ids).map_err(|e| e.to_string())?;
+                        if path_text(&ids) != *path || app.session.occurrence_bodies_shared(&ids, true).map_err(|e| e.to_string())?.is_empty() {
+                            return Err("指定位置没有可显示的零件".into());
+                        }
+                        by_name.entry(placed.name).or_default().push(path.clone());
+                    }
+                    self.preview_mapping(app, key, &paths)?;
+                    let row = &mut self.rows[index];
+                    row.candidates = by_name
+                        .into_iter()
+                        .map(|(component, occurrences)| BomCandidateGroup {
+                            component,
+                            count: occurrences.len() as u32,
+                            occurrences,
+                            reason: "3D 指定零件".into(),
+                        })
+                        .collect();
+                    row.state = BomMatchState::Confirmed;
+                    mapping = true;
+                    self.claimed_rows.insert(key);
+                    self.panel.select_all_row(row);
+                    format!("已认领 {} 件", paths.len())
+                }
+                _ => return Err("当前行的核对状态已变更".into()),
+            }
         };
         self.panel.review_changed(&self.rows, key);
         if mapping {
@@ -1375,7 +1616,7 @@ impl Viewer {
     }
 
     pub fn saving_picture(&self) -> bool {
-        self.picture.is_some() || self.writing.is_some()
+        self.picture.is_some() || self.writing.is_some() || self.batch_export.is_some()
     }
 
     pub fn save_picture(&mut self, app: &mut SolveApp) {
@@ -1404,14 +1645,17 @@ impl Viewer {
             app.set_status(error, true);
             return;
         }
-        self.begin_picture(app, path);
+        if let Err(error) = self.begin_picture(app, path, true) {
+            app.set_status(error, true);
+        }
     }
 
-    fn begin_picture(&mut self, app: &mut SolveApp, path: PathBuf) {
-        let replace = match path.try_exists() {
-            Ok(exists) => exists,
-            Err(error) => return app.set_status(format!("无法核对保存位置：{error}"), true),
-        };
+    fn begin_picture(&mut self, app: &mut SolveApp, path: PathBuf, allow_replace: bool) -> Result<(), String> {
+        let exists = path.try_exists().map_err(|error| format!("无法核对保存位置：{error}"))?;
+        if exists && !allow_replace {
+            return Err(format!("同名文件已存在：{}", path.display()));
+        }
+        let replace = exists && allow_replace;
         app.viewport.cancel_part_pick();
         self.box_pending = None;
         // A picked part is drawn in the selection colour.
@@ -1421,9 +1665,14 @@ impl Viewer {
         (app.ui.dark, app.preferences.viewport_background) = (false, Some([255; 3]));
         self.picture = Some(Picture { path, replace, selection, clean, look, frames: 0, framing: None, shot: None });
         app.show_clean(true);
+        Ok(())
     }
 
     pub fn upload_failed(&mut self, app: &mut SolveApp, error: String) {
+        if let Some(mut batch) = self.batch_export.take() {
+            batch.cancel();
+            let _ = batch.finish_manifest();
+        }
         self.end_picture(app);
         app.viewport.cancel_part_pick();
         self.error = format!("模型显示失败：{}", viewer::plain(&error));
@@ -1441,8 +1690,228 @@ impl Viewer {
     fn cancel_picture(&mut self, app: &mut SolveApp) {
         if self.picture.is_some() {
             self.end_picture(app);
-            app.set_status("已取消保存图片", false);
+            if let Some(mut batch) = self.batch_export.take() {
+                batch.cancel();
+                let (saved, failed) = batch.counts();
+                match batch.finish_manifest() {
+                    Ok(_) => app.set_status(format!("已取消批量出图（已存 {saved} 张，失败 {failed} 张）"), false),
+                    Err(error) => app.set_status(format!("已取消批量出图（已存 {saved} 张，失败 {failed} 张），但索引保存失败：{error}"), true),
+                }
+            } else {
+                app.set_status("已取消保存图片", false);
+            }
         }
+    }
+
+    fn persist_viewbook(&self) -> Result<(), String> {
+        let Some(source) = self.source.as_ref() else { return Ok(()) };
+        self.viewbook.save_to_dir(&self.viewbooks_dir, &source.assembly.sha256, source.bom_sha256.as_deref()).map(|_| ())
+    }
+
+    fn advance_batch_export(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        while self.picture.is_none() && self.writing.is_none() {
+            let done = self.batch_export.as_ref().is_some_and(|batch| batch.cancelled() || batch.finished());
+            if done {
+                if let Some(batch) = self.batch_export.take() {
+                    let (saved, failed) = batch.counts();
+                    match batch.finish_manifest() {
+                        Ok(manifest) => app.set_status(
+                            format!(
+                                "视图册导出完成 · 成功 {saved} 张{}（清单：{}）",
+                                if failed > 0 { format!(" / 失败 {failed} 张") } else { String::new() },
+                                manifest.display()
+                            ),
+                            failed > 0,
+                        ),
+                        Err(error) => app.set_status(error, true),
+                    }
+                }
+                return;
+            }
+            let Some((path, snap)) = self.batch_export.as_ref().and_then(|batch| {
+                let path = batch.next_output_path()?;
+                let (_, snap) = batch.current_entry()?;
+                Some((path, snap.clone()))
+            }) else {
+                return;
+            };
+            if let Err(error) = self.check_destination(&path).and_then(|()| self.restore_view(app, &snap)) {
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&error);
+                }
+                continue;
+            }
+            if let Err(error) = self.begin_picture(app, path, false) {
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&error);
+                }
+                continue;
+            }
+            ctx.request_repaint();
+            return;
+        }
+    }
+
+    fn handle_viewbook_action(&mut self, app: &mut SolveApp, ctx: &egui::Context, action: viewbook::ViewBookAction) {
+        if self.saving_picture() && !matches!(action, viewbook::ViewBookAction::CancelExport | viewbook::ViewBookAction::Close) {
+            return;
+        }
+        let mutating = matches!(
+            action,
+            viewbook::ViewBookAction::CaptureCurrent
+                | viewbook::ViewBookAction::Replace(_)
+                | viewbook::ViewBookAction::Rename { .. }
+                | viewbook::ViewBookAction::Move { .. }
+                | viewbook::ViewBookAction::Delete(_)
+        );
+        if mutating && let Some(error) = &self.viewbook_error {
+            app.set_status(format!("视图册原文件存在错误，为防覆盖已拒绝写入：{error}"), true);
+            return;
+        }
+        match action {
+            viewbook::ViewBookAction::CaptureCurrent => match self.snapshot(app) {
+                Ok(snap) => {
+                    let title = (!snap.title.trim().is_empty()).then(|| snap.title.clone());
+                    let index = self.viewbook.add_entry(title.as_deref(), "", snap);
+                    self.viewbook_active = Some(index);
+                    match self.persist_viewbook() {
+                        Ok(()) => app.set_status("已收入视图册", false),
+                        Err(error) => app.set_status(error, true),
+                    }
+                }
+                Err(error) => app.set_status(error, true),
+            },
+            viewbook::ViewBookAction::Activate(index) => {
+                if let Some(snap) = self.viewbook.entries().get(index).map(|entry| entry.snapshot.clone()) {
+                    match self.restore_view(app, &snap) {
+                        Ok(()) => {
+                            self.viewbook_active = Some(index);
+                            app.set_status("已切换视图", false);
+                        }
+                        Err(error) => app.set_status(error, true),
+                    }
+                }
+            }
+            viewbook::ViewBookAction::Replace(index) => match self.snapshot(app) {
+                Ok(snap) => {
+                    if self.viewbook.replace_entry(index, snap) {
+                        self.viewbook_active = Some(index);
+                        match self.persist_viewbook() {
+                            Ok(()) => app.set_status("已更新视图条目", false),
+                            Err(error) => app.set_status(error, true),
+                        }
+                    }
+                }
+                Err(error) => app.set_status(error, true),
+            },
+            viewbook::ViewBookAction::Rename { index, name } => {
+                if self.viewbook.rename_entry(index, &name)
+                    && let Err(error) = self.persist_viewbook()
+                {
+                    app.set_status(error, true);
+                }
+            }
+            viewbook::ViewBookAction::Move { from, to } => {
+                if self.viewbook.move_entry(from, to) {
+                    self.viewbook_active = self.viewbook_active.map(|active| {
+                        if active == from {
+                            to
+                        } else if from < to && active > from && active <= to {
+                            active - 1
+                        } else if to < from && active >= to && active < from {
+                            active + 1
+                        } else {
+                            active
+                        }
+                    });
+                    if let Err(error) = self.persist_viewbook() {
+                        app.set_status(error, true);
+                    }
+                }
+            }
+            viewbook::ViewBookAction::Delete(index) => {
+                if self.viewbook.delete_entry(index) {
+                    self.viewbook_active = self.viewbook_active.and_then(|active| {
+                        if active == index {
+                            None
+                        } else if active > index {
+                            Some(active - 1)
+                        } else {
+                            Some(active)
+                        }
+                    });
+                    if let Err(error) = self.persist_viewbook() {
+                        app.set_status(error, true);
+                    }
+                }
+            }
+            viewbook::ViewBookAction::ExportAllPng => {
+                if self.saving_picture() || self.viewbook.entries().is_empty() {
+                    return;
+                }
+                let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
+                let batch = viewbook::BatchExport::start(dir, self.viewbook.entries());
+                if let Err(error) = batch.check_targets() {
+                    app.set_status(error, true);
+                    return;
+                }
+                self.batch_export = Some(batch);
+                self.advance_batch_export(app, ctx);
+            }
+            viewbook::ViewBookAction::CancelExport => {
+                if let Some(batch) = &mut self.batch_export {
+                    batch.cancel();
+                }
+                if self.picture.is_some() {
+                    self.cancel_picture(app);
+                } else {
+                    self.advance_batch_export(app, ctx);
+                }
+            }
+            viewbook::ViewBookAction::Close => {
+                self.viewbook.cancel_rename();
+                self.viewbook_open = false;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn viewport_readout(&self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        let whole_part_only = !app.session.selection.is_empty()
+            && app.session.selection.iter().all(|sel| matches!(sel, Sel::Occurrence { .. } | Sel::Body { .. }));
+        let text = if app.preferences.quick_measure
+            && whole_part_only
+            && let Some(summary) = app.viewer_quick_measure_summary()
+        {
+            format!("快测 · {summary}")
+        } else if self.menu.is_none()
+            && self.box_pending.is_none()
+            && let Some(hover) = app.viewer_hovered_part()
+        {
+            let row_tag = hover
+                .occurrence_path
+                .as_deref()
+                .map(path_text)
+                .and_then(|path| rows_of(&self.rows, &path).into_iter().next())
+                .and_then(|key| self.rows.iter().find(|r| r.bom_row == key))
+                .map(|row| format!(" · {}", row.part_no))
+                .unwrap_or_default();
+            format!("{}{row_tag}", hover.display_name)
+        } else {
+            return;
+        };
+        let t = Tokens::get();
+        let width = (view.width() * 0.48).clamp(160.0, 420.0);
+        let height = (t.control_height + t.space_4).max(28.0);
+        let at = egui::pos2(view.left() + t.space_12, (view.bottom() - height - t.space_12).max(view.top() + t.space_8));
+        let area = Rect::from_min_size(at, egui::vec2(width, height));
+        let mut chip = ui.new_child(UiBuilder::new().id_salt("viewer-live-readout").max_rect(area).layout(Layout::left_to_right(Align::Center)));
+        let shown = Container::completion_notice_frame(ui.ctx())
+            .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8))
+            .show(&mut chip, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_small).color(t.text)).truncate());
+            });
+        app.register_viewer_overlay(shown.response.rect);
     }
 
     /// While a picture is taken the pointer is away: no part is drawn as pointed at.
@@ -1467,12 +1936,23 @@ impl Viewer {
         self.writing = None;
         match result {
             Ok(path) => {
-                app.set_status(format!("已保存 {}", path.display()), false);
-                true
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_saved();
+                    self.advance_batch_export(app, ctx);
+                    self.batch_export.is_none()
+                } else {
+                    app.set_status(format!("已保存 {}", path.display()), false);
+                    true
+                }
             }
             Err(error) => {
                 solidcraft_engine::note!("picture write failed: {error}");
-                app.set_status(format!("图片保存失败：{error}"), true);
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&error);
+                    self.advance_batch_export(app, ctx);
+                } else {
+                    app.set_status(format!("图片保存失败：{error}"), true);
+                }
                 false
             }
         }
@@ -1512,16 +1992,26 @@ impl Viewer {
                 return;
             }
             Err(message) => {
-                app.set_status(format!("图片未保存，标注定位失败：{message}"), true);
+                let full = format!("图片未保存，标注定位失败：{message}");
+                app.set_status(full.clone(), true);
                 self.end_picture(app);
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&full);
+                    self.advance_batch_export(app, ctx);
+                }
                 return;
             }
             Ok(true) => {}
         }
         if self.focus.local_inset(&self.panel) {
             if let Some(error) = &self.locator.error {
-                app.set_status(format!("图片未保存，整机定位失败：{error}"), true);
+                let full = format!("图片未保存，整机定位失败：{error}");
+                app.set_status(full.clone(), true);
                 self.end_picture(app);
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&full);
+                    self.advance_batch_export(app, ctx);
+                }
                 return;
             }
             if !self.locator.ready(app, &self.panel) {
@@ -1535,8 +2025,13 @@ impl Viewer {
                 return;
             }
             Err(error) => {
-                app.set_status(format!("图片未保存，模型显示不完整：{error}"), true);
+                let full = format!("图片未保存，模型显示不完整：{error}");
+                app.set_status(full.clone(), true);
                 self.end_picture(app);
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&full);
+                    self.advance_batch_export(app, ctx);
+                }
                 return;
             }
             Ok(true) => {}
@@ -1575,9 +2070,17 @@ impl Viewer {
                 self.writing = Some(worker);
                 app.set_status("正在保存图片", false);
             }
-            Err(error) => app.set_status(format!("图片保存失败：{error}"), true),
+            Err(error) => {
+                app.set_status(format!("图片保存失败：{error}"), true);
+                if let Some(batch) = &mut self.batch_export {
+                    batch.mark_failed(&error);
+                }
+            }
         }
         self.end_picture(app);
+        if self.writing.is_none() && self.batch_export.is_some() {
+            self.advance_batch_export(app, ctx);
+        }
     }
 
     /// The rows that open an assembly: another pair of files, or a recent one.
@@ -1665,6 +2168,10 @@ impl Viewer {
     fn clear_display_tools(&mut self, app: &mut SolveApp) -> Result<(), String> {
         app.viewport.cancel_part_pick();
         close_display_dialog(app);
+        if self.explode_factor > 0.0 || app.viewer_explode_factor() > 0.0 {
+            self.explode_open = false;
+            self.apply_explode_factor(app, 0.0);
+        }
         for (made, command, clear) in [
             (!app.session.section.is_empty(), "inspect.section", serde_json::json!({ "clear": true })),
             (!app.session.exploded.is_empty(), "explode.show", serde_json::json!({})),
@@ -1786,7 +2293,6 @@ impl Viewer {
                 }
             }
             "viewbook" => {
-                // v0.4.0 integration seam: the viewbook drawer uses this toggle.
                 self.viewbook_open = !self.viewbook_open;
             }
             "bom.change" => {
@@ -2034,6 +2540,15 @@ impl viewer::Viewer for Viewer {
             }
             if self.box_pending.is_some() {
                 self.box_pick_bar(app, ui, view);
+            }
+            if !app.viewport.picking_part() && !self.editing() {
+                self.viewport_readout(app, ui, view);
+            }
+            if self.viewbook_open && !self.editing() {
+                let progress = self.batch_export.as_ref().map(viewbook::BatchExport::progress);
+                if let Some(action) = self.viewbook.show_drawer(ui.ctx(), app, view, self.viewbook_active, progress) {
+                    self.handle_viewbook_action(app, ui.ctx(), action);
+                }
             }
         }
         self.part_menu(app, ui.ctx());
@@ -2721,7 +3236,7 @@ mod tests {
         (h.app.ui.dark, h.app.preferences.viewport_background) = look;
         for key in [Key::Escape, Key::F11, Key::F, Key::O] {
             h.app.home.open = false;
-            v.begin_picture(&mut h.app, PathBuf::new());
+            v.begin_picture(&mut h.app, PathBuf::new(), true)?;
             assert!(h.app.is_clean());
             let modifiers = if matches!(key, Key::F | Key::O) { Modifiers::COMMAND } else { Modifiers::NONE };
             let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
@@ -2734,7 +3249,7 @@ mod tests {
             assert!(!h.app.is_clean());
         }
         h.app.home.open = false;
-        v.begin_picture(&mut h.app, PathBuf::new());
+        v.begin_picture(&mut h.app, PathBuf::new(), true)?;
         v.drop_files(&mut h.app, &h.ctx, [PathBuf::from("Replacement.step")]);
         assert!(h.app.home.open && v.picture.is_none());
         assert_eq!((h.app.ui.dark, h.app.preferences.viewport_background), look);
@@ -2750,7 +3265,7 @@ mod tests {
         h.app.home.open = false;
         h.frames(2);
         let mut v = viewer.borrow_mut();
-        v.begin_picture(&mut h.app, PathBuf::new());
+        v.begin_picture(&mut h.app, PathBuf::new(), true)?;
         let _ = h.ctx.run_ui(Default::default(), |ui| {
             v.take_picture(&mut h.app, ui.ctx());
             let (tx, rx) = mpsc::channel();
@@ -3010,6 +3525,268 @@ mod tests {
         assert!(viewer.borrow().claim.is_none());
         assert_eq!(viewer.borrow().rows[0].state, BomMatchState::Confirmed);
         assert_eq!(viewer.borrow().panel.paths(), BTreeSet::from([first.to_string()]));
+        Ok(())
+    }
+
+    #[test]
+    fn v040_review_persistence_viewbook_and_full_snapshot_roundtrip() -> Result<(), String> {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        h.app.home.open = false;
+        let step = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step");
+        let import::Loaded::Assembly { session, materials, .. } = import::load(&step, None, None)? else {
+            return Err("expected STEP".into());
+        };
+        let assembly = Arc::clone(&materials.source.assembly);
+        let placed: Vec<_> = materials.rows[0].candidates[0].occurrences.iter().filter(|id| id.contains('/')).cloned().collect();
+        let [first, second] = placed.as_slice() else { return Err("expected two placed cylinders".into()) };
+        let mut bom_rows = vec![material(1, "P-01", "圆柱", &[first]), material(2, "P-02", "补认件", &[])];
+        bom_rows[0].state = BomMatchState::NeedsReview;
+        bom_rows[1].state = BomMatchState::NotFound;
+        bom_rows[1].candidates.clear();
+        let review_dir = h.dir.join("reviews");
+        let book_dir = h.dir.join("viewbooks");
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(Viewer::new(art::Pictures::load(&h.ctx)?)));
+        {
+            let mut v = viewer.borrow_mut();
+            v.reviews_dir = Some(review_dir.clone());
+            v.viewbooks_dir = book_dir.clone();
+        }
+        h.app.set_viewer(viewer.clone());
+        assert!(h.app.take_viewer_session(*session));
+        h.app.open_in_steps();
+        {
+            let mut v = viewer.borrow_mut();
+            v.bom = Some(h.dir.join("bom.xlsx"));
+            v.adopt(
+                &mut h.app,
+                import::Materials {
+                    source: import::Source { assembly: Arc::clone(&assembly), bom_sha256: Some("bb".repeat(32)), bom: None, bom_target: None },
+                    rows: bom_rows,
+                },
+                None,
+            );
+        }
+        for _ in 0..120 {
+            h.frame();
+            if !h.app.is_loading_parts() {
+                break;
+            }
+        }
+        assert!(!h.app.is_loading_parts());
+        {
+            let mut v = viewer.borrow_mut();
+            v.viewport = [1280, 720];
+            v.review_action(&mut h.app, ReviewAction::ConfirmRow(1))?;
+            v.review_action(&mut h.app, ReviewAction::ClaimRow { bom_row: 2, occurrences: vec![second.clone()] })?;
+            assert_eq!(v.rows[0].state, BomMatchState::Confirmed);
+            assert_eq!(v.rows[1].state, BomMatchState::Confirmed);
+            let csv_path = h.dir.join("out-review.csv");
+            let summary = v.export_review_csv_to(&csv_path)?;
+            assert_eq!(summary.confirmed, 2);
+            assert_eq!(summary.claimed_count, 1);
+            let csv_bytes = std::fs::read(&csv_path).map_err(|e| e.to_string())?;
+            assert!(csv_bytes.starts_with(b"\xef\xbb\xbf"));
+            let csv_text = String::from_utf8(csv_bytes).map_err(|e| e.to_string())?;
+            assert!(csv_text.contains("P-01") && csv_text.contains("人工确认") && csv_text.contains("人工指定"));
+
+            // Test explode + extra_selection + locator offset snapshot & viewbook capture
+            v.panel.set_extra_selection(BTreeSet::from([second.clone()]));
+            v.apply_explode_factor(&mut h.app, 0.4);
+            assert!(v.explode_factor > 0.35);
+            v.locator.restore_offset(Some([24.0, -16.0]));
+            let snap = v.snapshot(&h.app)?;
+            let display = snap.display.as_ref().ok_or("missing display")?;
+            assert_eq!(display.extra_selection.len(), 1);
+            assert!(display.explode_factor.is_some_and(|f| (f - 0.4).abs() < 1e-3));
+            assert_eq!(display.inset_offset, Some([24.0, -16.0]));
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::CaptureCurrent);
+            assert_eq!(v.viewbook.entries().len(), 1);
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::Rename { index: 0, name: "工位01".into() });
+            assert_eq!(v.viewbook.entries()[0].name, "工位01");
+            v.reset_annotation_positions(&mut h.app);
+            assert!(!v.has_locator_offset());
+            v.apply_explode_factor(&mut h.app, 0.0);
+            assert_eq!(v.explode_factor, 0.0);
+            v.restore_view(&mut h.app, &snap)?;
+            assert_eq!(v.panel.extra_selection(), &BTreeSet::from([second.clone()]));
+            assert!(v.explode_factor > 0.35);
+            assert_eq!(v.locator.saved_offset(), Some([24.0, -16.0]));
+
+            // Withdraw restores original state on disk and in live rows
+            v.review_action(&mut h.app, ReviewAction::WithdrawRow(2))?;
+            assert_eq!(v.rows[1].state, BomMatchState::NotFound);
+            assert!(v.rows[1].candidates.is_empty());
+        }
+
+        // Reload into a fresh Viewer instance: persisted review & viewbook must survive
+        let mut fresh_rows = vec![material(1, "P-01", "圆柱", &[first]), material(2, "P-02", "补认件", &[])];
+        fresh_rows[0].state = BomMatchState::NeedsReview;
+        fresh_rows[1].state = BomMatchState::NotFound;
+        fresh_rows[1].candidates.clear();
+        let mut reloaded = Viewer::new(art::Pictures::load(&h.ctx)?);
+        reloaded.reviews_dir = Some(review_dir);
+        reloaded.viewbooks_dir = book_dir;
+        reloaded.bom = Some(h.dir.join("bom.xlsx"));
+        reloaded.adopt(
+            &mut h.app,
+            import::Materials {
+                source: import::Source { assembly, bom_sha256: Some("bb".repeat(32)), bom: None, bom_target: None },
+                rows: fresh_rows,
+            },
+            None,
+        );
+        assert_eq!(reloaded.rows[0].state, BomMatchState::Confirmed);
+        assert_eq!(reloaded.rows[1].state, BomMatchState::NotFound);
+        assert_eq!(reloaded.viewbook.entries().len(), 1);
+        assert_eq!(reloaded.viewbook.entries()[0].name, "工位01");
+        Ok(())
+    }
+
+    #[test]
+    fn v040_multi_section_corrupt_store_and_save_rollback_guarantees() -> Result<(), String> {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        h.app.home.open = false;
+        let step = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step");
+        let import::Loaded::Assembly { session, materials, .. } = import::load(&step, None, None)? else {
+            return Err("expected STEP".into());
+        };
+        let assembly = Arc::clone(&materials.source.assembly);
+        let placed: Vec<_> = materials.rows[0].candidates[0].occurrences.iter().filter(|id| id.contains('/')).cloned().collect();
+        let [first, second] = placed.as_slice() else { return Err("expected two placed cylinders".into()) };
+        let bom_sha = "cc".repeat(32);
+        let review_dir = h.dir.join("reviews");
+        let book_dir = h.dir.join("viewbooks");
+        let viewer = std::rc::Rc::new(std::cell::RefCell::new(Viewer::new(art::Pictures::load(&h.ctx)?)));
+        h.app.set_viewer(viewer.clone());
+        assert!(h.app.take_viewer_session(*session));
+        h.app.open_in_steps();
+        {
+            let mut v = viewer.borrow_mut();
+            v.reviews_dir = Some(review_dir.clone());
+            v.viewbooks_dir = book_dir.clone();
+            v.bom = Some(h.dir.join("bom.xlsx"));
+            let mut r1 = material(1, "P-01", "圆柱", &[first]);
+            r1.state = BomMatchState::NeedsReview;
+            let mut r2 = material(2, "P-02", "补认件", &[]);
+            r2.state = BomMatchState::NotFound;
+            r2.candidates.clear();
+            v.adopt(
+                &mut h.app,
+                import::Materials {
+                    source: import::Source { assembly: Arc::clone(&assembly), bom_sha256: Some(bom_sha.clone()), bom: None, bom_target: None },
+                    rows: vec![r1, r2],
+                },
+                None,
+            );
+        }
+        for _ in 0..120 {
+            h.frame();
+            if !h.app.is_loading_parts() {
+                break;
+            }
+        }
+        assert!(!h.app.is_loading_parts());
+        {
+            let mut v = viewer.borrow_mut();
+            v.viewport = [1280, 720];
+            // 1. Multi-section roundtrip must keep both planes
+            h.app.run("inspect.section", json!({"plane":{"origin":[0.0,0.0,0.0],"normal":[1.0,0.0,0.0]}}))?;
+            h.app.run("inspect.section", json!({"plane":{"origin":[0.0,0.0,0.0],"normal":[0.0,1.0,0.0]},"add":true}))?;
+            assert_eq!(h.app.session.section.len(), 2);
+            let snap = v.snapshot(&h.app)?;
+            assert_eq!(snap.display.as_ref().ok_or("display")?.sections.len(), 2);
+            h.app.run("inspect.section", json!({"clear":true}))?;
+            assert!(h.app.session.section.is_empty());
+            v.restore_view(&mut h.app, &snap)?;
+            assert_eq!(h.app.session.section.len(), 2);
+
+            // 2. Viewbook Move must not mark an unselected entry active
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::CaptureCurrent);
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::CaptureCurrent);
+            assert_eq!(v.viewbook_active, Some(1));
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::Move { from: 0, to: 1 });
+            assert_eq!(v.viewbook_active, Some(0));
+
+            // 3. Save failure rolls back visibility/focus/panel cleanly
+            let bad_dir = h.dir.join("not-a-dir");
+            std::fs::write(&bad_dir, b"blocker").map_err(|e| e.to_string())?;
+            v.reviews_dir = Some(bad_dir);
+            let vis_before = h.app.session.visibility.clone();
+            assert!(v.review_action(&mut h.app, ReviewAction::ClaimRow { bom_row: 2, occurrences: vec![second.clone()] }).is_err());
+            assert_eq!(h.app.session.visibility, vis_before);
+            assert_eq!(v.rows[1].state, BomMatchState::NotFound);
+            assert!(v.panel.selected().is_empty());
+
+            // 4. Batch export failure/cancel settles cleanly without looping
+            let bad_export_dir = h.dir.join("bad-export");
+            std::fs::write(&bad_export_dir, b"file").map_err(|e| e.to_string())?;
+            let entries = vec![
+                viewbook::ViewEntry { id: "e1".into(), name: "ok1".into(), note: String::new(), snapshot: snap.clone(), updated_at_ms: 0 },
+                viewbook::ViewEntry { id: "e2".into(), name: "ok2".into(), note: String::new(), snapshot: snap.clone(), updated_at_ms: 0 },
+            ];
+            // Valid snapshot + invalid parent path exercises begin_picture returning Err without looping
+            v.batch_export = Some(viewbook::BatchExport::start(bad_export_dir.clone(), &entries));
+            v.advance_batch_export(&mut h.app, &h.ctx);
+            assert!(v.batch_export.is_none());
+            assert!(!v.saving_picture());
+
+            // Multi-entry batch: CancelExport stops cleanly, and non-final write completion returns false
+            let ok_export_dir = h.dir.join("ok-export");
+            std::fs::create_dir_all(&ok_export_dir).map_err(|e| e.to_string())?;
+            v.batch_export = Some(viewbook::BatchExport::start(ok_export_dir.clone(), &entries));
+            v.advance_batch_export(&mut h.app, &h.ctx);
+            assert!(v.picture.is_some());
+            v.end_picture(&mut h.app);
+            let done_worker = Worker::spawn("test-batch-ok", h.ctx.clone(), {
+                let out = ok_export_dir.join("01_ok1.png");
+                move || Ok(out)
+            })
+            .map_err(|e| e.to_string())?;
+            v.writing = Some(done_worker);
+            let mut finished_first = false;
+            for _ in 0..50 {
+                if v.writing.is_none() {
+                    break;
+                }
+                finished_first = v.poll_picture_write(&mut h.app, &h.ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!finished_first, "non-final batch image must not signal close-ready");
+            assert!(v.batch_export.is_some() && v.picture.is_some());
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::CancelExport);
+            assert!(v.batch_export.is_none() && v.picture.is_none());
+
+            // ViewBook save error surfaces error status instead of overwriting with success
+            v.viewbooks_dir = bad_export_dir;
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::CaptureCurrent);
+            assert!(h.app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err));
+        }
+
+        // 5. Corrupt review file must be preserved untouched and reject writes
+        std::fs::create_dir_all(&review_dir).map_err(|e| e.to_string())?;
+        let store = review::ReviewStore::empty(&assembly.sha256, Some(&bom_sha));
+        let saved_path = store.save_to_dir(&review_dir)?;
+        let corrupt = b"{corrupt json";
+        std::fs::write(&saved_path, corrupt).map_err(|e| e.to_string())?;
+        let mut fresh = Viewer::new(art::Pictures::load(&h.ctx)?);
+        fresh.reviews_dir = Some(review_dir);
+        fresh.viewbooks_dir = book_dir;
+        fresh.bom = Some(h.dir.join("bom.xlsx"));
+        let mut r1 = material(1, "P-01", "圆柱", &[first]);
+        r1.state = BomMatchState::NeedsReview;
+        fresh.adopt(
+            &mut h.app,
+            import::Materials {
+                source: import::Source { assembly, bom_sha256: Some(bom_sha), bom: None, bom_target: None },
+                rows: vec![r1],
+            },
+            None,
+        );
+        assert!(fresh.review_error.is_some());
+        assert!(fresh.review_action(&mut h.app, ReviewAction::ConfirmRow(1)).is_err());
+        assert_eq!(std::fs::read(&saved_path).map_err(|e| e.to_string())?, corrupt);
         Ok(())
     }
 }

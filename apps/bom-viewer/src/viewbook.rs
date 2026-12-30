@@ -1,7 +1,5 @@
 //! A station's view book: the named views of one assembly, kept beside its cache, and the
 //! batch that draws every one of them on a white sheet.
-// The window wires the drawer and the batch next to its own menus; until then nothing here runs.
-#![allow(dead_code)]
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -16,8 +14,6 @@ use sop_model::ViewerSnapshot;
 
 /// The index a batch export writes beside its pictures.
 pub(crate) const MANIFEST: &str = "viewbook.json";
-/// The book's own file, under the station's folder.
-const BOOK: &str = "viewbook.json";
 
 /// One named view of the assembly.
 #[derive(Clone, Debug)]
@@ -34,6 +30,7 @@ pub(crate) struct ViewEntry {
 pub(crate) struct ViewBook {
     entries: Vec<ViewEntry>,
     next: u64,
+    renaming: Option<(usize, String, bool)>,
 }
 
 fn now_ms() -> u64 {
@@ -99,15 +96,21 @@ impl ViewBook {
         &self.entries
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    pub(crate) fn cancel_rename(&mut self) {
+        self.renaming = None;
     }
 
     /// Add a view under `name` (or the next free "视图 NN"), at the end.
     pub(crate) fn add_entry(&mut self, name: Option<&str>, note: &str, snapshot: ViewerSnapshot) -> usize {
         let index = self.entries.len();
         let name = name.map(str::to_owned).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| format!("视图 {:02}", index + 1));
-        self.entries.push(ViewEntry { id: format!("v{}", now_ms()), name, note: note.to_owned(), snapshot, updated_at_ms: now_ms() });
+        self.next = self.next.wrapping_add(1);
+        let ts = now_ms();
+        self.entries.push(ViewEntry { id: format!("v{ts}-{}", self.next), name, note: note.to_owned(), snapshot, updated_at_ms: ts });
         self.entries.len() - 1
     }
 
@@ -127,6 +130,7 @@ impl ViewBook {
         if from >= self.entries.len() || to >= self.entries.len() || from == to {
             return false;
         }
+        self.renaming = None;
         let entry = self.entries.remove(from);
         self.entries.insert(to, entry);
         true
@@ -136,6 +140,7 @@ impl ViewBook {
         if index >= self.entries.len() {
             return false;
         }
+        self.renaming = None;
         self.entries.remove(index);
         true
     }
@@ -164,7 +169,7 @@ impl ViewBook {
             .iter()
             .map(entry_from)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { entries, next: 0 })
+        Ok(Self { entries, next: 0, renaming: None })
     }
 
     pub(crate) fn save_to_dir(&self, dir: &Path, step: &str, bom: Option<&str>) -> Result<PathBuf, String> {
@@ -187,6 +192,7 @@ impl ViewBook {
     }
 
     /// Write the index of the book into an export folder, besides the pictures.
+    #[cfg(test)]
     pub(crate) fn export_manifest_json(&self, dir: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("无法建立导出目录：{e}"))?;
         let entries: Vec<Value> = self
@@ -215,6 +221,7 @@ pub(crate) enum ViewBookAction {
     CaptureCurrent,
     Activate(usize),
     Rename { index: usize, name: String },
+    Replace(usize),
     Move { from: usize, to: usize },
     Delete(usize),
     ExportAllPng,
@@ -228,54 +235,78 @@ impl ViewBook {
         &mut self,
         ctx: &egui::Context,
         app: &mut SolveApp,
+        view: Rect,
         active_index: Option<usize>,
         export_progress: Option<(usize, usize)>,
     ) -> Option<ViewBookAction> {
         let t = Tokens::get();
-        let width = 18.0 * t.space_24;
-        let rect = Rect::from_min_size(egui::pos2(ctx.content_rect().right() - width, ctx.content_rect().top()), egui::vec2(width, ctx.content_rect().height()));
-        app.register_viewer_overlay(rect);
+        let width = (18.0 * t.space_24).min((view.width() - t.space_16).max(200.0));
+        let rect = Rect::from_min_size(egui::pos2(view.right() - width, view.top()), egui::vec2(width, view.height().max(120.0)));
         let mut action = None;
-        kit::Container::new(ctx, kit::Surface::Popup).area(Id::unique("bom-viewbook")).fixed_pos(rect.min).order(egui::Order::Foreground).show(ctx, |ui| {
+        let busy = export_progress.is_some();
+        if busy {
+            self.renaming = None;
+        }
+        let shown = kit::Container::new(ctx, kit::Surface::Popup).area(Id::unique("bom-viewbook")).fixed_pos(rect.min).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::new().fill(t.dialog_body).stroke(egui::Stroke::new(1.0, t.border)).inner_margin(t.space_12).show(ui, |ui| {
                 ui.set_width(width - 2.0 * t.space_12);
                 ui.horizontal(|ui| {
                     kit::text(ui, "视图册", kit::Text::Inline);
                     if kit::button(ui, "关闭", kit::Button::Enabled(true)).clicked() {
+                        self.renaming = None;
                         action = Some(ViewBookAction::Close);
                     }
                 });
-                if kit::button(ui, "抓取当前视图", kit::Button::Enabled(true)).clicked() {
+                if kit::button(ui, "抓取当前视图", kit::Button::Enabled(!busy)).clicked() {
                     action = Some(ViewBookAction::CaptureCurrent);
                 }
-                let mut renaming: Option<(usize, String)> = None;
                 egui::ScrollArea::vertical().id_salt("viewbook-entries").max_height(ui.available_height() - 6.0 * t.control_height).show(ui, |ui| {
                     for (index, entry) in self.entries.iter().enumerate() {
                         ui.horizontal(|ui| {
                             let active = active_index == Some(index);
-                            if kit::button(ui, entry.name.as_str(), kit::Button::Enabled(!active)).clicked() {
+                            if kit::button(ui, entry.name.as_str(), kit::Button::Enabled(!active && !busy)).clicked() {
                                 action = Some(ViewBookAction::Activate(index));
                             }
-                            if kit::icon_action(ui, "上移", "arrow_left", index > 0, false).clicked()
+                            if kit::icon_action(ui, "更新为当前视图", "rotate-ccw", !busy, false).clicked() {
+                                action = Some(ViewBookAction::Replace(index));
+                            }
+                            if kit::icon_action(ui, "上移", "arrow_left", !busy && index > 0, false).clicked()
                                 && let Some(from) = index.checked_sub(1)
                             {
                                 action = Some(ViewBookAction::Move { from: index, to: from });
                             }
-                            if kit::icon_action(ui, "下移", "arrow_right", index + 1 < self.entries.len(), false).clicked() {
+                            if kit::icon_action(ui, "下移", "arrow_right", !busy && index + 1 < self.entries.len(), false).clicked() {
                                 action = Some(ViewBookAction::Move { from: index, to: index + 1 });
                             }
-                            if kit::icon_action(ui, "重命名", "pencil", true, false).clicked() {
-                                renaming = Some((index, entry.name.clone()));
+                            if kit::icon_action(ui, "重命名", "pencil", !busy, false).clicked() {
+                                self.renaming = Some((index, entry.name.clone(), true));
                             }
-                            if kit::icon_action(ui, "删除", "trash", true, false).clicked() {
+                            if kit::icon_action(ui, "删除", "trash", !busy, false).clicked() {
                                 action = Some(ViewBookAction::Delete(index));
                             }
                         });
                     }
                 });
-                if let Some((index, mut name)) = renaming {
-                    let response = ui.text_edit_singleline(&mut name);
-                    if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let mut finish_rename: Option<Option<(usize, String)>> = None;
+                if let Some((index, name, focus)) = &mut self.renaming {
+                    ui.horizontal(|ui| {
+                        let response = ui.text_edit_singleline(name);
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
+                        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        let esc = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                        if (response.lost_focus() && enter) || kit::button(ui, "确定", kit::Button::Small).clicked() {
+                            finish_rename = Some(Some((*index, name.clone())));
+                        } else if esc || kit::button(ui, "取消", kit::Button::Small).clicked() {
+                            finish_rename = Some(None);
+                        }
+                    });
+                }
+                if let Some(outcome) = finish_rename {
+                    self.renaming = None;
+                    if let Some((index, name)) = outcome {
                         action = Some(ViewBookAction::Rename { index, name });
                     }
                 }
@@ -289,6 +320,7 @@ impl ViewBook {
                 }
             });
         });
+        app.register_viewer_overlay(shown.response.rect);
         action
     }
 }
@@ -308,6 +340,20 @@ impl BatchExport {
     pub(crate) fn start(dir: PathBuf, entries: &[ViewEntry]) -> Self {
         let queue = entries.iter().enumerate().map(|(index, entry)| (output_name(index, &entry.name), entry.snapshot.clone())).collect();
         Self { dir, queue, index: 0, saved: 0, failed: 0, cancelled: false, manifest: Vec::new() }
+    }
+
+    pub(crate) fn check_targets(&self) -> Result<(), String> {
+        let manifest = self.dir.join(MANIFEST);
+        if manifest.try_exists().map_err(|e| format!("无法核对导出目录：{e}"))? {
+            return Err(format!("导出目录已存在 {MANIFEST}，请新建或选择空目录"));
+        }
+        for (name, _) in &self.queue {
+            let target = self.dir.join(name);
+            if target.try_exists().map_err(|e| format!("无法核对导出目录：{e}"))? {
+                return Err(format!("导出目录已存在同名文件 {name}，请新建或选择空目录"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn current_entry(&self) -> Option<(&str, &ViewerSnapshot)> {
@@ -360,7 +406,7 @@ impl BatchExport {
         let value = json!({ "version": 1, "saved": self.saved, "failed": self.failed, "cancelled": self.cancelled, "entries": self.manifest });
         let path = self.dir.join(MANIFEST);
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
-        solidcraft_engine::io::safe_write::write_atomic_no_follow(&path, &bytes).map_err(|e| format!("视图册索引保存失败：{e}"))?;
+        solidcraft_engine::io::safe_write::create_atomic(&path, &bytes).map_err(|e| format!("视图册索引保存失败：{e}"))?;
         Ok(path)
     }
 }

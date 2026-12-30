@@ -202,7 +202,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                     command("auto", "自动分色", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
                     tool("summaries", "汇总标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
                     tool("note", "单件标注", "pin").on_if(one_part && idle),
-                    tool("label.reset", "重置标注位置", "rotate-ccw").on_if(idle && (panel.has_notes() || selected)),
+                    tool("label.reset", "重置标注位置", "rotate-ccw").on_if(idle && (panel.has_label_offsets() || viewer.has_locator_offset() || panel.has_notes() || selected)),
                     tool("appearance", "物料配色", "palette").on_if(bom_selected && idle),
                     tool("original", "恢复原色", "box").on_if(idle),
                 ],

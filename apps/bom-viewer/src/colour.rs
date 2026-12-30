@@ -262,7 +262,10 @@ impl Panel {
     }
 
     pub fn editing(&self) -> bool {
-        self.palette.editor.is_some() || self.labels.editor.is_some() || self.count_search.is_some()
+        self.palette.editor.is_some()
+            || self.labels.editor.is_some()
+            || self.labels.editing_summary.is_some()
+            || self.count_search.is_some()
     }
 
     pub fn appearance_window(&mut self, ctx: &egui::Context, rows: &[ViewerMaterial]) {

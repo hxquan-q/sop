@@ -1,6 +1,5 @@
 //! Manual review belongs to one pair of input files. Keep the automatic results intact
 //! so a withdrawal, including after a restart, can restore the same evidence.
-#![cfg_attr(not(test), allow(dead_code, reason = "The desktop host wires the review actions on the integration branch"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -10,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::DesignLink;
 use solidcraft_engine::io::{safe_write, vfs};
-use sop_model::{BomCandidateGroup, BomDifferenceField, BomMatchState, Quantity, ViewerMaterial};
+use sop_model::{BomCandidateGroup, BomMatchState, ViewerMaterial};
 
 const VERSION: u64 = 1;
 const MAX_BYTES: usize = 16 << 20;
@@ -47,11 +46,15 @@ pub(crate) struct ReviewSummary {
     pub(crate) claimed_count: usize,
 }
 
-fn directory() -> Result<PathBuf, String> {
+pub(crate) fn default_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(path).join(crate::APP_ID).join("reviews"))
-        .ok_or_else(|| "找不到本机应用数据目录".to_owned())
+}
+
+#[cfg(test)]
+fn directory() -> Result<PathBuf, String> {
+    default_dir().ok_or_else(|| "找不到本机应用数据目录".to_owned())
 }
 
 fn path_text(path: &Path) -> Result<&str, String> {
@@ -138,6 +141,11 @@ impl ReviewDecision {
 }
 
 impl ReviewStore {
+    pub(crate) fn empty(step_sha256: &str, bom_sha256: Option<&str>) -> Self {
+        Self { step_sha256: step_sha256.to_owned(), bom_sha256: bom_sha256.map(str::to_owned), decisions: BTreeMap::new() }
+    }
+
+    #[cfg(test)]
     pub(crate) fn load(step_sha256: &str, bom_sha256: Option<&str>) -> Result<Self, String> {
         Self::load_from_dir(&directory()?, step_sha256, bom_sha256)
     }
@@ -213,6 +221,7 @@ impl ReviewStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn save(&self) -> Result<PathBuf, String> {
         self.save_to_dir(&directory()?)
     }
@@ -336,55 +345,6 @@ impl ReviewStore {
     }
 }
 
-fn state_label(state: BomMatchState) -> &'static str {
-    match state {
-        BomMatchState::Matched => "已匹配",
-        BomMatchState::Confirmed => "已确认",
-        BomMatchState::NeedsReview => "待复核",
-        BomMatchState::NotFound => "未找到",
-    }
-}
-
-fn quantity(value: Option<&Quantity>) -> String {
-    match value {
-        Some(Quantity::Count { value }) => format!("{value} 件"),
-        Some(Quantity::Measured { value, unit }) => {
-            let rounded = format!("{value:.6}");
-            if *value != 0. && matches!(rounded.as_str(), "0.000000" | "-0.000000") {
-                format!("{value:e} {unit}")
-            } else {
-                format!("{} {unit}", rounded.trim_end_matches('0').trim_end_matches('.'))
-            }
-        }
-        Some(Quantity::AsNeeded) => "适量".to_owned(),
-        None => "—".to_owned(),
-    }
-}
-
-fn differences(row: &ViewerMaterial) -> String {
-    if row.differences.is_empty() {
-        let reasons: BTreeSet<&str> = row.candidates.iter().map(|group| group.reason.as_str()).collect();
-        return reasons.into_iter().collect::<Vec<_>>().join("，");
-    }
-    row.differences
-        .iter()
-        .map(|difference| {
-            let field = match difference.field {
-                BomDifferenceField::DrawingNo => "图号",
-                BomDifferenceField::Revision => "版次",
-                BomDifferenceField::Name => "名称",
-                BomDifferenceField::Specification => "规格",
-                BomDifferenceField::Count => "件数",
-                BomDifferenceField::Contested => {
-                    return format!("与清单{}对应同一零件", difference.model.as_deref().unwrap_or("其他行"));
-                }
-            };
-            format!("{field} BOM {} / 模型 {}", difference.bom.as_deref().unwrap_or("—"), difference.model.as_deref().unwrap_or("—"),)
-        })
-        .collect::<Vec<_>>()
-        .join("，")
-}
-
 fn append_cell(out: &mut String, text: &str) {
     // CSV quoting alone does not stop Excel from executing an imported formula.
     let formula = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').starts_with(['=', '+', '-', '@']);
@@ -427,16 +387,20 @@ pub(crate) fn export_review_csv(path: &Path, rows: &[ViewerMaterial], store: &Re
             }
         };
         let count = crate::panel::position_roots(paths.iter().copied()).len();
-        let detail = if row.differences.is_empty() && state != BomMatchState::NeedsReview { String::new() } else { differences(row) };
+        let detail = if row.differences.is_empty() && state != BomMatchState::NeedsReview {
+            String::new()
+        } else {
+            crate::panel::differences(row)
+        };
         let columns = [
             &row.bom_row.to_string(),
             row.part_no.as_str(),
             row.drawing_no.as_deref().unwrap_or_default(),
             &row.name,
             row.specification.as_deref().unwrap_or_default(),
-            &quantity(row.qty_product.as_ref()),
+            &crate::panel::quantity(row.qty_product.as_ref()),
             &count.to_string(),
-            state_label(state),
+            crate::panel::state_label(state),
             method,
             &detail,
             note,
