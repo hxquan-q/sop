@@ -48,6 +48,7 @@ pub mod gpg;
 pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
+pub mod mesh_wire;
 pub mod occurrences;
 pub mod origins;
 mod packed_text;
@@ -139,7 +140,8 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
-pub use cmd::{use_step_import_store, wait_for_kept_designs};
+pub use cmd::view_pick::kept_body_depth;
+pub use cmd::{use_step_import_store, wait_for_kept_designs, wait_for_kept_imports};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
@@ -155,6 +157,19 @@ pub use solidcraft_render as render;
 pub use solidcraft_sketch as sketch;
 pub use view_context::ViewContext;
 pub use view_context::ViewDescriptor;
+
+/// For a dedicated read-only viewer process. Call before the first STEP open, after
+/// applying preferences. Keep checks and their warnings, but leave the parts as read:
+/// healing can change the bodies after display and invalidate the pending cache entry.
+/// The kernel and import cache both include this choice in their keys. Check the figures
+/// the file states alongside its parts, before the cache is published.
+#[cfg(feature = "solidcore")]
+pub fn configure_read_only_imports(source_commit: &'static str) {
+    io::set_source_commit(source_commit);
+    io::ImportCache::defer_measurements();
+    kernel::set_heals_tolerance_defects(false);
+    kernel::set_defers_stated_figures(true);
+}
 
 /// Longest accepted request line on the JSON-lines channels (MCP over stdio and the control
 /// server over loopback), so both refuse runaway input at the same size.

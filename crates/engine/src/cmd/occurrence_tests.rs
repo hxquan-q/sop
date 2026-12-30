@@ -2761,6 +2761,20 @@ fn bodies_hidden_by_a_placement_look_at_each_placed_body_once() {
     // 8 parts placed 8 times each, one body apiece; asking every body at every placement was about 8 times this.
     let checks = crate::occurrences::HIDDEN_BY_PARENTS_CHECKS.with(std::cell::Cell::get);
     assert_eq!(checks, 64, "each placed body is looked at once");
+    let same_answers = |s: &Session| {
+        let visible = s.body_visibility();
+        for body in &s.world_state().unwrap().bodies {
+            assert_eq!(visible(&body.name), s.body_visible(&body.name));
+        }
+    };
+    same_answers(&s);
+    s.visibility.hidden_occurrences = vec![vec![assembly, copies[2]], hidden, vec![assembly, copies[3]]];
+    same_answers(&s);
+    // An in-place edit can leave the address, length and both ends of the list unchanged.
+    s.visibility.hidden_occurrences[1] = shown;
+    assert!(s.body_visibility()(&hidden_body[0]));
+    assert!(!s.body_visibility()(&shown_body[0]));
+    same_answers(&s);
 }
 
 /// A connector's boss extruded To Object up to the shell of another component joins the

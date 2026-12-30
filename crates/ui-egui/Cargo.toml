@@ -113,6 +113,7 @@ nix = { workspace = true }
 winreg = { workspace = true }
 
 [dev-dependencies]
+solidcraft-look = { workspace = true, features = ["icon-art"] }
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no
 # test has to call solidcraft_engine_app::install() itself.
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }

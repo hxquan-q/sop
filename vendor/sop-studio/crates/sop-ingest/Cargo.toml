@@ -1,0 +1,27 @@
+[package]
+name = "sop-ingest"
+description = "读取产品资料：BOM 表、三维装配实例，并按图号把实例对到 BOM。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+calamine.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+pinyin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
+
+[lints]
+workspace = true

@@ -2990,12 +2990,15 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *slice {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
-            fields.push(Field::section(
-                "feature_options",
-                "Options",
-                true,
-                vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
-            ));
+            let viewed = app.viewer.is_some();
+            if !viewed {
+                fields.push(Field::section(
+                    "feature_options",
+                    "Options",
+                    true,
+                    vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
+                ));
+            }
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);
             if planes {
@@ -3003,13 +3006,15 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else {
                 d.extra.insert("planes_hidden".into(), json!(true));
             }
-            if edit.is_some() {
-                render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
-            } else if *add && !app.session.section.is_empty() {
-                render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
+            if !viewed {
+                if edit.is_some() {
+                    render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
+                } else if *add && !app.session.section.is_empty() {
+                    render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
+                }
+                saved_section_rows(app, d, host);
+                enter |= section::pivot_rows(app, d, host);
             }
-            saved_section_rows(app, d, host);
-            enter |= section::pivot_rows(app, d, host);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
@@ -3278,6 +3283,10 @@ fn measure_rows(
 ) {
     *hovered_axis = None;
     let before = (*spacing, *enclosed);
+    let viewed = app.viewer.is_some();
+    if !viewed {
+        render(host, [Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units")]);
+    }
     let distance = r.and_then(|result| shown_distance(result, *show));
     let part = r.zip(distance).and_then(|(result, (which, ..))| shown_part_offsets(result, which));
     if part.is_some() {
@@ -3287,7 +3296,6 @@ fn measure_rows(
     render(
         host,
         [
-            Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
             Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
             Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),
         ],
@@ -3298,6 +3306,9 @@ fn measure_rows(
         *enclosed = !before.1;
     }
     let Some(r) = r else {
+        if viewed {
+            return;
+        }
         let hint = match (*spacing, *enclosed) {
             (true, _) => tr!("measure.spacing_hint"),
             (_, true) => tr!("measure.enclosed_hint"),
@@ -3307,7 +3318,8 @@ fn measure_rows(
         return;
     };
     if let Some(e) = r.get("error").and_then(Value::as_str) {
-        render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
+        let e = if app.viewer.is_some() { crate::viewer::plain(e) } else { e.to_owned() };
+        render(host, [Field::content("measure_error", crate::tool_form::Content::Error(&e))]);
         return;
     }
     if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {

@@ -32,6 +32,7 @@ fn bar() -> Bar<'static> {
         edge: NavigationEdge::Bottom,
         idle: NavigationIdle::Always,
         active: false,
+        customisable: true,
         slots: vec![
             slot(0, "fit", NavigationKind::Action, 100.0),
             SlotView { alias: Some("test:styles"), ..slot(1, "styles", NavigationKind::Menu, 134.0) },

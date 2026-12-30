@@ -131,7 +131,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
             };
-            let first = Shown::Face { face: h.face, edge: h.edge, vertex: h.vertex, point: h.point, normal: h.normal, depth: h.depth };
+            let first = Shown::from(&h);
             // Under a Section Analysis the ray shows what the section keeps, as the viewport draws
             // it: a face it cuts away is passed over, and where the cut crosses the body its cut
             // face answers, as the app's pick answers it.
@@ -248,6 +248,23 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// First visible surface along a ray in a placed body, including the live section's cut face.
+/// View annotations share the exact crossing rules of `view.pick`, also during a section preview.
+pub fn kept_body_depth(
+    body: &solidcraft_doc::ModelBody,
+    origin: Vec3,
+    direction: Vec3,
+    cuts: &[crate::SectionPlane],
+) -> std::result::Result<Option<f64>, String> {
+    if cuts.is_empty() {
+        // A usable hit at a pole or an apex need not have a well-defined normal.
+        return body.body.ray_meeting(origin, direction).map(|hit| hit.map(|(_, t)| t)).map_err(|e| e.to_string());
+    }
+    let Some(h) = body.body.fire_ray(origin, direction).map_err(|e| e.to_string())? else { return Ok(None) };
+    let first = Shown::from(&h);
+    Ok(kept_material_from(&body.body, body.is_closed(), origin, direction, first, cuts)?.map(|hit| hit.depth()))
+}
+
 /// How far past a crossing the next ray starts, so it does not meet the same face again.
 const CROSSING_STEP: f64 = 1e-6;
 
@@ -266,6 +283,31 @@ impl Shown {
             Shown::Face { depth, .. } | Shown::Cap { depth, .. } => depth,
         }
     }
+}
+
+impl From<&solidcraft_kernel::RayPick> for Shown {
+    fn from(h: &solidcraft_kernel::RayPick) -> Self {
+        Self::Face { face: h.face, edge: h.edge, vertex: h.vertex, point: h.point, normal: h.normal, depth: h.depth }
+    }
+}
+
+/// The visible depth for a whole-part pick. A cap belongs to the same placement as the
+/// intercepted face. Its index identifies that placement only, never a selectable cap face.
+pub fn placement_hit(
+    body: &solidcraft_doc::ModelBody,
+    origin: Vec3,
+    direction: Vec3,
+    hit: &solidcraft_kernel::RayPick,
+    section: &[crate::SectionPlane],
+) -> std::result::Result<Option<(usize, f64)>, String> {
+    if section.is_empty() {
+        return Ok(Some((hit.face, hit.depth)));
+    }
+    let kept = kept_material_from(&body.body, body.is_closed(), origin, direction, Shown::from(hit), section)?;
+    Ok(kept.map(|h| match h {
+        Shown::Face { face, depth, .. } => (face, depth),
+        Shown::Cap { depth, .. } => (hit.face, depth),
+    }))
 }
 
 /// What the body first shows along the ray `(o, d)` under a Section Analysis (its cuts,
@@ -314,15 +356,17 @@ fn kept_material_from(
     // between them, so there is no cut face there (`t_lo < t_hi`), as the app has it.
     if let Some(plane) = through.filter(|_| closed && t_lo > 0.0 && t_lo < t_hi) {
         let p = o + d * t_lo;
-        let aabb = body.outline_bounds();
+        // Boundary curves alone can miss a bulging surface. An unavailable bound cannot rule a point out.
         let pad = 1e-3;
-        let in_box = !aabb.is_empty()
-            && p.x >= aabb.min.x - pad
-            && p.x <= aabb.max.x + pad
-            && p.y >= aabb.min.y - pad
-            && p.y <= aabb.max.y + pad
-            && p.z >= aabb.min.z - pad
-            && p.z <= aabb.max.z + pad;
+        let in_box = body.conservative_bounds().ok().is_none_or(|(aabb, _)| {
+            !aabb.is_empty()
+                && p.x >= aabb.min.x - pad
+                && p.x <= aabb.max.x + pad
+                && p.y >= aabb.min.y - pad
+                && p.y <= aabb.max.y + pad
+                && p.z >= aabb.min.z - pad
+                && p.z <= aabb.max.z + pad
+        });
         if in_box && keeps(p) && matches!(body.classify_point(p), Ok(solidcraft_kernel::PointClass::Inside)) {
             return Ok(Some(Shown::Cap { point: p, depth: t_lo, plane }));
         }

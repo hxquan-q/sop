@@ -807,7 +807,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     app.operations.rect = None;
     let now = frame_ms(ui.ctx());
     let mut rows = current(app);
-    if !app.preferences.operations_panel {
+    // A completed row still fades after the meshes are ready for a viewer picture.
+    if !app.preferences.operations_panel || (app.viewer.is_some() && app.is_clean()) {
         // Not shown, but the names are kept for `ui.operations`' list of those that ended.
         app.operations.shown.clear();
         app.operations.folded.clear();

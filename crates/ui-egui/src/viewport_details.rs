@@ -206,6 +206,10 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                         stacked: false,
                     });
                 }
+                if app.viewer.is_some() {
+                    details.caption = None;
+                    details.settings.retain(|setting| matches!(setting.id.as_str(), "offset" | "flip"));
+                }
                 details.actions.push(("section_edit".into(), tr(msg!("ui.edit_section_analysis"))));
             }
         }

@@ -295,6 +295,14 @@ struct Job {
     key: (usize, DisplayQuality, Step),
     holder: Holder,
     rx: std::sync::mpsc::Receiver<Refined>,
+    stop: solidcraft_kernel::Stop,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
 }
 
 /// What the refinement holds now (`ui.inspect` → `display_lod`).
@@ -521,6 +529,11 @@ impl Lod {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_pending(&mut self) {
+        self.jobs.clear();
+    }
+
     fn insert(&mut self, key: (usize, DisplayQuality, Step), holder: Holder, refined: Refined) {
         let bytes = ENTRY_BYTES + refined.as_ref().map_or(0, |(plan, mesh)| mesh_bytes(mesh) + plan.vertex_count() * 48 + mesh.triangles.len() * 12);
         self.cache.insert(key, Entry { _holder: holder, refined, bytes, used: self.clock });
@@ -569,9 +582,11 @@ impl Lod {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::channel();
+            let stop = solidcraft_kernel::Stop::new();
+            let job = stop.clone();
             let spawned = std::thread::Builder::new().name("display-refine".into()).spawn(move || {
                 let t0 = std::time::Instant::now();
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.refine(&body, q))).ok().flatten();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.within(|| step.refine(&body, q)))).ok().flatten();
                 log::debug!(
                     "refined {} {} steps{} in {:.1} ms",
                     body.name,
@@ -583,7 +598,7 @@ impl Lod {
                 let _ = tx.send(r);
             });
             match spawned {
-                Ok(_) => self.jobs.push(Job { key, holder, rx }),
+                Ok(_) => self.jobs.push(Job { key, holder, rx, stop }),
                 Err(e) => {
                     log::warn!("display refinement: {e}");
                     break;

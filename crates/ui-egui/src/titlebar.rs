@@ -17,7 +17,7 @@ pub fn window_action(app: &mut SolveApp, ctx: &egui::Context, action: &str) -> R
 
 /// Runs a title-bar action as SolidCraft does.
 pub(crate) fn run(app: &mut SolveApp, ctx: &egui::Context, action: WindowAction) {
-    if action == WindowAction::Close {
+    if action == WindowAction::Close && app.viewer.is_none() {
         // Unsaved designs are asked about first; the window closes once they are answered.
         crate::documents::request_quit(app);
         if !app.quit_requested {

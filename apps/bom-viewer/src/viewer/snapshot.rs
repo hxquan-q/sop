@@ -1,0 +1,407 @@
+//! Local, source-bound views. Studio resolves the names against its own occurrence tree.
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
+
+use solidcraft_engine::kernel::api::Vec3;
+use solidcraft_engine::schema::view_navigation::IsolateShow;
+use solidcraft_ui_egui::SolveApp;
+use solidcraft_viewport::{Camera, vec::Vec3Ops as _};
+use sop_model::{Projection, ViewerDisplay, ViewerFocus, ViewerMaterial, ViewerOthers, ViewerScope, ViewerSnapshot};
+
+use super::{Panel, Viewer, context::Focus, import};
+
+const MAX_VIEW: u64 = ViewerSnapshot::MAX_BYTES;
+const REVISION: &str = env!("SOLIDCRAFT_COMMIT");
+
+fn view_camera(camera: Camera) -> sop_model::Camera {
+    let perspective = camera.fov > 0.0;
+    sop_model::Camera {
+        eye: camera.eye().into(),
+        target: camera.target.into(),
+        up: camera.basis().1.into(),
+        projection: if perspective { Projection::Perspective } else { Projection::Orthographic },
+        scale: if perspective { camera.fov.to_degrees() } else { camera.half_height() * 2.0 },
+    }
+}
+
+fn camera_from(view: &sop_model::Camera, mut camera: Camera) -> Result<Camera, String> {
+    let invalid = "视图的相机参数无效";
+    camera.target = view.target.into();
+    let offset = Vec3::from(view.eye) - camera.target;
+    let back = offset.normalized().ok_or(invalid)?;
+    let up = Vec3::from(view.up).normalized().ok_or(invalid)?;
+    if up.dot(back).abs() > 1e-6 || view.scale <= 0.0 {
+        return Err(invalid.into());
+    }
+    camera.distance = offset.len();
+    camera.fov = match view.projection {
+        Projection::Orthographic => {
+            if (camera.distance * 0.8 - view.scale).abs() > view.scale * 1e-6 {
+                return Err(invalid.into());
+            }
+            0.0
+        }
+        Projection::Perspective => view.scale.to_radians(),
+    };
+    camera.with_frame(up.cross(back), back).filter(Camera::is_valid).ok_or_else(|| invalid.into())
+}
+
+/// A fixed vertical span loses the left and right sides of a saved view in a narrower window.
+fn restore_span(
+    mut camera: Camera,
+    saved: [u32; 2],
+    current: [u32; 2],
+    bounds: impl FnOnce() -> solidcraft_engine::geom::Aabb3,
+) -> Result<Camera, String> {
+    if saved.contains(&0) || current.contains(&0) {
+        return Err("装配或视图尺寸尚未就绪".into());
+    }
+    let aspect = |[w, h]: [u32; 2]| f64::from(w) / f64::from(h);
+    let ratio = aspect(saved) / aspect(current);
+    if ratio > 1.0 {
+        // The farthest visible point, not just the target plane, must retain its
+        // horizontal span at the same vertical field of view.
+        let mut depth = camera.distance;
+        if camera.fov > 0.0 {
+            let b = bounds();
+            if !b.is_empty() {
+                let back = camera.basis().2;
+                let far = Vec3::new(
+                    if back.x >= 0.0 { b.min.x } else { b.max.x },
+                    if back.y >= 0.0 { b.min.y } else { b.max.y },
+                    if back.z >= 0.0 { b.min.z } else { b.max.z },
+                );
+                depth += (camera.target - far).dot(back).max(0.0);
+            }
+        }
+        camera.distance += depth * (ratio - 1.0);
+    }
+    camera.is_valid().then_some(camera).ok_or_else(|| "视图的相机参数无效".to_owned())
+}
+
+fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMaterial]) -> Result<BTreeMap<u32, Vec<String>>, String> {
+    if view.version != ViewerSnapshot::VERSION {
+        return Err("不支持的视图版本".into());
+    }
+    if view.step_sha256 != source.assembly.sha256 || view.bom_sha256 != source.bom_sha256 {
+        return Err("视图与当前图纸或物料清单不一致".into());
+    }
+    if view.engine_revision != REVISION {
+        return Err("视图来自其他内核版本，请在原版本中打开".into());
+    }
+    if view.placement_index_sha256.as_ref().is_some_and(|hash| hash != &source.assembly.placement_index_sha256) {
+        return Err("视图与当前装配的安装位置不一致".into());
+    }
+    if view.transform_sha256.is_some() && view.transform_sha256 != source.assembly.transform_sha256 {
+        return Err("视图与当前装配的安装变换不一致".into());
+    }
+    let mut selection = BTreeMap::new();
+    for item in &view.focus {
+        let row = rows.iter().find(|r| r.bom_row == item.row).ok_or("视图中的物料不存在")?;
+        if item.part_no != row.part_no || item.state != row.state || item.occurrences.is_empty() {
+            return Err("物料或复核状态已变更".into());
+        }
+        let wanted: BTreeSet<_> = item.occurrences.iter().map(|o| &o.id).collect();
+        let actual: BTreeSet<_> = row.candidates.iter().flat_map(|g| &g.occurrences).collect();
+        if wanted.len() != item.occurrences.len()
+            || !wanted.is_subset(&actual)
+            || item.occurrences.iter().any(|o| source.assembly.names(&o.id) != Some(&o.path))
+        {
+            return Err("视图中的安装位置与当前装配不一致".into());
+        }
+        if selection.insert(item.row, item.occurrences.iter().map(|o| o.id.clone()).collect()).is_some() {
+            return Err("视图中的物料行重复".into());
+        }
+    }
+    Ok(selection)
+}
+
+impl Viewer {
+    pub(super) fn check_destination(&self, path: &Path) -> Result<(), String> {
+        let source = self.source.as_ref().ok_or("请先打开装配")?;
+        protect_sources(
+            path,
+            [source.assembly.step.as_path(), source.assembly.step_target.as_path()]
+                .into_iter()
+                .chain(source.bom.as_deref())
+                .chain(source.bom_target.as_deref()),
+        )
+    }
+
+    pub(super) fn snapshot(&self, app: &SolveApp) -> Result<ViewerSnapshot, String> {
+        let source = self.source.as_ref().ok_or("请先打开装配")?;
+        if REVISION.len() != 40 || !REVISION.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("此版本缺少可核对的内核标识，无法保存视图".into());
+        }
+        self.panel.validate_labels()?;
+        if self.editing() || self.display_error.is_some() || app.viewport.picking_part() {
+            return Err("请先完成选择和标注，确认模型显示正常".into());
+        }
+        if !app.session.section.is_empty() || !app.session.pending_moves.is_empty() || !app.session.exploded.is_empty() {
+            return Err("请先退出剖切和爆炸视图".into());
+        }
+        if app.is_loading_parts() || self.viewport.contains(&0) {
+            return Err("装配仍在加载".into());
+        }
+        let mut focus = Vec::new();
+        for (&key, ids) in self.panel.selected() {
+            let row = self.rows.iter().find(|r| r.bom_row == key).ok_or("找不到已选行")?;
+            let mut occurrences = Vec::new();
+            for id in ids {
+                occurrences.push(source.assembly.placement(id)?);
+            }
+            focus.push(ViewerFocus { row: key, part_no: row.part_no.clone(), state: row.state, occurrences });
+        }
+        let mut display = ViewerDisplay {
+            scope: ViewerScope::Parts,
+            references: Vec::new(),
+            hidden: Vec::new(),
+            opacity: 100,
+            locator: false,
+            others: match app.preferences.isolate_others {
+                IsolateShow::Hidden => ViewerOthers::Hidden,
+                IsolateShow::Transparent => ViewerOthers::Transparent,
+                IsolateShow::Wireframe => ViewerOthers::Wireframe,
+            },
+            style: app.ui.visual_style,
+            auto_colors: self.panel.automatic(),
+            summaries: self.panel.summary_default(),
+            rows: self.panel.save_styles(&self.rows),
+            notes: self.panel.save_notes(&source.assembly)?,
+        };
+        self.focus.save_context(&source.assembly, &mut display)?;
+        Ok(ViewerSnapshot {
+            version: ViewerSnapshot::VERSION,
+            title: self.panel.picture_name(&self.rows, &app.session.doc.name).chars().take(120).collect(),
+            step_sha256: source.assembly.sha256.clone(),
+            bom_sha256: source.bom_sha256.clone(),
+            engine_revision: REVISION.into(),
+            placement_index_sha256: Some(source.assembly.placement_index_sha256.clone()),
+            transform_sha256: source.assembly.transform_sha256.clone(),
+            camera: view_camera(Camera { fov: app.view_fov(), ..app.cam }),
+            viewport: self.viewport,
+            focus,
+            display: Some(display),
+        })
+    }
+
+    pub(super) fn restore_view(&mut self, app: &mut SolveApp, view: &ViewerSnapshot) -> Result<(), String> {
+        if self.editing() || self.picture.is_some() {
+            return Err("请先完成点选、标注或存图".into());
+        }
+        if app.is_loading_parts() {
+            return Err("装配或视图尺寸尚未就绪".into());
+        }
+        let source = self.source.as_ref().ok_or("请先打开装配")?;
+        let selection = resolve(view, source, &self.rows)?;
+        let mut camera = camera_from(&view.camera, app.cam)?;
+        if camera.fov > 0.0 && (camera.fov - solidcraft_ui_egui::prefs::perspective_fov(&app.preferences)).abs() > 1e-8 {
+            return Err("透视视场角与当前设置不一致".into());
+        }
+        let mut panel = Panel::new(source.bom_sha256.is_some());
+        panel.assembly(app);
+        panel.restore_selection(selection);
+        let mut focus = Focus::default();
+        let mut others = IsolateShow::Hidden;
+        if let Some(display) = &view.display {
+            focus = Focus::restore(&source.assembly, display)?;
+            panel.restore_styles(&self.rows, display)?;
+            panel.restore_notes(&display.notes, &source.assembly, app)?;
+            others = match display.others {
+                ViewerOthers::Hidden => IsolateShow::Hidden,
+                ViewerOthers::Transparent => IsolateShow::Transparent,
+                ViewerOthers::Wireframe => IsolateShow::Wireframe,
+            };
+        }
+        // Keep the current panel and visibility until all names and kernel updates succeed.
+        let paths = focus.paths(&panel);
+        let visibility = app.session.visibility.clone();
+        let mut previous = self.focus.clone();
+        if let Err(error) = previous
+            .reset(app)
+            .and_then(|()| import::isolate(&mut app.session, &paths))
+            .and_then(|()| focus.refresh(app, &mut panel))
+            .and_then(|()| {
+                camera = restore_span(camera, view.viewport, self.viewport, || solidcraft_ui_egui::viewport::view_bounds(app))?;
+                Ok(())
+            })
+            .and_then(|()| self.clear_display_tools(app))
+            .and_then(|()| panel.try_refresh_colours(app, true).map(|_| ()))
+        {
+            app.session.visibility = visibility;
+            return Err(error);
+        }
+        if panel.no_placement_colours() {
+            app.set_viewer_colours(BTreeMap::new());
+        }
+        self.focus = focus;
+        self.panel = panel;
+        self.locator = Default::default();
+        app.preferences.isolate_others = others;
+        if let Some(display) = &view.display {
+            app.ui.visual_style = display.style;
+        }
+        self.positions = None;
+        self.shown = paths;
+        self.display_error = None;
+        self.remember_display(app);
+        app.session.clear_selection();
+        app.cancel_view_animation();
+        app.ui.auto_ortho_faces = false;
+        app.ui.perspective = camera.fov > 0.0;
+        app.cam = camera;
+        Ok(())
+    }
+
+    pub(crate) fn save_view(&self, app: &mut SolveApp) {
+        let view = match self.snapshot(app) {
+            Ok(view) => view,
+            Err(error) => return app.set_status(error, true),
+        };
+        let Some(path) = dialog().set_file_name(format!("{}.view.json", view.title)).save_file() else { return };
+        match self.check_destination(&path).and_then(|()| write(&path, &view)) {
+            Ok(()) => app.set_status(format!("视图已保存 · {}", view.title), false),
+            Err(error) => app.set_status(error, true),
+        }
+    }
+
+    pub(crate) fn load_view(&mut self, app: &mut SolveApp) {
+        let Some(path) = dialog().pick_file() else { return };
+        self.read_view(app, &path);
+    }
+
+    pub(super) fn read_view(&mut self, app: &mut SolveApp, path: &Path) {
+        match read(path).and_then(|view| self.restore_view(app, &view)) {
+            Ok(()) => app.set_status("已载入视图".to_owned(), false),
+            Err(error) => app.set_status(error, true),
+        }
+    }
+}
+
+fn protect_sources<'a>(path: &Path, sources: impl Iterator<Item = &'a Path>) -> Result<(), String> {
+    let dest = match path.canonicalize() {
+        Ok(dest) => dest,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("无法核对保存位置：{error}")),
+    };
+    for source in sources {
+        let input = source.canonicalize().map_err(|e| format!("无法核对原件：{e}"))?;
+        if input == dest {
+            return Err("不能覆盖装配图或物料清单原件".into());
+        }
+    }
+    Ok(())
+}
+
+fn dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new().add_filter("装配视图", &["json"])
+}
+
+pub(super) fn write(path: &Path, view: &ViewerSnapshot) -> Result<(), String> {
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        return Err("请使用 .json 文件保存视图".into());
+    }
+    let replace = path.try_exists().map_err(|e| format!("无法核对保存位置：{e}"))?;
+    let bytes = serde_json::to_vec_pretty(view).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_VIEW {
+        return Err("视图超过 16 MB，请减少选件".into());
+    }
+    publish(path, &bytes, replace).map_err(|e| format!("视图保存失败：{e}"))
+}
+
+pub(super) fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    use solidcraft_engine::io::safe_write;
+    // Only replace a file for which the native dialog could have confirmed an overwrite.
+    let result = if replace { safe_write::write_atomic_no_follow(path, bytes) } else { safe_write::create_atomic(path, bytes) };
+    result.map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "同名文件已创建，请另选文件名".into(),
+        _ => error.to_string(),
+    })
+}
+
+pub(super) fn read(path: &Path) -> Result<ViewerSnapshot, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|file| file.take(MAX_VIEW + 1).read_to_end(&mut bytes)).map_err(|e| format!("视图读取失败：{e}"))?;
+    if bytes.len() as u64 > MAX_VIEW {
+        return Err("视图超过 16 MB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("视图格式无效：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_viewport::StandardView;
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_view_or_picture_cannot_replace_an_input_through_a_link() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let folder = std::env::temp_dir().join(format!("bom-save-check-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let original = folder.join("source.json");
+        std::fs::write(&original, b"source")?;
+        let step = folder.join("assembly.step");
+        symlink(&original, &step)?;
+        assert!(protect_sources(&original, [step.as_path()].into_iter()).is_err());
+        for name in ["detail.view.json", "figure.png"] {
+            let alias = folder.join(name);
+            symlink(&step, &alias)?;
+            assert!(protect_sources(&alias, [step.as_path()].into_iter()).is_err());
+            assert!(solidcraft_engine::io::safe_write::write_atomic_no_follow(&alias, b"output").is_err());
+        }
+        let input = step.canonicalize()?;
+        std::fs::remove_file(&step)?;
+        let next = folder.join("other.step");
+        std::fs::write(&next, b"next")?;
+        symlink(&next, &step)?;
+        assert!(protect_sources(&original, [step.as_path(), input.as_path()].into_iter()).is_err());
+        assert!(publish(&original, b"late capture", false).is_err());
+        assert_eq!(std::fs::read(&original)?, b"source");
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_a_wide_view_keeps_its_target_plane_visible() {
+        for fov in [0.0, std::f64::consts::FRAC_PI_4] {
+            let camera = Camera { fov, ..Camera::default() };
+            let wide = [1600, 800];
+            let narrow = [600, 800];
+            let empty = || solidcraft_engine::geom::Aabb3::EMPTY;
+            let fitted = restore_span(camera, wide, narrow, empty).unwrap();
+            assert!((fitted.half_height() * 0.75 - camera.half_height() * 2.0).abs() < 1e-9);
+            assert_eq!(fitted.target, camera.target);
+            assert_eq!(restore_span(camera, narrow, wide, empty).unwrap(), camera);
+            assert!(restore_span(camera, wide, [0, 500], empty).is_err());
+        }
+    }
+
+    #[test]
+    fn narrowing_a_perspective_view_preserves_the_back_of_the_assembly() {
+        let original = Camera { distance: 100.0, fov: std::f64::consts::FRAC_PI_4, ..Camera::default() };
+        let far = original.target - original.basis().2 * 50.0;
+        let fitted = restore_span(original, [1600, 800], [800, 800], || solidcraft_engine::geom::Aabb3 { min: far, max: far }).unwrap();
+        assert!((fitted.distance - 250.0).abs() < 1e-9);
+        assert_eq!(fitted.fov, original.fov);
+    }
+
+    #[test]
+    fn views_keep_the_eye_and_screen_up_at_the_poles_and_after_roll() {
+        for view in [StandardView::Top, StandardView::Bottom, StandardView::Iso] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            camera.roll_by(0.7);
+            camera.pan(12.0, 17.0, 650.0);
+            let saved = view_camera(camera);
+            let next = camera_from(&saved, Camera::default()).unwrap();
+            assert!(next.eye().dist(camera.eye()) < 1e-8);
+            assert!(next.basis().1.dist(camera.basis().1) < 1e-8);
+            assert_eq!(next.target, camera.target);
+            let mut invalid = saved;
+            invalid.eye = invalid.target;
+            assert!(camera_from(&invalid, camera).is_err());
+        }
+    }
+}

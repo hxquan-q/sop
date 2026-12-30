@@ -2141,6 +2141,7 @@ fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
 /// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
 /// views upload again when shown (`switch_to`).
 pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.forget_viewer_picture();
     app.viewport.invalidate_view_uploads();
     for look in app.docs.navigation.values_mut() {
         look.scenes = Default::default();
@@ -2159,6 +2160,7 @@ pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
         }
     }
     let mut slots = vec![0];
+    slots.extend(app.viewport.viewer_picture_slot());
     collect(&app.docs.views, &mut app.docs.navigation, &mut slots);
     for slot in app.docs.slots.iter_mut().flatten() {
         collect(&slot.views, &mut slot.navigation, &mut slots);
@@ -3066,7 +3068,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
 
 /// `session` in place of the active design (`fresh`: a design of its own, framed, in a tab
 /// numbered anew; otherwise the same design, its tab, views and camera kept).
-fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool {
+pub(crate) fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool {
     if let Err(error) = session.plugin_state.publish_user_settings() {
         app.set_status(error.to_string(), true);
         return false;
@@ -3080,7 +3082,19 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
     crate::stand_up::clear_offer(app);
-    app.session.replace_design(session);
+    let viewer_open = fresh && app.viewer.is_some() && app.open_meshing_next;
+    if viewer_open {
+        app.cancel_computing();
+        let mut old = app.session.replace_design_keeping_old(session);
+        old.release_for_close();
+        app.open_meshing = None;
+        ViewMotion::default().swap(app);
+        forget_closed(app);
+        crate::browser::forget_model(app);
+        free_off_window(old);
+    } else {
+        app.session.replace_design(session);
+    }
     release_panels(app);
     forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
@@ -3110,6 +3124,10 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     }
     *app.forms_prototype = Default::default();
     crate::forms_prototype::opened(app);
+    if viewer_open {
+        // The read-only host will frame the part outlines in its own opening orientation.
+        return true;
+    }
     if fresh {
         app.fit_view();
     }
@@ -4235,7 +4253,7 @@ pub(crate) struct WindowTitle {
 }
 
 impl WindowTitle {
-    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str, kernel: Option<&str>) -> Option<String> {
+    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str, kernel: Option<&str>, viewer: Option<&str>) -> Option<String> {
         let unchanged = self.kernel.as_deref() == kernel
             && match (&self.design, name) {
                 (None, None) => true,
@@ -4250,6 +4268,7 @@ impl WindowTitle {
         self.kernel = kernel.map(str::to_owned);
         // The kernel the designs are built on, when it is not solidcore (Preferences' Kernel).
         let app = match kernel {
+            _ if viewer.is_some() => viewer.unwrap_or_default().to_owned(),
             Some(kernel) => format!("SolidCraft ({kernel})"),
             None => "SolidCraft".into(),
         };
@@ -4283,7 +4302,9 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
     let kernel = solidcraft_engine::kernel::held_kernel::first();
-    if let Some(title) = app.window_title.update(name, shown_unsaved(app), &app.preferences.language, kernel.as_deref()) {
+    let viewer = app.viewer.as_ref().map(|viewer| viewer.borrow().name().to_owned());
+    let dirty = viewer.is_none() && shown_unsaved(app);
+    if let Some(title) = app.window_title.update(name, dirty, &app.preferences.language, kernel.as_deref(), viewer.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 }
@@ -6235,19 +6256,19 @@ mod tests {
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
         crate::i18n::install();
         let mut title = WindowTitle::default();
-        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
-        assert!(title.update(Some("Plate"), false, "en", None).is_none());
-        assert_eq!(title.update(Some("Plate"), true, "en", None).as_deref(), Some("Plate * — SolidCraft"));
-        assert_eq!(title.update(None, true, "en", None).as_deref(), Some("SolidCraft"));
-        assert!(title.update(None, false, "fr", None).is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None, None).as_deref(), Some("Plate — SolidCraft"));
+        assert!(title.update(Some("Plate"), false, "en", None, None).is_none());
+        assert_eq!(title.update(Some("Plate"), true, "en", None, None).as_deref(), Some("Plate * — SolidCraft"));
+        assert_eq!(title.update(None, true, "en", None, None).as_deref(), Some("SolidCraft"));
+        assert!(title.update(None, false, "fr", None, None).is_none());
         // A design named like a feature keeps its name; one never named is translated (#42127).
-        assert_eq!(title.update(Some("Wedge2"), false, "de", None).as_deref(), Some("Wedge2 — SolidCraft"));
-        assert_eq!(title.update(Some("Untitled"), false, "de", None).as_deref(), Some("Ohne Titel — SolidCraft"));
+        assert_eq!(title.update(Some("Wedge2"), false, "de", None, None).as_deref(), Some("Wedge2 — SolidCraft"));
+        assert_eq!(title.update(Some("Untitled"), false, "de", None, None).as_deref(), Some("Ohne Titel — SolidCraft"));
         // The kernel the designs are built on, when it is not solidcore, and back.
-        assert_eq!(title.update(Some("Plate"), false, "en", Some("other")).as_deref(), Some("Plate — SolidCraft (other)"));
-        assert!(title.update(Some("Plate"), false, "en", Some("other")).is_none());
-        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
-        assert_eq!(title.update(None, false, "en", Some("other")).as_deref(), Some("SolidCraft (other)"));
+        assert_eq!(title.update(Some("Plate"), false, "en", Some("other"), None).as_deref(), Some("Plate — SolidCraft (other)"));
+        assert!(title.update(Some("Plate"), false, "en", Some("other"), None).is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None, None).as_deref(), Some("Plate — SolidCraft"));
+        assert_eq!(title.update(None, false, "en", Some("other"), None).as_deref(), Some("SolidCraft (other)"));
     }
 
     #[test]

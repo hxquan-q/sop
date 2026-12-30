@@ -308,12 +308,17 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
             let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
             let palette_shortcut = crate::keymap::display_for(app, "ui.palette");
+            let viewer = app.viewer.clone();
+            let name = viewer.as_ref().map_or_else(|| "SolidCraft".to_owned(), |viewer| viewer.borrow().name().to_owned());
             // Narrow windows retain Save; Undo and Redo remain available from their shortcuts and menus.
             let bar = app_bar::AppBar {
                 items: Some(&preview_layout),
                 quick_ids: &quick_ids,
-                mark: &|painter, at| solidcraft_look::glyphs::brand_mark(painter, at),
-                name: "SolidCraft",
+                mark: &|painter, at| match &viewer {
+                    Some(viewer) => viewer.borrow().mark(painter, at),
+                    None => solidcraft_look::glyphs::brand_mark(painter, at),
+                },
+                name: &name,
                 leading: crate::parts_library::available(app).then_some(vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT)),
                 home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false },
                 file: tr!(app, "ui.file"),
@@ -453,7 +458,11 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if customizing {
                         ui.set_opacity(0.55);
                     }
-                    crate::documents::tabs(app, ui, r, out.tabs_start, tabs_end);
+                    if app.viewer.is_some() {
+                        viewer_title(app, ui, tabs_rect);
+                    } else {
+                        crate::documents::tabs(app, ui, r, out.tabs_start, tabs_end);
+                    }
                 });
             });
             if let Some(at) = out.assistant {
@@ -756,7 +765,7 @@ fn file_menu(app: &mut SolveApp, ctx: &egui::Context) {
     if !ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         return;
     }
-    let rows = file_rows(app);
+    let rows = app.with_viewer(|viewer, app| viewer.file_rows(app)).unwrap_or_else(|| file_rows(app));
     let at = pos2(ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("sc_file_menu_x"))).unwrap_or(100.0), APP_BAR_HEIGHT);
     let just_opened = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("sc_file_menu_opened"))) == Some(ctx.cumulative_pass_nr());
     let anchor = ctx
@@ -764,12 +773,25 @@ fn file_menu(app: &mut SolveApp, ctx: &egui::Context) {
         .filter(|rect| rect.is_finite() && rect.is_positive())
         .map_or(crate::ui_kit::MenuAnchor::Point(at), crate::ui_kit::MenuAnchor::Rect);
     let out = crate::ui_kit::Menu::popup(ctx, egui::Id::unique("sc_file_area"), anchor, &rows, just_opened);
-    if let Some(chosen) = out.picked {
+    if let Some(chosen) = out.picked
+        && app.with_viewer(|viewer, app| viewer.run_file_row(app, ctx, &chosen.id)).is_none()
+    {
         run_file_row(app, &chosen.id);
     }
     if out.close {
         ctx.data_mut(|d| d.insert_temp(id, false));
     }
+}
+
+/// A viewer has one document, so its name stands where the design tabs would.
+fn viewer_title(app: &SolveApp, ui: &mut egui::Ui, rect: Rect) {
+    if app.home.open {
+        return;
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let name = egui::RichText::new(&app.session.doc.name).size(t.font_body).color(t.app_bar_text);
+    // Not selectable: the bar under it moves the window.
+    ui.put(rect, egui::Label::new(name).truncate().selectable(false).halign(egui::Align::Min));
 }
 
 /// The File menu's rows, each named by what it runs ([`run_file_row`]).
@@ -2445,6 +2467,10 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             }
         }
         app.shell.cards = vec![ws, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max)];
+        if app.viewer.is_some() {
+            app.with_viewer(|viewer, app| viewer.ribbon(app, ui, ws, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max)));
+            return None;
+        }
         if crate::render_workspace::active(app) {
             ui.set_clip_rect(ui.clip_rect().intersect(r));
         }

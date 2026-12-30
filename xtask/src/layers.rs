@@ -162,6 +162,7 @@ pub const TABLE: &[(&str, Class)] = &[
     // the views of a design as plain data: kinds, the set a design keeps open, the saved form (no UI toolkit)
     ("views", Class::Shared),
     // apps and tooling
+    ("bom-viewer", Class::Exempt),
     ("solidcraft", Class::Exempt),
     ("cli", Class::Exempt),
     ("quicklook", Class::Exempt),
@@ -1129,7 +1130,19 @@ pub fn window_features_check(manifests: &[(String, String)]) -> Vec<String> {
             }
             seen.push(name);
         }
-        for feature in wanted.iter().filter(|f| !on.contains(f)) {
+        // The offline STEP viewer shares the window and the geometry kernel. It has no
+        // statistics, Convert Mesh or other CAD format workflows. Check both directions:
+        // adding one back is a regression, as is forgetting a new window default.
+        let viewer = *file == "apps/bom-viewer/Cargo.toml";
+        let from_workspace = dep.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+        if viewer && dep.get("default-features").and_then(toml::Value::as_bool).unwrap_or(!from_workspace) {
+            errors.push(format!("{file}: the offline STEP viewer must disable `{UI_CRATE}` default features"));
+        }
+        let excluded = |name: &str| viewer && matches!(name, "default" | "usage-stats" | "mesh-convert" | "cadir");
+        for feature in on.iter().filter(|f| excluded(f)) {
+            errors.push(format!("{file}: the offline STEP viewer must not enable `{UI_CRATE}/{feature}`"));
+        }
+        for feature in wanted.iter().filter(|f| !excluded(f) && !on.contains(f)) {
             errors.push(format!(
                 "{file}: its default build leaves out `{UI_CRATE}/{feature}`, so what the window has behind `{feature}` is missing from the app while {UI_CRATE}'s own tests have it; add it to the app's `{feature}` feature"
             ));
@@ -1787,6 +1800,32 @@ mod tests {
         // An app without the window has nothing to turn on; a missing window crate is said.
         assert!(window_features_check(&m("[dependencies]\nsolidcraft-engine = { workspace = true }\n")).is_empty());
         assert_eq!(window_features_check(&[]).len(), 1);
+    }
+
+    #[test]
+    fn viewer_keeps_the_kernel_and_rejects_telemetry_and_unused_converters() {
+        let check = |features: &str| {
+            let ui = "[package]\nname='solidcraft-ui-egui'\n[features]\ndefault=['solidcore','usage-stats','mesh-convert','cadir']";
+            let viewer = format!("[dependencies]\nsolidcraft-ui-egui={{workspace=true,features=[{features}]}}");
+            window_features_check(&[("crates/ui-egui/Cargo.toml".into(), ui.into()), ("apps/bom-viewer/Cargo.toml".into(), viewer)])
+        };
+        assert!(check("'solidcore'").is_empty());
+        assert!(check("").iter().any(|message| message.contains("solidcraft-ui-egui/solidcore")));
+        for feature in ["default", "usage-stats", "mesh-convert", "cadir"] {
+            let errors = check(&format!("'solidcore','{feature}'"));
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains(feature));
+        }
+    }
+
+    #[test]
+    fn viewer_cannot_restore_the_whole_window_via_default_features() {
+        let ui = "[package]\nname='solidcraft-ui-egui'\n[features]\ndefault=['solidcore','usage-stats']";
+        for dep in ["workspace=true,default-features=true", "path='../../crates/ui-egui'"] {
+            let viewer = format!("[dependencies]\nsolidcraft-ui-egui={{{dep},features=['solidcore']}}");
+            let errors = window_features_check(&[("crates/ui-egui/Cargo.toml".into(), ui.into()), ("apps/bom-viewer/Cargo.toml".into(), viewer)]);
+            assert!(errors.iter().any(|message| message.contains("default features")));
+        }
     }
 
     /// The apps as they are in the repository.

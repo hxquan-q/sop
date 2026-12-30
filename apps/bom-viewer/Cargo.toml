@@ -1,0 +1,39 @@
+[package]
+name = "bom-viewer"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["fast-alloc"]
+bench-view = ["dep:sha2"]
+fast-alloc = ["dep:mimalloc"]
+
+[dependencies]
+solidcraft-engine = { workspace = true, features = ["solidcore"] }
+solidcraft-engine-app = { workspace = true, features = ["solidcore"] }
+solidcraft-ui-egui = { workspace = true, features = ["solidcore"] }
+solidcraft-ui-kit.workspace = true
+solidcraft-theme.workspace = true
+solidcraft-ui-text.workspace = true
+solidcraft-look.workspace = true
+solidcraft-viewport.workspace = true
+solidcraft-viewport-gpu.workspace = true
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "wayland", "x11", "clipboard"] }
+egui.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+rfd.workspace = true
+sop-ingest = { path = "../../vendor/sop-studio/crates/sop-ingest" }
+sop-model = { path = "../../vendor/sop-studio/crates/sop-model" }
+
+[build-dependencies]
+sha2 = { workspace = true }
+embed-resource = "3.0.11"
+
+[target.'cfg(windows)'.dependencies]
+mimalloc = { version = "=3.7.3", default-features = false, optional = true }

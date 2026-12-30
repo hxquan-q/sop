@@ -608,6 +608,8 @@ impl Default for Camera {
 }
 
 impl Camera {
+    const POLE: f64 = 1e-10;
+
     /// Direction from the target toward the eye.
     pub fn back(&self) -> Vec3 {
         let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
@@ -907,8 +909,10 @@ impl Camera {
     pub fn with_frame(&self, right: Vec3, back: Vec3) -> Option<Camera> {
         let back = back.normalized()?;
         let framed = self.to_frame(back);
-        let yaw = if framed.x.hypot(framed.y) < 1e-10 { self.yaw } else { (-framed.x).atan2(-framed.y) };
-        let pitch = framed.z.clamp(-1.0, 1.0).asin();
+        let horizontal = framed.x.hypot(framed.y);
+        let yaw = if horizontal < Self::POLE { self.yaw } else { (-framed.x).atan2(-framed.y) };
+        // Near a pole z rounds to ±1 before the horizontal component disappears.
+        let pitch = framed.z.atan2(horizontal);
         let base_right = self.from_frame(Vec3::new(yaw.cos(), -yaw.sin(), 0.0));
         let base_up = back.cross(base_right).normalized()?;
         let roll = right.dot(base_up).atan2(right.dot(base_right));
@@ -1063,7 +1067,7 @@ impl Camera {
         // the heading, so a square Top or Bottom is stored upright as before: other code reads
         // the heading alone there, and an upright view keeps the usual glide (#21480).
         let pole = to.pitch.signum();
-        if (to.pitch.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 && to.roll != 0.0 {
+        if to.pitch.cos().abs() < Self::POLE && to.roll != 0.0 {
             let yaw = to.yaw - pole * to.roll;
             to.yaw = yaw.sin().atan2(yaw.cos());
             to.roll = 0.0;
@@ -1981,6 +1985,8 @@ mod tests {
         use std::f64::consts::{FRAC_PI_2, PI};
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
         let frame = |c: &Camera| c.basis();
+        let almost_up = Vec3::new(0.0, 9e-10, 1.0);
+        assert!(near(Camera::default().turned_to(almost_up, false).back(), almost_up));
         // With a design frame of its own, upright means along its top (here the world's X): the
         // world's Z is a side there, and the view stays upright turning to it.
         let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();

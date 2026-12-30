@@ -211,6 +211,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
             reset: tr!(app, "navbar.custom.reset").to_owned(),
             remove: tr!(app, "navbar.custom.remove_bar").to_owned(),
         },
+        customisable: app.viewer.is_none(),
     };
     let mut opened = None;
     let action = nav_bar::show_requested(

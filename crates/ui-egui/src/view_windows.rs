@@ -873,6 +873,7 @@ pub(crate) fn show_clean(app: &mut SolveApp, ui: &mut Ui) {
     app.viewport.host_confirm = None;
     let mut scene = ui.new_child(egui::UiBuilder::new().id_salt("clean_workspace").max_rect(rect));
     app.show_workspace(&mut scene);
+    app.viewer_overlay(&mut scene, rect);
     crate::view_tiles::focus_pressed(app);
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);

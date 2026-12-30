@@ -1,0 +1,332 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::Quantity;
+
+/// accentModel 多焦点装配图按标签前缀分组：前缀、颜色、中文色名，前缀相同即同色。
+pub const LABEL_GROUP_COLORS: &[(&str, &str, &str)] = &[
+    ("1:", "#EAB308", "黄"),
+    ("2:", "#DC2626", "红"),
+    ("3:", "#16A34A", "绿"),
+    ("4:", "#2563EB", "蓝"),
+    ("5:", "#9333EA", "紫"),
+    ("6:", "#E8590C", "橙"),
+    ("7:", "#0891B2", "青"),
+    ("8:", "#DB2777", "粉"),
+];
+
+/// 一行生产 BOM 与 STEP 实例对得上的程度。只有 matched 和 confirmed 能直接出图、当身份依据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BomMatchState {
+    /// 图号（含版次）完全一致或命中受控别名，没有其他行争用；整机用量按件计时件数也相等。
+    Matched,
+    /// 工程师确认过，且 STEP 原件和 BOM 行都没变。
+    Confirmed,
+    /// 有候选但对不上，等工程师复核。
+    NeedsReview,
+    NotFound,
+}
+
+impl BomMatchState {
+    /// 可以直接出图、指认和当身份依据。
+    pub fn is_settled(self) -> bool {
+        matches!(self, Self::Matched | Self::Confirmed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BomDifferenceField {
+    DrawingNo,
+    Revision,
+    Name,
+    Specification,
+    Count,
+    /// 候选实例也是其他行的候选；model 写那些行。
+    Contested,
+}
+
+/// 一项对不上的内容。为 null 表示那一边没有写。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomDifference {
+    pub field: BomDifferenceField,
+    pub bom: Option<String>,
+    pub model: Option<String>,
+}
+
+/// 同一个组件定义、同一条理由的候选实例。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomCandidateGroup {
+    pub component: String,
+    pub count: u32,
+    pub occurrences: Vec<String>,
+    /// 可直接显示的候选理由。
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BomReviewVerdict {
+    Confirmed,
+    /// 不是这个零件，不再作为这一行的候选。
+    Rejected,
+    /// 撤回这一行此前的全部裁定。
+    Withdrawn,
+}
+
+/// 工程师的一次裁定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomReviewDecision {
+    pub verdict: BomReviewVerdict,
+    pub occurrences: Vec<String>,
+    pub by: String,
+    pub at: String,
+}
+
+/// 提交裁定。两个摘要照抄复核表，原件或 BOM 行变了就拒绝；occurrences 取自该行当前候选，撤回时为空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct BomReviewRequest {
+    pub verdict: BomReviewVerdict,
+    pub occurrences: Vec<String>,
+    pub step_sha256: String,
+    pub bom_evidence_sha256: String,
+    pub by: String,
+}
+
+/// 存库的一行裁定，绑定 STEP 摘要和 BOM 行证据，证据变了就不再生效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BomReview {
+    pub bom_row: u32,
+    pub bom_evidence_sha256: String,
+    pub step_sha256: String,
+    pub decisions: Vec<BomReviewDecision>,
+}
+
+impl BomReview {
+    pub fn occurrences(&self, verdict: BomReviewVerdict) -> impl Iterator<Item = &str> {
+        self.decisions
+            .iter()
+            .filter(move |decision| decision.verdict == verdict)
+            .flat_map(|decision| &decision.occurrences)
+            .map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomLineReview {
+    pub bom_row: u32,
+    pub part_no: String,
+    pub name: String,
+    pub drawing_no: Option<String>,
+    pub specification: Option<String>,
+    pub qty_product: Option<Quantity>,
+    /// 提交裁定时照抄。
+    pub bom_evidence_sha256: String,
+    pub state: BomMatchState,
+    /// matched 和 confirmed 时是认定的实例，needsReview 时是候选。上下级重复的只留最外层。
+    pub candidates: Vec<BomCandidateGroup>,
+    /// 全部候选的件数。
+    pub count: u32,
+    pub differences: Vec<BomDifference>,
+    /// 现在有效的裁定。
+    pub decisions: Vec<BomReviewDecision>,
+    /// 以前的裁定因 STEP 原件或 BOM 行变化而失效。
+    pub expired: bool,
+}
+
+impl BomLineReview {
+    pub fn occurrences(&self) -> impl Iterator<Item = &str> {
+        self.candidates
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .map(String::as_str)
+    }
+}
+
+/// 没有归到任何 BOM 行的组件定义，只供人参考。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnassignedComponent {
+    pub component: String,
+    pub count: u32,
+}
+
+/// 生产 BOM 逐行的复核表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomReviewReport {
+    /// 提交裁定时照抄。
+    pub step_sha256: String,
+    pub rows: Vec<BomLineReview>,
+    pub unassigned: Vec<UnassignedComponent>,
+}
+
+/// 独立查看器只读选件，不带项目复核的裁定和写入凭据。
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ViewerMaterial {
+    pub bom_row: u32,
+    pub part_no: String,
+    pub drawing_no: Option<String>,
+    pub name: String,
+    pub specification: Option<String>,
+    pub qty_product: Option<Quantity>,
+    pub state: BomMatchState,
+    pub candidates: Vec<BomCandidateGroup>,
+    pub differences: Vec<BomDifference>,
+}
+
+/// 同次导出的只读模型与装配清单。实体数只核对显示文件完整性，不作生产用量。
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ViewerAssembly {
+    pub model: String,
+    pub body_count: usize,
+    pub rows: Vec<ViewerMaterial>,
+}
+
+/// 桌面查看器的装配视图，出图前须在项目中重新核对。
+/// version 为格式版本，title 为局部图标题，engine_revision 为 SolidCraft 的 40 位提交标识。
+/// step_sha256 和 bom_sha256 取自原件，没加载 BOM 时后者为空。
+/// placement_index_sha256 是全部实例路径、组件定义名和名称链的摘要，用于核对不同内核的默认命名。
+/// transform_sha256 绑定每个放置的父组件、组件定义和局部变换，逐层确定全部安装位置。
+/// camera 记录眼位、目标和屏幕上方向，scale 为正交视口高度或透视竖直视场角（度）。
+/// viewport 按宽、高记录像素数，focus 按 BOM 行列出选中的安装位置。
+/// display 保存桌面查看器的显示设置。出图只接收明选的焦点和参照，重新计算可见性和标注。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerSnapshot {
+    pub version: u32,
+    pub title: String,
+    pub step_sha256: String,
+    pub bom_sha256: Option<String>,
+    pub engine_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub placement_index_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transform_sha256: Option<String>,
+    pub camera: crate::Camera,
+    pub viewport: [u32; 2],
+    pub focus: Vec<ViewerFocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display: Option<ViewerDisplay>,
+}
+
+impl ViewerSnapshot {
+    pub const VERSION: u32 = 1;
+    pub const MAX_BYTES: u64 = 16 << 20;
+}
+
+/// row 为生产 BOM 行号，未加载 BOM 时仅为查看器的临时索引。part_no 为该行料号。
+/// state 为选件时的匹配状态，复核以项目为准。occurrences 只含本次选中的实例。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerFocus {
+    pub row: u32,
+    pub part_no: String,
+    pub state: crate::BomMatchState,
+    pub occurrences: Vec<ViewerPlacement>,
+}
+
+/// id 为以 / 分隔的完整数字路径，跨引擎版本可能变化。
+/// path 为从最外层到所选实例的完整名称链，用于在项目中重定位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerPlacement {
+    pub id: String,
+    pub path: Vec<String>,
+}
+
+/// Parts 仅显示选件，Assembly 以整机为背景，Detail 带入手选的参照件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewerScope {
+    Parts,
+    Assembly,
+    Detail,
+}
+
+/// 隔离选件时，其余实例的显示方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewerOthers {
+    Hidden,
+    Transparent,
+    Wireframe,
+}
+
+/// references 是背景件，hidden 是暂时隐藏的遮挡件，opacity 为背景不透明度百分比。
+/// locator 表示整机定位小窗。style 的 0、1、2、3 分别表示带边着色、着色、线框、含隐藏边着色。
+/// auto_colors 和 summaries 是分色和汇总标注的默认开关。rows 记录逐行覆盖，notes 记录单件标注。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerDisplay {
+    pub scope: ViewerScope,
+    pub references: Vec<ViewerPlacement>,
+    pub hidden: Vec<ViewerPlacement>,
+    pub opacity: u8,
+    pub locator: bool,
+    pub others: ViewerOthers,
+    pub style: u8,
+    pub auto_colors: bool,
+    pub summaries: bool,
+    pub rows: Vec<ViewerRowStyle>,
+    pub notes: Vec<ViewerNote>,
+}
+
+/// row 为清单行号，label 为汇总标注开关，title 为空时按物料名称和图号生成。
+/// color 为 RGB。fixed 时空颜色表示保留原色，否则表示等待自动分色。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerRowStyle {
+    pub row: u32,
+    pub label: bool,
+    pub title: Option<String>,
+    pub color: Option<[u8; 3]>,
+    pub fixed: bool,
+}
+
+/// 单件标注关联完整安装位置。无装配层级的单体文件按同版内核中的实体名称定位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub enum ViewerNote {
+    Placement {
+        placement: ViewerPlacement,
+        text: String,
+    },
+    Body {
+        name: String,
+        text: String,
+    },
+}

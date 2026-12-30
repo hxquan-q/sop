@@ -1134,6 +1134,10 @@ fn import_key_options(options: &StepOptions) -> Value {
     if !solidcraft_kernel::heals_tolerance_defects() {
         key["tolerance_heal"] = json!(false);
     }
+    #[cfg(feature = "solidcore")]
+    if solidcraft_kernel::defers_stated_figures() {
+        key["stated_figures"] = json!("background");
+    }
     // The file's PMI comes in as annotations of the opened design. Named only when asked for, so
     // the keys of opens without it stay as they were.
     if options.pmi {
@@ -1177,6 +1181,11 @@ fn open_step(
         // An import is still an unsaved design, with the same dirty state as a cold import.
         fresh.saved = std::sync::Arc::new(Document::new(&stem));
         reply["path"] = json!(path);
+        // A header timestamp is ignored by the geometry cache, but belongs to the source file.
+        reply["content_sha256"] = {
+            use sha2::{Digest, Sha256};
+            json!(format!("{:x}", Sha256::digest(&bytes)))
+        };
         reply["import_reused"] = json!(true);
         // A cached reply's timings belong to its original import, not this open.
         if let Some(reply) = reply.as_object_mut() {
@@ -1218,7 +1227,19 @@ pub(super) fn write_import_cache(
         }
         return;
     }
-    cache.write_after(key, doc.clone(), saved, reply.clone(), move |saved| pending.settle(saved));
+    #[cfg(feature = "solidcore")]
+    let checked = solidcraft_kernel::defers_stated_figures();
+    #[cfg(not(feature = "solidcore"))]
+    let checked = false;
+    cache.write_after(
+        key,
+        doc.clone(),
+        saved,
+        reply.clone(),
+        move |saved| {
+            if checked { pending.settle_checked(saved) } else { pending.settle(saved) }
+        },
+    );
 }
 
 /// Add a FreeCAD file's rebuilt history (`design`) in a new component named after the file.
@@ -3165,6 +3186,13 @@ impl KeepOpened {
 pub fn wait_for_kept_designs() {
     if let Some(cache) = import_cache() {
         cache.within(OPENED_DESIGNS).wait_for_writes();
+    }
+}
+
+/// Wait for the STEP imports being kept as well as the opened designs.
+pub fn wait_for_kept_imports() {
+    if let Some(cache) = import_cache() {
+        cache.wait_for_writes();
     }
 }
 
@@ -10097,6 +10125,11 @@ Shape { geometry Box { size 2 2 2 } }",
             let path = dir.join(format!("plate.{extension}")).to_string_lossy().to_string();
             if extension == "step" {
                 source.execute("file.export", &json!({"path": path})).unwrap();
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                let start = text.find("FILE_NAME(").unwrap();
+                let end = start + text[start..].find(';').unwrap();
+                text.replace_range(start..end, "FILE_NAME('plate.step','2025-01-02T00:00:00',(''),(''),'SolidCraft','SolidCraft','')");
+                std::fs::write(&path, text).unwrap();
             } else {
                 std::fs::write(&path, &iges).unwrap();
             }
@@ -10133,10 +10166,18 @@ Shape { geometry Box { size 2 2 2 } }",
                 open_step(&path, &json!({"up": "y", "names": "solid"}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap().1["import_reused"],
                 true
             );
-            // Changed bytes, even unchanged geometry, must miss. IGES has fixed-width records,
-            // so exercise this with a legal STEP comment.
             if extension == "step" {
-                let mut bytes = std::fs::read(&path).unwrap();
+                use sha2::{Digest, Sha256};
+                // The timestamp alone changes the source digest but leaves the geometry reusable.
+                let original = std::fs::read_to_string(&path).unwrap();
+                let stamp = original.replace("2025-01-02T00:00:00", "2025-01-03T00:00:00");
+                std::fs::write(&path, &stamp).unwrap();
+                let updated = open_step(&path, &json!({}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap().1;
+                assert_eq!(updated["import_reused"], true);
+                assert_ne!(updated["content_sha256"], cold["content_sha256"]);
+                assert_eq!(updated["content_sha256"], format!("{:x}", Sha256::digest(stamp.as_bytes())));
+                // A legal STEP comment alone must miss even with unchanged geometry.
+                let mut bytes = original.into_bytes();
                 bytes.extend_from_slice(b"\n/* changed */\n");
                 std::fs::write(&path, bytes).unwrap();
                 let changed = open_step(&path, &json!({}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap().1;

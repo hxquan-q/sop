@@ -201,10 +201,9 @@ fn band_heights(history: Option<f32>, gap: f32) -> BandHeights {
     }
 }
 
-/// Work out this frame's [`Fit`] from the window's size. An embedded view (no app bar, no ribbon)
-/// keeps every part.
+/// Work out this frame's [`Fit`] from the window's size. Embedded views and the viewer keep every part.
 pub(crate) fn update(app: &mut SolveApp, ctx: &egui::Context) {
-    if app.embedded || app.embed_editor {
+    if app.embedded || app.embed_editor || app.viewer.is_some() {
         app.shell.small_window = Fit::default();
         return;
     }

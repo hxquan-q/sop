@@ -178,7 +178,7 @@ fn feature_of(app: &SolveApp, body: &str, index: usize, asked: For) -> Option<u6
 }
 
 /// What the pointer lights in a whole-object mode: what a click on the hovered face would pick, as
-/// the selection shows it. Nothing while a dialog or tool is open (they take the pick), nor, in the
+/// the selection shows it. Nothing while a dialog or tool takes the pick, nor, in the
 /// Features mode, while the face's own feature is not known yet.
 pub(crate) fn hovered(app: &SolveApp, hover: Option<&Hit>) -> Vec<Sel> {
     match hover {
@@ -194,7 +194,8 @@ pub(crate) fn hovered(app: &SolveApp, hover: Option<&Hit>) -> Vec<Sel> {
 
 /// A hovered face lights a whole object, not the face.
 pub(crate) fn lights_whole(app: &SolveApp) -> bool {
-    picks(app).whole() && app.dialog.is_none() && app.tool.is_none()
+    let viewer = cfg!(not(target_arch = "wasm32")) && app.viewer.is_some();
+    picks(app).whole() && app.tool.is_none() && app.dialog.as_ref().is_none_or(|d| viewer && !d.wants_picks())
 }
 
 /// A hovered face lights all the faces of the feature that made it.

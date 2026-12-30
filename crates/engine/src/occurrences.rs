@@ -44,7 +44,7 @@ pub(crate) struct VisibilityCache {
     model: std::sync::Weak<solidcraft_doc::ModelState>,
     paths: Vec<Vec<u64>>,
     folders: Vec<String>,
-    bodies: HiddenByParents,
+    bodies: std::sync::Arc<HiddenByParents>,
 }
 
 /// The world names of the bodies a hidden placement, folder or group above them hides, each with
@@ -1727,6 +1727,18 @@ impl Session {
         self.shows_every_body() || self.body_shown_among_hidden(name)
     }
 
+    /// The same query for a pass over many bodies. Compare the complete placement and folder
+    /// lists once. Borrowing the session keeps this answer tied to the view that supplied it.
+    pub fn body_visibility(&self) -> impl Fn(&str) -> bool + '_ {
+        let v = &self.visibility;
+        let parents = (!v.hidden_occurrences.is_empty() || !v.hidden_folders.is_empty()).then(|| self.read_hidden_by_parents(std::sync::Arc::clone));
+        move |name| {
+            (v.hidden_bodies.is_empty() || !self.body_hidden_itself(name))
+                && !self.body_removed_later(name)
+                && !parents.as_ref().is_some_and(|map| map.contains_key(name))
+        }
+    }
+
     /// Nothing can hide a body: no body, placement or folder is hidden and no sketch is open
     /// (an open sketch's model leaves out bodies that later features remove).
     #[inline]
@@ -1749,7 +1761,7 @@ impl Session {
 
     /// Reads [`Session::bodies_hidden_by_parents`], worked out once for a design, its model and
     /// what is hidden.
-    fn read_hidden_by_parents<R>(&self, read: impl FnOnce(&HiddenByParents) -> R) -> R {
+    fn read_hidden_by_parents<R>(&self, read: impl FnOnce(&std::sync::Arc<HiddenByParents>) -> R) -> R {
         let v = &self.visibility;
         let model = self.model.state();
         if let Ok(mut cache) = self.occurrence_visibility_cache.lock() {
@@ -1763,7 +1775,7 @@ impl Session {
             if let Some(cached) = cache.as_ref().filter(|c| current(c)) {
                 return read(&cached.bodies);
             }
-            let bodies = self.bodies_hidden_by_parents(&model);
+            let bodies = std::sync::Arc::new(self.bodies_hidden_by_parents(&model));
             let answer = read(&bodies);
             *cache = Some(VisibilityCache {
                 doc: std::sync::Arc::downgrade(&self.doc),
@@ -1774,7 +1786,7 @@ impl Session {
             });
             return answer;
         }
-        read(&self.bodies_hidden_by_parents(&model))
+        read(&std::sync::Arc::new(self.bodies_hidden_by_parents(&model)))
     }
 
     /// How much of its appearance's opacity a body is drawn with in the modelling view, 0 to 1
@@ -1913,12 +1925,16 @@ impl Session {
         for (b, component) in st.bodies.iter().zip(self.doc.model_body_components(st)) {
             by_component.entry(component).or_default().push(&b.name);
         }
+        // A large isolate can hide thousands of siblings. Test just the ancestors
+        // of each placed part, without comparing every hidden sibling with every part.
+        let hidden: std::collections::HashSet<&[u64]> = self.visibility.hidden_occurrences.iter().map(Vec::as_slice).collect();
         let mut names = None;
         for (component, path, _) in self.doc.placements() {
             let Some(bodies) = by_component.get(&component) else { continue };
             #[cfg(test)]
             HIDDEN_BY_PARENTS_CHECKS.with(|n| n.set(n.get() + bodies.len()));
-            let placement_hidden = !path.is_empty() && !self.occurrence_visible(&path);
+            let placement_hidden = !path.is_empty()
+                && ((!hidden.is_empty() && (0..=path.len()).any(|n| hidden.contains(&path[..n]))) || self.occurrence_folder_hidden(&path));
             let scope = Self::folder_scope(&path);
             for &body in bodies {
                 let folder = self.item_hiding_folder(&scope, component, "bodies", body);

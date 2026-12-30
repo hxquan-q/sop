@@ -83,6 +83,27 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
     ctx.data_mut(|d| d.insert_temp(id, picture));
 }
 
+/// The installed device's capability, independent of the viewer's current assembly.
+#[derive(Default)]
+pub struct DeviceTessellation {
+    ready: bool,
+    pending: Option<solidcraft_viewport_egui::TessReady>,
+}
+
+impl DeviceTessellation {
+    pub fn installed(app: &crate::SolveApp) -> Self {
+        Self { ready: app.viewport.gpu.is_some_and(|gpu| gpu.tess), pending: app.viewport.tess_ready.clone() }
+    }
+
+    pub fn select(&self, app: &mut crate::SolveApp, plans: bool) {
+        let Some(gpu) = app.viewport.gpu.as_mut() else { return };
+        let ready = self.ready || self.pending.as_ref().is_some_and(|pipeline| pipeline.get().is_some());
+        gpu.tess = plans && ready;
+        // Only a view using plans should switch paths when tick_tessellation sees the shader finish.
+        app.viewport.tess_ready = if plans && !ready { self.pending.clone() } else { None };
+    }
+}
+
 /// Draw bodies from their plans on the GPU from the frame the evaluation shader has compiled
 /// ([`solidcraft_viewport_egui::install`]); until then, and where it never does, they are built on the CPU.
 pub(crate) fn tick_tessellation(app: &mut crate::SolveApp) {
@@ -2032,10 +2053,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn plans_are_drawn_on_the_gpu_once_the_evaluation_has_compiled() {
-        let Ok(tess) = solidcraft_gpu::env::headless_tessellation() else {
-            eprintln!("skipped: no GPU adapter that builds the evaluation");
-            return;
-        };
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
         app.viewport.gpu = Some(super::GpuTarget {
             format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
@@ -2047,9 +2064,28 @@ mod tests {
         });
         let ready = solidcraft_viewport_egui::TessReady::default();
         app.viewport.tess_ready = Some(ready.clone());
+        let device = super::DeviceTessellation::installed(&app);
+        device.select(&mut app, false);
+        assert!(app.viewport.tess_ready.is_none());
+        device.select(&mut app, true);
+        assert!(app.viewport.tess_ready.is_some());
         super::tick_tessellation(&mut app);
         assert!(app.viewport.gpu.is_some_and(|g| !g.tess), "still compiling: built on the CPU");
+        let pending = app.viewport.tess_ready.clone();
+        device.select(&mut app, false);
+        let Ok(tess) = solidcraft_gpu::env::headless_tessellation() else {
+            eprintln!("skipped: no GPU adapter that builds the evaluation");
+            return;
+        };
         assert!(ready.set(tess).is_ok());
+        super::tick_tessellation(&mut app);
+        assert!(app.viewport.gpu.is_some_and(|g| !g.tess), "a cached assembly keeps its reference meshes");
+        device.select(&mut app, true);
+        assert!(app.viewport.gpu.is_some_and(|g| g.tess), "the next assembly can use the completed pipeline");
+        device.select(&mut app, false);
+        assert!(app.viewport.gpu.is_some_and(|g| !g.tess));
+        // The ordinary viewport still receives the same completion while it is drawing from plans.
+        app.viewport.tess_ready = pending;
         super::tick_tessellation(&mut app);
         assert!(app.viewport.gpu.is_some_and(|g| g.tess), "compiled: drawn from plans");
         assert!(app.viewport.tess_ready.is_none());

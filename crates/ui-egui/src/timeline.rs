@@ -1237,7 +1237,19 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
         }
         None => return None,
     };
-    result.import_report.as_deref().map(import_summary)
+    result.import_report.as_deref().and_then(|report| status_summary(app, report))
+}
+
+/// [`import_summary`] for the status line. A viewer says only what is missing from its picture:
+/// repairs matter to who models on, and there is no feature to copy the details from.
+fn status_summary(app: &SolveApp, report: &ImportReport) -> Option<String> {
+    if app.viewer.is_none() {
+        return Some(import_summary(report));
+    }
+    let missing = |kind| matches!(kind, IssueKind::NotImported | IssueKind::Refused | IssueKind::FaceLeftOut | IssueKind::FacesNotShown);
+    let issues: Vec<_> = report.issues.iter().filter(|issue| missing(issue.kind)).cloned().collect();
+    let counts = import_counts(&ImportReport { issues, parts: 0, solids: 0, ..report.clone() });
+    (!counts.is_empty()).then(|| counts.join(" "))
 }
 
 /// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
@@ -1254,7 +1266,7 @@ pub(crate) fn keep_warnings(app: &mut SolveApp, reply: &Value) {
 /// The status line after an open or an import that warns: the import's summary
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
-pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+pub fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
     use crate::i18n::LocaleNames as _;
 
     if reply.get("link_warning").is_some() {
@@ -1265,6 +1277,9 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     // it here to keep every sentence in the app's language.
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    if app.viewer.is_some() {
+        return import_status(app, reply);
+    }
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
         Some(tr!(
@@ -1475,7 +1490,7 @@ pub(crate) fn tick_import_checks(app: &mut SolveApp, ctx: &egui::Context) {
     // Parts the checks healed: the import is its healed bodies from now on.
     app.session.settle_import_checks();
     for id in app.session.model.take_import_notices() {
-        if let Some(summary) = app.session.model.result(id).and_then(|r| r.import_report.as_deref()).map(import_summary) {
+        if let Some(summary) = app.session.model.result(id).and_then(|r| r.import_report.as_deref()).and_then(|report| status_summary(app, report)) {
             app.set_status(summary, false);
         }
     }
@@ -1486,6 +1501,15 @@ pub(crate) fn tick_import_checks(app: &mut SolveApp, ctx: &egui::Context) {
 /// out or not drawn), and what may help. Entity numbers and the kernel's wording stay in the
 /// details ([`feature_message`]).
 pub(crate) fn import_summary(report: &ImportReport) -> String {
+    let mut out = import_counts(report);
+    let lost = [IssueKind::NotImported, IssueKind::Refused, IssueKind::ImportedAsSurfaces, IssueKind::FaceLeftOut, IssueKind::OpenBody];
+    if report.issues.iter().any(|issue| lost.contains(&issue.kind)) {
+        out.push(tr!("import_report.hint").to_string());
+    }
+    out.join(" ")
+}
+
+fn import_counts(report: &ImportReport) -> Vec<String> {
     let mut parts: std::collections::BTreeMap<IssueKind, std::collections::BTreeSet<Option<u64>>> = Default::default();
     let mut faces: std::collections::BTreeMap<IssueKind, usize> = Default::default();
     let mut file = 0usize;
@@ -1532,11 +1556,7 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
         ("import_report.file", file),
     ];
     out.extend(sentences.iter().filter(|(_, n)| *n > 0).map(|(key, n)| counted(key, *n)));
-    let lost = [IssueKind::NotImported, IssueKind::Refused, IssueKind::ImportedAsSurfaces, IssueKind::FaceLeftOut, IssueKind::OpenBody];
-    if lost.iter().any(|k| parts.contains_key(k)) {
-        out.push(tr!("import_report.hint").to_string());
-    }
-    out.join(" ")
+    out
 }
 
 /// Shift+click on a feature: select the features from the anchor (the last feature clicked, or

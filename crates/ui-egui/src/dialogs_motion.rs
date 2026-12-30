@@ -1443,10 +1443,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
         Mo::Explode { name, scale, preview, saved, shown, error } => {
-            host.show([
-                Field::text("explode_name", "Name", name, ""),
-                Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0)),
-            ]);
+            if app.viewer.is_none() {
+                host.show([Field::text("explode_name", "Name", name, "")]);
+            }
+            host.show([Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0))]);
             let revision = app.session.revision;
             // The view shown before the dialog showed anything, for Cancel.
             if saved.is_none() {
@@ -1457,7 +1457,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                 host.request_frame_after(std::time::Duration::ZERO);
             }
             if let Some(e) = error {
-                host.show([Field::error_status("explode_error", solidcraft_ui_text::tr_label(e))]);
+                let e = if app.viewer.is_some() { crate::viewer::plain(e) } else { e.clone() };
+                host.show([Field::error_status("explode_error", solidcraft_ui_text::tr_label(&e))]);
             }
         }
         Mo::Configurations { .. } => {}

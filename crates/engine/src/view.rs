@@ -362,8 +362,9 @@ pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
 /// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither.
 fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
+    let shown = s.body_visibility();
     let visible: Vec<&solidcraft_doc::ModelBody> =
-        st.bodies.iter().filter(|x| s.body_visible(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
+        st.bodies.iter().filter(|x| shown(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
     if warm {
         warm_mesh_in_place(&visible);
     }

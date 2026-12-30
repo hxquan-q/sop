@@ -4309,6 +4309,10 @@ pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
+    if app.viewer.is_some() {
+        app.viewer_menu = (target == Target::Viewport && app.menu.over_geometry).then_some(at);
+        return;
+    }
     app.menu.radial = target == Target::Viewport && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;
@@ -4696,6 +4700,10 @@ fn list_place(center: Pos2, height: f32, screen: Rect) -> Pos2 {
 
 /// Show the open menu, the rename box and the Properties window.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.viewer.is_some() {
+        crate::design_properties::show_object(app, ctx);
+        return;
+    }
     dismiss_if_browser_took(app);
     if let Some((at, target, pen)) = app.menu.pending.clone()
         && app.synthetic.is_empty()

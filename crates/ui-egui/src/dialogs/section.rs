@@ -411,6 +411,11 @@ fn saved_type(d: &Dialog, item: &Sel) -> Option<&'static str> {
 }
 
 pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    if app.viewer.is_some() {
+        // A viewer cuts along the axes: only how far.
+        let Kind::Section { offset, .. } = &mut d.kind else { return false };
+        return render(host, [Field::expr("distance", "Distance", offset, "")]);
+    }
     let s = &app.session;
     follow::rows(s, d, host);
     let items = sels(d, 0);

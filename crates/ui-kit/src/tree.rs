@@ -132,6 +132,8 @@ pub struct Row<'a> {
     pub count: &'a str,
     pub modified: bool,
     pub subtitle: &'a str,
+    /// Bytes of the subtitle to draw strong, as [`Row::emphasis`] does the label's.
+    pub subtitle_emphasis: Option<std::ops::Range<usize>>,
     pub actions: &'a [TreeAction<'a>],
     pub radio_hint: &'a str,
     /// Bytes of the label to draw strong: the part a search matched. Kept only while the label is
@@ -568,6 +570,15 @@ pub(crate) fn tree_row_with_badges(
     }
     if !row.compact && !row.subtitle.is_empty() {
         let mut job = egui::text::LayoutJob::simple(row.subtitle.to_string(), FontId::proportional(t.font_small), t.text_dim, (right - x).max(0.0));
+        if let Some(span) = row.subtitle_emphasis.clone().filter(|span| row.subtitle.get(span.clone()).is_some()) {
+            let plain = egui::TextFormat::simple(FontId::proportional(t.font_small), t.text_dim);
+            let strong = egui::TextFormat::simple(crate::type_face::semibold(t.font_small), t.text);
+            job = egui::text::LayoutJob::default();
+            job.append(&row.subtitle[..span.start], 0.0, plain.clone());
+            job.append(&row.subtitle[span.clone()], 0.0, strong);
+            job.append(&row.subtitle[span.end..], 0.0, plain);
+            job.wrap.max_width = (right - x).max(0.0);
+        }
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
         let galley = ui.painter().layout_job(job);

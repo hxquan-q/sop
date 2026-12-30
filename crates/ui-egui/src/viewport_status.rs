@@ -11,6 +11,10 @@ use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSett
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
 /// or the bar is hidden), so a status pill does (#8120).
 pub(crate) fn isolate_pill(app: &SolveApp) -> bool {
+    // A viewer shows its own choice of parts.
+    if app.viewer.is_some() {
+        return false;
+    }
     let on_bar = app.ui.show_navigation_bar && app.preferences.navigation_bar.slots.iter().any(|id| id == "isolate");
     app.session.visibility.before_isolate.is_some() && !on_bar
 }
@@ -194,7 +198,7 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
 fn clear(app: &mut SolveApp, effect: &Effect) {
     // Closing the section hides its planes (the Analysis folder's eye), keeping them in the
     // browser to show or edit again; the folder's menu turns the section off for good.
-    let (command, params) = if effect.id == StatusId::Section {
+    let (command, params) = if effect.id == StatusId::Section && app.viewer.is_none() {
         ("inspect.section", serde_json::json!({"folder": false}))
     } else {
         (&*effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear}))
@@ -311,6 +315,10 @@ pub(crate) fn described(app: &SolveApp) -> Vec<crate::ui_intent::Node> {
 
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
     reconcile(app, ctx);
+    // A viewer's clean window is a picture of the model alone.
+    if app.viewer.is_some() && crate::view_windows::is_clean(app) {
+        return;
+    }
     // The Isolate pill shows with the analysis and section statuses off too; only it then.
     if !enabled(app) && !isolate_pill(app) {
         app.viewport_status.open_key = None;

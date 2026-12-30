@@ -1,0 +1,1669 @@
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use egui::{Align, Key, Layout, ScrollArea, Ui};
+use solidcraft_theme::Tokens;
+use solidcraft_ui_kit as kit;
+use solidcraft_ui_kit::{checkbox_indeterminate, search_field};
+use sop_model::{BomDifferenceField, BomMatchState, Quantity, ViewerMaterial};
+
+#[path = "colour.rs"]
+mod colour;
+#[path = "count.rs"]
+mod count;
+#[path = "labels.rs"]
+mod labels;
+
+const INSTANCE_LIST_HEIGHT: f32 = 220.0;
+
+/// The viewport applies an exact pick before the next frame consumes the selection.
+pub(crate) fn pick_actions(ui: &mut Ui, ready: bool) -> Option<bool> {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let apply = ui.add_enabled_ui(ready, |ui| kit::primary_button(ui, "完成")).inner.clicked();
+        let cancel = kit::button(ui, "取消", kit::Button::Normal).clicked();
+        (apply || cancel).then_some(apply)
+    })
+    .inner
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Matched,
+    Review,
+    Missing,
+}
+
+impl Filter {
+    const OPTIONS: [Self; 4] = [Self::All, Self::Matched, Self::Review, Self::Missing];
+
+    fn includes(self, state: BomMatchState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Matched => matches!(state, BomMatchState::Matched | BomMatchState::Confirmed),
+            Self::Review => state == BomMatchState::NeedsReview,
+            Self::Missing => state == BomMatchState::NotFound,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Highlights {
+    label: Option<Range<usize>>,
+    subtitle: Option<Range<usize>>,
+    specification: Option<Range<usize>>,
+    pasted: bool,
+}
+
+impl Highlights {
+    fn show_specification(&self) -> bool {
+        self.specification.is_some() && (self.pasted || self.label.is_none() && self.subtitle.is_none())
+    }
+}
+
+#[derive(Default)]
+struct Results {
+    groups: [Vec<usize>; Filter::OPTIONS.len()],
+    highlights: Vec<Highlights>,
+    shows_specifications: bool,
+    joined: String,
+}
+
+impl Results {
+    fn listed(&self, filter: Filter) -> &[usize] {
+        &self.groups[filter as usize]
+    }
+}
+
+enum Reveal {
+    Row(u32),
+    Review,
+}
+
+/// The part picked in the view.
+#[derive(Clone)]
+pub struct Picked {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ViewRequest {
+    Only,
+    Whole,
+    Locate(String),
+}
+
+/// BOM 列表和选择状态。换一份装配时用 `Panel::new()` 重建。
+#[derive(Default)]
+pub struct Panel {
+    /// The rows are a BOM's, not the assembly's own parts.
+    bom: bool,
+    filter: Filter,
+    counter: Option<count::Counter>,
+    count_search: Option<String>,
+    names: BTreeMap<u64, String>,
+    palette: colour::Palette,
+    labels: labels::Labels,
+    /// The search field takes the keyboard in the next frame.
+    find: bool,
+    /// BOM 行号到选中实例完整 ID，不保留空列表。
+    selection: BTreeMap<u32, Vec<String>>,
+    presented: BTreeMap<u32, Vec<String>>,
+    request: Option<ViewRequest>,
+    selected_indices: OnceCell<Vec<usize>>,
+    selected_paths: BTreeSet<String>,
+    selected_positions: usize,
+    position: Option<String>,
+    scroll_position: bool,
+    totals: BTreeMap<u32, (usize, usize)>,
+    selected_collapsed: bool,
+    reveal_selected: Option<Reveal>,
+    expanded: BTreeSet<u32>,
+    query: String,
+    /// The viewer replaces the panel together with the assembly's immutable rows.
+    index: Vec<SearchFields>,
+    results: Results,
+    /// The placement last picked in the view; its rows are shown once.
+    picked: Option<String>,
+    lit: Vec<u32>,
+}
+
+impl Panel {
+    pub fn new(bom: bool) -> Self {
+        Self { bom, ..Self::default() }
+    }
+
+    pub fn request(&mut self) -> Option<ViewRequest> {
+        self.request.take()
+    }
+
+    pub(crate) fn selected(&self) -> &BTreeMap<u32, Vec<String>> {
+        &self.selection
+    }
+
+    pub(crate) fn restore_selection(&mut self, selection: BTreeMap<u32, Vec<String>>) {
+        self.selection = selection;
+        self.refresh_selection(None);
+        self.request = None;
+    }
+
+    pub(crate) fn set_position(&mut self, path: Option<&str>) {
+        if self.position.as_deref() != path {
+            self.position = path.map(str::to_owned);
+            self.scroll_position = path.is_some();
+        }
+    }
+
+    fn locate(&mut self, path: &str) {
+        self.set_position(Some(path));
+        self.request = Some(ViewRequest::Locate(path.to_owned()));
+    }
+
+    pub fn name_of(&self, id: u64) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
+    }
+
+    pub fn find(&mut self) {
+        self.find = true;
+    }
+
+    /// The viewport's review badge reveals the first warning without losing the current search.
+    pub fn show_selected(&mut self) {
+        self.selected_collapsed = false;
+        self.reveal_selected = Some(Reveal::Review);
+    }
+
+    /// 只有选中的实例变了才返回 true。
+    pub fn show(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], picked: Option<&Picked>, picking: bool) -> bool {
+        let t = Tokens::get();
+        let inset = egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8);
+        egui::Frame::new()
+            .inner_margin(inset)
+            .show(
+                ui,
+                |ui| if self.counting() { self.counting_panel(ui, rows, !picking && picked.is_none()) } else { self.contents(ui, rows, picked) },
+            )
+            .inner
+    }
+
+    fn contents(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], picked: Option<&Picked>) -> bool {
+        if !self.bom && rows.is_empty() {
+            kit::text(ui, "单零件", kit::Text::Inline);
+            return false;
+        }
+        let t = Tokens::get();
+        let mut changed = false;
+        let mut searched = false;
+        let mut enter = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.query.is_empty() && kit::icon_action(ui, "清空搜索", "close", true, false).clicked() {
+                    self.query.clear();
+                    searched = true;
+                    self.find();
+                }
+                let hint = if self.bom { "图号、料号、名称或规格  Ctrl+F" } else { "搜索零件名称  Ctrl+F" };
+                let field = search_field(ui, ui.make_persistent_id("bom-search"), &mut self.query, hint);
+                if std::mem::take(&mut self.find) {
+                    kit::hold_focus(&field);
+                    kit::select_all_text(ui.ctx(), field.id, &self.query);
+                }
+                searched |= field.changed();
+                if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+                    enter = true;
+                    field.request_focus();
+                }
+            });
+        });
+        if searched || self.index.len() != rows.len() {
+            self.update_search(rows);
+        }
+        if enter {
+            changed |= self.select_result(rows);
+        }
+        let mut top = ui.available_rect_before_wrap();
+        let mut jump = None;
+        let mut removed = false;
+        if !self.selection.is_empty() {
+            // Reserve from the bottom, so the next checkbox remains under the pointer.
+            let header = t.control_height + t.space_12;
+            let row_height = material_height(ui, self.bom) + t.space_2;
+            let cap = if self.selected_collapsed {
+                0.0
+            } else {
+                (top.height() * 0.36)
+                    .min(top.height() - header - t.control_height * 3.0)
+                    .max(0.0)
+                    .min(row_height * self.selection.len().min(5) as f32)
+            };
+            let mut bottom = top;
+            bottom.min.y = (bottom.bottom() - header - cap).max(top.top());
+            top.max.y = bottom.top();
+            let mut pinned = ui.new_child(egui::UiBuilder::new().id_salt("pinned").max_rect(bottom).layout(Layout::top_down(Align::Min)));
+            pinned.shrink_clip_rect(bottom);
+            pinned.separator();
+            (removed, jump) = self.selected_section(&mut pinned, rows, cap);
+        }
+        let mut list = ui.new_child(egui::UiBuilder::new().id_salt("catalogue").max_rect(top).layout(Layout::top_down(Align::Min)));
+        list.shrink_clip_rect(top);
+        let ui = &mut list;
+        changed |= removed;
+        let path = picked.map(|part| part.path.as_str());
+        let reveal = self.picked.as_deref() != path;
+        if reveal {
+            self.picked = path.map(str::to_owned);
+            if path.is_some() {
+                self.set_position(path);
+            }
+            self.lit = path.map(|path| rows_of(rows, path)).unwrap_or_default();
+            if !self.lit.is_empty() && !self.listed(rows).any(|row| self.lit.contains(&row.bom_row)) {
+                self.clear_query(rows);
+                self.filter = Filter::All;
+            }
+        }
+        if self.bom {
+            searched |= self.filters(ui);
+        }
+        if let Some(part) = picked.filter(|_| self.lit.is_empty()) {
+            ui.horizontal(|ui| {
+                kit::settings_state_badge(ui, "不在清单中", kit::SettingsBadgeTone::Neutral);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                kit::text(ui, &part.name, kit::Text::Inline);
+            });
+        }
+        ui.separator();
+        let count = self.results.listed(self.filter).len();
+        let mut area = ScrollArea::vertical().id_salt("bom-rows").auto_shrink([false, false]);
+        if searched {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        if count == 0 {
+            area.show(ui, |ui| {
+                kit::text(ui, if self.bom { "没有匹配的物料" } else { "没有匹配的零件" }, kit::Text::Hint("bom-empty"));
+            });
+            return changed;
+        }
+        ui.spacing_mut().item_spacing.y = t.space_2;
+        let height = material_height(ui, self.bom);
+        let variable = !self.expanded.is_empty() || self.results.shows_specifications;
+        let mut draw = |ui: &mut Ui, range: Range<usize>| {
+            for position in range {
+                let index = self.results.listed(self.filter)[position];
+                let row = &rows[index];
+                let lit = self.lit.contains(&row.bom_row);
+                let hit = self.results.highlights.get(index);
+                let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+                let folded = !self.expanded.contains(&row.bom_row) && !hit.is_some_and(Highlights::show_specification);
+                let rect = if folded && !ui.is_rect_visible(rect) {
+                    ui.allocate_space(rect.size()).1
+                } else {
+                    let hits = hit.cloned().unwrap_or_default();
+                    ui.push_id(row.bom_row, |ui| changed |= self.material(ui, row, lit, hits)).response.rect
+                };
+                if jump == Some(row.bom_row) {
+                    ui.scroll_to_rect(rect, Some(Align::Min));
+                } else if jump.is_none() && lit && reveal {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+            }
+        };
+        if variable || jump.is_some() || (reveal && path.is_some()) {
+            area.show(ui, |ui| draw(ui, 0..count));
+        } else {
+            area.show_rows(ui, height, count, draw);
+        }
+        changed
+    }
+
+    /// The pinned group and the search results are independent views of the same BOM rows.
+    fn selected_rows<'a>(&self, rows: &'a [ViewerMaterial]) -> Vec<&'a ViewerMaterial> {
+        if self.selection.is_empty() {
+            return Vec::new();
+        }
+        let indices = self
+            .selected_indices
+            .get_or_init(|| rows.iter().enumerate().filter_map(|(index, row)| self.selection.contains_key(&row.bom_row).then_some(index)).collect());
+        indices.iter().map(|&index| &rows[index]).collect()
+    }
+
+    fn selection_summary(&self) -> String {
+        let positions = self.selected_positions;
+        format!("已选 {} {} · {positions} 处", self.selection.len(), if self.bom { "行" } else { "种" })
+    }
+
+    fn selected_section(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], cap: f32) -> (bool, Option<u32>) {
+        let t = Tokens::get();
+        let mut clear = false;
+        let summary = self.selection_summary();
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clear = kit::compact_icon_label_button(ui, "显示整机", "isolate_off", !self.editing()).clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let header = kit::Row {
+                        label: &summary,
+                        name: true,
+                        handle: Some("bom-selection"),
+                        fold: Some(!self.selected_collapsed),
+                        compact: true,
+                        ..Default::default()
+                    };
+                    let response = kit::tree_row(ui, ui.make_persistent_id("bom-selection"), &header);
+                    if response.fold || response.clicked {
+                        self.selected_collapsed = !self.selected_collapsed;
+                    }
+                });
+            });
+        });
+        if clear {
+            // The viewer clears the selection together with the isolation, once the request succeeds.
+            self.request = Some(ViewRequest::Whole);
+            return (true, None);
+        }
+        let mut remove = None;
+        let mut jump = None;
+        let cap = cap.min(ui.available_height());
+        if !self.selected_collapsed && cap > 0.0 {
+            let selected = self.selected_rows(rows);
+            let target = match self.reveal_selected.take() {
+                Some(Reveal::Review) => selected.iter().find(|row| row.state == BomMatchState::NeedsReview).map(|row| row.bom_row),
+                Some(Reveal::Row(key)) => Some(key),
+                None => None,
+            };
+            ScrollArea::vertical().id_salt("bom-selected").min_scrolled_height(0.0).max_height(cap).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = t.space_2;
+                for row in selected {
+                    let key = row.bom_row;
+                    let handle = format!("bom-selected:{key}");
+                    let dismiss = format!("bom-remove:{key}");
+                    let edit = format!("bom-paint:{key}");
+                    let locate = format!("bom-locate:{key}");
+                    let actions = [
+                        kit::TreeAction { icon: "focus", hover_only: false, label: "定位已选位置", reason: None, target: &locate },
+                        kit::TreeAction { icon: "palette", hover_only: false, label: "物料配色与标注", reason: None, target: &edit },
+                        kit::TreeAction { icon: "close", hover_only: false, label: "移出已选", reason: None, target: &dismiss },
+                    ];
+                    let review = row.state == BomMatchState::NeedsReview;
+                    let count = self.position_count(row);
+                    let subtitle =
+                        if self.bom { format!("{}{} · 第 {key} 行", if review { "待复核 · " } else { "" }, row.name) } else { String::new() };
+                    let entry = kit::Row {
+                        label: title(row),
+                        name: true,
+                        handle: Some(&handle),
+                        subtitle: &subtitle,
+                        count: &count,
+                        selected: true,
+                        actions: &actions,
+                        swatch: self.palette.swatch(key),
+                        status: review.then_some(kit::Status::Warning),
+                        ..Default::default()
+                    };
+                    let shown = kit::tree_row(ui, ui.make_persistent_id(("bom-selected", key)), &entry);
+                    if target == Some(key)
+                        && let Some(rect) = shown.rect
+                    {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
+                    if shown.actions.first().is_some_and(egui::Response::clicked) {
+                        let path = self.selection[&key][0].clone();
+                        self.locate(&path);
+                    } else if shown.actions.get(1).is_some_and(egui::Response::clicked) {
+                        self.palette.editor = Some(key);
+                    } else if shown.actions.get(2).is_some_and(egui::Response::clicked) {
+                        remove = Some(key);
+                    } else if shown.clicked {
+                        jump = Some(key);
+                    }
+                }
+            });
+        }
+        if let Some(key) = jump {
+            self.reveal_row(rows, key);
+        }
+        (remove.is_some_and(|key| self.remove_row(key)), jump)
+    }
+
+    fn total(&mut self, row: &ViewerMaterial) -> (usize, usize) {
+        *self.totals.entry(row.bom_row).or_insert_with(|| {
+            let paths = occurrences(row);
+            (paths.len(), position_roots(paths).len())
+        })
+    }
+
+    fn position_count(&self, row: &ViewerMaterial) -> String {
+        let paths = self.selection.get(&row.bom_row).map(Vec::as_slice).unwrap_or_default();
+        let (selected, total) = position_counts(row, paths);
+        match total {
+            Some(n) if selected < n => format!("{selected}/{n} 处"),
+            _ => format!("{selected} 处"),
+        }
+    }
+
+    fn reveal_row(&mut self, rows: &[ViewerMaterial], key: u32) {
+        let Some(row) = rows.iter().find(|row| row.bom_row == key) else { return };
+        if !self.results.listed(Filter::All).iter().any(|&index| rows[index].bom_row == key) {
+            self.clear_query(rows);
+        }
+        if !self.filter.includes(row.state) {
+            self.filter = Filter::All;
+        }
+        self.expanded.insert(key);
+    }
+
+    fn clear_query(&mut self, rows: &[ViewerMaterial]) {
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.update_search(rows);
+        }
+    }
+
+    fn remove_row(&mut self, key: u32) -> bool {
+        if self.selection.remove(&key).is_none() {
+            return false;
+        }
+        self.refresh_selection(None);
+        true
+    }
+
+    fn selected_changed(&mut self, key: u32) {
+        self.refresh_selection(Some(key));
+    }
+
+    fn refresh_selection(&mut self, reveal: Option<u32>) {
+        self.selected_indices.take();
+        self.reveal_selected = reveal.map(Reveal::Row);
+        self.selected_paths = self.selected().values().flatten().cloned().collect();
+        self.selected_positions = position_roots(self.selected_paths.iter().map(String::as_str)).len();
+        self.set_position(None);
+    }
+
+    fn listed<'a>(&'a self, rows: &'a [ViewerMaterial]) -> impl Iterator<Item = &'a ViewerMaterial> {
+        self.results.listed(self.filter).iter().map(move |&index| &rows[index])
+    }
+
+    fn filters(&mut self, ui: &mut Ui) -> bool {
+        let choices = Filter::OPTIONS.map(|filter| {
+            let label = match filter {
+                Filter::All => "全部",
+                Filter::Matched => state_label(BomMatchState::Matched),
+                Filter::Review => state_label(BomMatchState::NeedsReview),
+                Filter::Missing => state_label(BomMatchState::NotFound),
+            };
+            format!("{label} {}", self.results.listed(filter).len())
+        });
+        let mut at = self.filter as usize;
+        let labels = choices.each_ref().map(String::as_str);
+        let changed = kit::segmented(ui, &mut at, &labels, kit::Segments { small: true, compact: true, proportional: true, ..Default::default() });
+        self.filter = Filter::OPTIONS[at];
+        changed
+    }
+
+    /// 去重后的选中实例完整 ID。空集表示整机。
+    pub fn paths(&self) -> BTreeSet<String> {
+        self.selected_paths.clone()
+    }
+
+    pub fn selection_shown(&mut self) {
+        if !self.counting() {
+            self.presented.clone_from(&self.selection);
+        }
+    }
+
+    pub fn restore_shown(&mut self) {
+        self.counter = None;
+        self.restore_selection(self.presented.clone());
+    }
+
+    /// A name for a picture of what is shown: its only row's, else how many kinds there are.
+    pub fn picture_name(&self, rows: &[ViewerMaterial], assembly: &str) -> String {
+        let mut selected = rows.iter().filter(|row| self.selection.contains_key(&row.bom_row));
+        let name = match (selected.next(), self.selection.len()) {
+            (None, _) => assembly.to_owned(),
+            (Some(row), 1) => format!("{} {}", title(row), row.name),
+            (Some(_), count) => format!("{assembly} {count} 种"),
+        };
+        name.trim().chars().map(|ch| if r#"<>:"/\|?*"#.contains(ch) || ch.is_control() { '_' } else { ch }).collect()
+    }
+
+    /// The menu of the part at `path`: a group for each row that lists it.
+    pub fn part_menu(&self, rows: &[ViewerMaterial], path: &str) -> Vec<kit::Item> {
+        let lit = rows_of(rows, path);
+        let mut items = Vec::new();
+        for row in rows.iter().filter(|row| lit.contains(&row.bom_row)) {
+            let Some(id) = placement(row, path) else { continue };
+            if lit.len() > 1 {
+                items.push(kit::Item::heading(&format!("{} · {}", title(row), row.part_no)));
+            }
+            let action = |verb: &str, label: &str, icon: &str| kit::Item::action(&format!("{verb}:{}", row.bom_row), label, icon);
+            items.push(action("only", "仅看此处", "isolate"));
+            let paths = occurrences(row);
+            if paths.len() > 1 {
+                let total = position_roots(paths).len();
+                items.push(action("kind", &format!("仅看这种零件 · {total} 处"), "isolate"));
+                if let Some(n) = self.siblings(row, path) {
+                    items.push(action("siblings", &format!("选本装配同料 · {n} 处"), "layers"));
+                }
+                items.push(action("count", "从此处点选计数", "list"));
+            }
+            if !self.selection.is_empty() {
+                let shown = self.selection.get(&row.bom_row).is_some_and(|paths| paths.iter().any(|own| own == id));
+                items.push(if shown { action("toggle", "移出显示", "eye_off") } else { action("toggle", "加入显示", "eye") });
+            }
+            items.push(action("copy", if row.drawing_no.is_some() { "复制图号" } else { "复制名称" }, "copy"));
+            items.push(kit::Item::sep());
+        }
+        items
+    }
+
+    /// Run a [`Self::part_menu`] item; whether the selection changed, and any text to copy.
+    pub fn run_part_menu(&mut self, rows: &[ViewerMaterial], path: &str, id: &str) -> (bool, Option<String>) {
+        let Some((verb, row)) = id.split_once(':').and_then(|(verb, row)| Some((verb, row.parse::<u32>().ok()?))) else { return (false, None) };
+        let Some(row) = rows.iter().find(|own| own.bom_row == row) else { return (false, None) };
+        if verb != "copy" && !selectable(row) {
+            return (false, None);
+        }
+        let Some(own) = placement(row, path) else { return (false, None) };
+        match verb {
+            "only" => (self.only(row, own), None),
+            "kind" => {
+                self.clear();
+                self.request = Some(ViewRequest::Only);
+                (self.toggle_row(row), None)
+            }
+            "toggle" => (self.toggle_instance(row, own), None),
+            "siblings" => (self.choose_siblings(row, path), None),
+            "count" => (self.start_count(row, Some(own)), None),
+            "copy" => (false, Some(title(row).to_owned())),
+            _ => (false, None),
+        }
+    }
+
+    /// 每个选中的待复核 BOM 行一条。
+    pub fn warnings(&self, rows: &[ViewerMaterial]) -> Vec<String> {
+        self.selected_rows(rows)
+            .into_iter()
+            .filter(|row| row.state == BomMatchState::NeedsReview)
+            .map(|row| {
+                let (selected, total) = position_counts(row, &self.selection[&row.bom_row]);
+                let count = total.map_or_else(|| selected.to_string(), |n| format!("{selected}/{n}"));
+                let text = format!(
+                    "{} {} · 已选 {count} 个候选位置，用量 {} · {}",
+                    title(row),
+                    row.name,
+                    quantity(row.qty_product.as_ref()),
+                    differences(row),
+                );
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .collect()
+    }
+
+    /// 恢复整机，保留搜索词和展开状态。
+    pub fn clear(&mut self) {
+        self.restore_selection(BTreeMap::new());
+        self.counter = None;
+        self.count_search = None;
+        self.palette.editor = None;
+    }
+
+    fn update_search(&mut self, rows: &[ViewerMaterial]) {
+        if self.index.len() != rows.len() {
+            self.index = rows.iter().map(search_fields).collect();
+        }
+        self.results = Results::new(rows, &self.index, &self.query);
+    }
+
+    /// 搜索只剩一行，且图号或料号完全一致时选中整行。选择没变时返回 false。
+    pub fn select_exact(&mut self, rows: &[ViewerMaterial], query: &str) -> bool {
+        query.clone_into(&mut self.query);
+        self.update_search(rows);
+        self.select_result(rows)
+    }
+
+    fn select_result(&mut self, rows: &[ViewerMaterial]) -> bool {
+        let &[index] = self.results.listed(self.filter) else { return false };
+        let row = &rows[index];
+        self.index[index].is_exact(&self.results.joined) && !self.selection.contains_key(&row.bom_row) && self.toggle_row(row)
+    }
+
+    fn material(&mut self, ui: &mut Ui, row: &ViewerMaterial, lit: bool, hits: Highlights) -> bool {
+        let t = Tokens::get();
+        let (path_count, roots) = self.total(row);
+        let checked_paths = self.selection.get(&row.bom_row).map_or(0, Vec::len);
+        let available = selectable(row);
+        let open = self.expanded.contains(&row.bom_row);
+        let label = title(row);
+        let subtitle = subtitle(row);
+        let status = if self.bom { state_label(row.state) } else { "" };
+        let count = match &row.qty_product {
+            _ if row.state == BomMatchState::NotFound && !subtitle.is_empty() => status.to_owned(),
+            None if !self.bom => drawing_positions(roots, path_count),
+            other => quantity(other.as_ref()),
+        };
+        let review = (row.state == BomMatchState::NeedsReview).then(|| kit::StatusTip {
+            head: state_label(row.state).to_owned(),
+            warning: Some(differences(row)),
+            ..Default::default()
+        });
+        let mut checked = checked_paths > 0 && checked_paths == path_count;
+        let mut toggle = false;
+        let mut inset = 0.0;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_2;
+            let line = egui::vec2(t.control_height, kit::TREE_ROW_HEIGHT);
+            ui.allocate_ui_with_layout(line, Layout::left_to_right(Align::Center), |ui| {
+                if !available {
+                    ui.disable();
+                }
+                let check = checkbox_indeterminate(ui, "", &mut checked, checked_paths > 0 && checked_paths < path_count);
+                check.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, available, checked, label));
+                toggle = check.changed();
+            });
+            let id = ui.make_persistent_id(("material", row.bom_row));
+            let entry = kit::Row {
+                label,
+                name: true,
+                subtitle: if subtitle.is_empty() { status } else { &subtitle },
+                count: &count,
+                secondary: if subtitle.is_empty() || review.is_some() || !available { "" } else { status },
+                fold: Some(open),
+                selected: checked_paths > 0,
+                colour_bar: self.bom.then_some(match row.state {
+                    BomMatchState::Matched | BomMatchState::Confirmed => t.form_success,
+                    BomMatchState::NeedsReview => t.warning,
+                    BomMatchState::NotFound => t.form_error,
+                }),
+                swatch: if checked_paths > 0 { self.palette.swatch(row.bom_row) } else { None },
+                mark: if lit { kit::Mark::Here } else { kit::Mark::None },
+                status: review.as_ref().map(|_| kit::Status::Warning),
+                status_tip: review.as_ref(),
+                emphasis: hits.label.clone(),
+                subtitle_emphasis: hits.subtitle.clone(),
+                ..Default::default()
+            };
+            let response = kit::tree_row(ui, id, &entry);
+            toggle |= response.clicked && available;
+            if response.fold || response.clicked && !available {
+                if !self.expanded.remove(&row.bom_row) {
+                    self.expanded.insert(row.bom_row);
+                }
+                ui.ctx().request_repaint();
+            }
+            inset = response.label_rect.map_or(t.space_24 * 2.0, |rect| rect.left() - ui.min_rect().left());
+        });
+        let mut changed = toggle && self.toggle_row(row);
+        let expanded = self.expanded.contains(&row.bom_row);
+        if expanded && self.bom {
+            let mut identity = label.to_owned();
+            for value in [row.part_no.as_str(), &row.name] {
+                if !value.is_empty() && value != label {
+                    identity.push_str(" · ");
+                    identity.push_str(value);
+                }
+            }
+            detail(ui, inset, &identity, hits.label.clone());
+        }
+        if (expanded || hits.show_specification())
+            && let Some(value) = filled(row.specification.as_deref())
+        {
+            detail(ui, inset, value, hits.specification);
+        }
+        if expanded {
+            if self.bom {
+                let total = drawing_positions(roots, path_count);
+                let selected = position_roots(self.selection.get(&row.bom_row).into_iter().flatten().map(String::as_str)).len();
+                detail(ui, inset, &format!("清单 {} · {total} · 已选 {selected} 处", quantity(row.qty_product.as_ref())), None);
+            }
+            if let Some(reason) = review.and_then(|tip| tip.warning) {
+                detail(ui, inset, &format!("{}：{reason}", state_label(row.state)), None);
+            }
+            if available {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_4;
+                    ui.add_space(t.space_16);
+                    if path_count > 1 && kit::compact_icon_label_button(ui, "点选计数", "list", true).clicked() {
+                        changed |= self.start_count(row, None);
+                    }
+                    if kit::compact_icon_label_button(ui, "配色与标注", "palette", self.selection.contains_key(&row.bom_row)).clicked() {
+                        self.palette.editor = Some(row.bom_row);
+                    }
+                });
+                changed |= self.instances(ui, row, roots);
+            }
+        }
+        changed
+    }
+
+    fn can_focus(&self, path: &str) -> bool {
+        self.selected_paths.is_empty()
+            || self.selected_paths.contains(path)
+            || path.match_indices('/').any(|(end, _)| self.selected_paths.contains(&path[..end]))
+    }
+
+    fn instances(&mut self, ui: &mut Ui, row: &ViewerMaterial, roots: usize) -> bool {
+        let t = Tokens::get();
+        let entries: Vec<_> = placements(row).collect();
+        let current = self.position.as_deref().and_then(|path| placement(row, path));
+        let mut active = entries.iter().position(|&(id, _)| Some(id) == current);
+        if entries.len() > 1 {
+            let visible: Vec<_> = entries.iter().enumerate().filter_map(|(i, &(id, _))| self.can_focus(id).then_some(i)).collect();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_4;
+                ui.add_space(t.space_16);
+                let step =
+                    |ui: &mut Ui, label: &str| ui.add_enabled_ui(visible.len() > 1, |ui| kit::button(ui, label, kit::Button::Small)).inner.clicked();
+                let previous = step(ui, "上一处");
+                let next = step(ui, "下一处");
+                if previous || next {
+                    let i = adjacent(&visible, active, next);
+                    self.locate(entries[i].0);
+                    active = Some(i);
+                }
+                let label = active.map_or_else(|| drawing_positions(roots, entries.len()), |i| format!("位置 {}/{}", i + 1, entries.len()));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                kit::text(ui, &label, kit::Text::Inline);
+            });
+        }
+        let mut changed = false;
+        let height = ui.spacing().interact_size.y.max(t.control_height);
+        let mut area = ScrollArea::vertical().id_salt("instances").max_height(INSTANCE_LIST_HEIGHT).auto_shrink([false, true]);
+        if let Some(index) = active
+            && self.scroll_position
+        {
+            let y = index as f32 * (height + ui.spacing().item_spacing.y);
+            area = area.vertical_scroll_offset((y - (INSTANCE_LIST_HEIGHT - height) * 0.5).max(0.0));
+            self.scroll_position = false;
+        }
+        area.show_rows(ui, height, entries.len(), |ui, range| {
+            for i in range {
+                let (id, component) = entries[i];
+                ui.push_id(id, |ui| changed |= self.instance(ui, row, component, i + 1, id, active == Some(i)));
+            }
+        });
+        changed
+    }
+
+    fn instance(&mut self, ui: &mut Ui, row: &ViewerMaterial, component: &str, number: usize, id: &str, active: bool) -> bool {
+        let t = Tokens::get();
+        let mut changed = false;
+        let mut checked = self.selection.get(&row.bom_row).is_some_and(|paths| paths.iter().any(|path| path == id));
+        ui.horizontal(|ui| {
+            ui.set_min_height(t.control_height);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            ui.add_space(t.space_16);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::button(ui, "仅此处", kit::Button::Small).clicked() {
+                    changed |= self.only(row, id);
+                }
+                let style = if active { kit::Button::SmallSelected } else { kit::Button::Small };
+                if ui.add_enabled_ui(self.can_focus(id), |ui| kit::button(ui, "定位", style)).inner.clicked() {
+                    self.locate(id);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if kit::checkbox(ui, &format!("位置 {number} · {component}"), &mut checked).changed() {
+                        changed |= self.toggle_instance(row, id);
+                    }
+                });
+            });
+        });
+        changed
+    }
+
+    fn toggle_row(&mut self, row: &ViewerMaterial) -> bool {
+        if !selectable(row) {
+            return false;
+        }
+        let all = occurrences(row);
+        let selected = self.selection.get(&row.bom_row).map_or(0, Vec::len);
+        if selected == all.len() {
+            return self.remove_row(row.bom_row);
+        }
+        let paths = all.into_iter().map(str::to_owned).collect();
+        self.selection.insert(row.bom_row, paths);
+        self.selected_changed(row.bom_row);
+        true
+    }
+
+    fn toggle_instance(&mut self, row: &ViewerMaterial, id: &str) -> bool {
+        let all = occurrences(row);
+        if !selectable(row) || !all.contains(&id) {
+            return false;
+        }
+        let previous = self.selection.remove(&row.bom_row).unwrap_or_default();
+        let was_selected = previous.iter().any(|path| path == id);
+        let next: Vec<String> = all
+            .into_iter()
+            .filter(|path| {
+                let kept = previous.iter().any(|selected| selected == path);
+                if was_selected {
+                    // 父装配还选着的话，会把刚取消的子件重新带回画面。
+                    kept && !within(path, id) && !within(id, path)
+                } else {
+                    kept || within(path, id)
+                }
+            })
+            .map(str::to_owned)
+            .collect();
+        let reveal = !next.is_empty();
+        if reveal {
+            self.selection.insert(row.bom_row, next);
+        }
+        self.refresh_selection(reveal.then_some(row.bom_row));
+        true
+    }
+
+    pub(crate) fn only(&mut self, row: &ViewerMaterial, id: &str) -> bool {
+        let all = occurrences(row);
+        if !selectable(row) || !all.contains(&id) {
+            return false;
+        }
+        self.request = Some(ViewRequest::Only);
+        let paths: Vec<String> = all.into_iter().filter(|path| within(path, id)).map(str::to_owned).collect();
+        let next = BTreeMap::from([(row.bom_row, paths)]);
+        let changed = next != self.selection;
+        self.selection = next;
+        self.selected_changed(row.bom_row);
+        changed
+    }
+}
+
+fn adjacent(visible: &[usize], current: Option<usize>, next: bool) -> usize {
+    let at = visible.iter().position(|&i| Some(i) == current);
+    let count = visible.len();
+    let index = if next { at.map_or(0, |i| (i + 1) % count) } else { (at.unwrap_or(0) + count - 1) % count };
+    visible[index]
+}
+
+fn material_height(ui: &Ui, bom: bool) -> f32 {
+    let t = Tokens::get();
+    let subtitle = if bom { t.font_small + t.space_4 } else { 0.0 };
+    (kit::TREE_ROW_HEIGHT + subtitle).max(ui.spacing().interact_size.y)
+}
+
+fn detail(ui: &mut Ui, inset: f32, value: &str, hit: Option<Range<usize>>) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(inset);
+        if let Some(span) = hit {
+            let t = Tokens::get();
+            let normal = egui::TextFormat::simple(egui::FontId::proportional(t.font_small), t.text_dim);
+            let strong = egui::TextFormat::simple(kit::type_face::semibold(t.font_small), t.text);
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&value[..span.start], 0.0, normal.clone());
+            job.append(&value[span.clone()], 0.0, strong);
+            job.append(&value[span.end..], 0.0, normal);
+            ui.add(egui::Label::new(job).wrap());
+        } else {
+            kit::text(ui, value, kit::Text::Note("specification"));
+        }
+    });
+}
+
+/// The BOM rows of the part at `path`, or of the nearest assembly around it that has one.
+fn rows_of(rows: &[ViewerMaterial], path: &str) -> Vec<u32> {
+    let mut nearest = 0;
+    let mut lit = Vec::new();
+    for row in rows {
+        let Some(own) = placement(row, path) else { continue };
+        if own.len() > nearest {
+            nearest = own.len();
+            lit.clear();
+        }
+        if own.len() == nearest {
+            lit.push(row.bom_row);
+        }
+    }
+    lit
+}
+
+/// The row's own placement of the part at `path`: itself, or the nearest assembly around it.
+fn placement<'a>(row: &'a ViewerMaterial, path: &str) -> Option<&'a str> {
+    row.candidates.iter().flat_map(|group| &group.occurrences).map(String::as_str).filter(|own| within(path, own)).max_by_key(|own| own.len())
+}
+
+fn placements(row: &ViewerMaterial) -> impl Iterator<Item = (&str, &str)> {
+    let mut seen = BTreeSet::new();
+    row.candidates
+        .iter()
+        .flat_map(|group| group.occurrences.iter().map(move |id| (id.as_str(), group.component.as_str())))
+        .filter(move |(path, _)| seen.insert(*path))
+}
+
+fn occurrences(row: &ViewerMaterial) -> Vec<&str> {
+    placements(row).map(|(path, _)| path).collect()
+}
+
+/// Only counts collapse descendants. Selection and visibility keep every candidate path.
+pub(super) fn position_roots<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    let all: BTreeSet<_> = paths.into_iter().collect();
+    all.iter().copied().filter(|path| !path.match_indices('/').any(|(end, _)| all.contains(&path[..end]))).collect()
+}
+
+fn position_counts(row: &ViewerMaterial, selected: &[String]) -> (usize, Option<usize>) {
+    let chosen = position_roots(selected.iter().map(String::as_str)).len();
+    let paths = occurrences(row);
+    let total = paths.len();
+    // Selecting two children instead of their parent can increase the number of positions.
+    (chosen, (position_roots(paths).len() == total).then_some(total))
+}
+
+fn selectable(row: &ViewerMaterial) -> bool {
+    row.state != BomMatchState::NotFound && row.candidates.iter().any(|group| !group.occurrences.is_empty())
+}
+
+/// path 是 ancestor 本身或它的下级。
+pub(crate) fn within(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn filled(value: Option<&str>) -> Option<&str> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+fn title(row: &ViewerMaterial) -> &str {
+    filled(row.drawing_no.as_deref()).unwrap_or(&row.part_no)
+}
+
+fn subtitle(row: &ViewerMaterial) -> String {
+    let mut text = row.name.clone();
+    let mut append = |value: &str| {
+        if value.is_empty() {
+            return;
+        }
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str(value);
+    };
+    if row.state == BomMatchState::NeedsReview {
+        append(&short_difference(row));
+    }
+    if title(row) != row.part_no {
+        append(&row.part_no);
+    }
+    text
+}
+
+pub(crate) fn normalize(value: &str) -> String {
+    value.chars().flat_map(fold_char).collect()
+}
+
+fn fold_char(ch: char) -> impl Iterator<Item = char> {
+    std::iter::once(ch)
+        .map(|character| match character {
+            // 全角 ASCII 转半角。
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
+            _ => character,
+        })
+        .flat_map(char::to_lowercase)
+        .filter(|character| !character.is_whitespace() && !matches!(character, '.' | '-' | '_' | '\\' | '\u{2010}'..='\u{2015}' | '\u{2212}'))
+        .map(|character| match character {
+            '×' | '*' => 'x',
+            'ø' | '⌀' => 'φ',
+            _ => character,
+        })
+}
+
+struct SearchFields {
+    drawing: String,
+    part: String,
+    description: String,
+    name_end: usize,
+}
+
+impl SearchFields {
+    fn is_exact(&self, query: &str) -> bool {
+        !query.is_empty() && (self.drawing == query || self.part == query)
+    }
+}
+
+fn search_fields(row: &ViewerMaterial) -> SearchFields {
+    // Excel stores the name and specification together. Keep the byte boundary for highlighting each field.
+    let mut description = normalize(&row.name);
+    let name_end = description.len();
+    if let Some(specification) = &row.specification {
+        description.extend(specification.chars().flat_map(fold_char));
+    }
+    SearchFields { drawing: normalize(row.drawing_no.as_deref().unwrap_or_default()), part: normalize(&row.part_no), description, name_end }
+}
+
+struct Query {
+    terms: Vec<String>,
+    joined: String,
+    fragments: Vec<String>,
+}
+
+impl Query {
+    fn new(input: &str) -> Self {
+        let terms: Vec<_> = input.split_whitespace().map(normalize).filter(|term| !term.is_empty()).collect();
+        let fragments = if input.contains(['\\', '＼']) {
+            input.split(|ch: char| ch.is_whitespace() || matches!(ch, '\\' | '＼')).map(normalize).filter(|term| !term.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
+        Self { joined: terms.concat(), terms, fragments }
+    }
+
+    fn ranked(&self, index: &[SearchFields]) -> Vec<usize> {
+        if self.terms.is_empty() {
+            return (0..index.len()).collect();
+        }
+        let mut exact = Vec::new();
+        let mut others = Vec::new();
+        for (i, fields) in index.iter().enumerate() {
+            let values = [&fields.drawing, &fields.part, &fields.description];
+            if fields.is_exact(&self.joined) {
+                exact.push(i);
+            } else if self.terms.iter().all(|term| values.iter().any(|field| field.contains(term.as_str()))) {
+                others.push(i);
+            }
+        }
+        exact.extend(others);
+        exact
+    }
+
+    fn highlights(&self, row: &ViewerMaterial, fields: &SearchFields) -> Highlights {
+        let (name, specification) = fields.description.split_at(fields.name_end);
+        let pasted = !self.fragments.is_empty();
+        let terms = if pasted { &self.fragments } else { &self.terms };
+        let hit = |text: &str, normalized: &str| emphasis(text, normalized, &self.joined, terms);
+        let label = title(row);
+        let subtitle = hit(&row.name, name).or_else(|| {
+            if label == row.part_no {
+                return None;
+            }
+            let span = hit(&row.part_no, &fields.part)?;
+            let offset = subtitle(row).len() - row.part_no.len();
+            Some(offset + span.start..offset + span.end)
+        });
+        Highlights {
+            label: hit(label, if label == row.part_no { &fields.part } else { &fields.drawing }),
+            subtitle,
+            specification: row.specification.as_deref().and_then(|value| hit(value, specification)),
+            pasted,
+        }
+    }
+}
+
+impl Results {
+    fn new(rows: &[ViewerMaterial], index: &[SearchFields], input: &str) -> Self {
+        let query = Query::new(input);
+        let order = query.ranked(index);
+        let mut results = Self::default();
+        if !query.terms.is_empty() {
+            results.highlights.resize_with(rows.len(), Highlights::default);
+        }
+        for &i in &order {
+            let row = &rows[i];
+            if !query.terms.is_empty() {
+                let hits = query.highlights(row, &index[i]);
+                results.shows_specifications |= hits.show_specification();
+                results.highlights[i] = hits;
+            }
+            for filter in [Filter::Matched, Filter::Review, Filter::Missing] {
+                if filter.includes(row.state) {
+                    results.groups[filter as usize].push(i);
+                }
+            }
+        }
+        results.groups[Filter::All as usize] = order;
+        results.joined = query.joined;
+        results
+    }
+}
+
+/// The kit highlights a UTF-8 byte range in the original label, before punctuation is removed.
+fn emphasis(label: &str, normalized: &str, query: &str, terms: &[String]) -> Option<Range<usize>> {
+    let (start, match_len) =
+        std::iter::once(query).chain(terms.iter().map(String::as_str)).find_map(|term| normalized.find(term).map(|start| (start, term.len())))?;
+    let mut offset = 0;
+    let mut first = None;
+    for (index, ch) in label.char_indices() {
+        let len: usize = fold_char(ch).map(char::len_utf8).sum();
+        if len > 0 && offset == start {
+            first = Some(index);
+        }
+        offset += len;
+        if offset >= start + match_len {
+            return Some(first?..index + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// The count picker has an independent query and consumes the original rows.
+fn search<'a>(rows: &'a [ViewerMaterial], input: &str) -> Vec<&'a ViewerMaterial> {
+    let query = Query::new(input);
+    if query.terms.is_empty() {
+        return rows.iter().collect();
+    }
+    let index: Vec<_> = rows.iter().map(search_fields).collect();
+    query.ranked(&index).into_iter().map(|i| &rows[i]).collect()
+}
+
+fn state_label(state: BomMatchState) -> &'static str {
+    match state {
+        BomMatchState::Matched => "已匹配",
+        BomMatchState::Confirmed => "已确认",
+        BomMatchState::NeedsReview => "待复核",
+        BomMatchState::NotFound => "未找到",
+    }
+}
+
+fn drawing_positions(roots: usize, paths: usize) -> String {
+    if roots == paths { format!("图中 {roots} 处") } else { "多层装配".into() }
+}
+
+fn quantity(value: Option<&Quantity>) -> String {
+    match value {
+        Some(Quantity::Count { value }) => format!("{value} 件"),
+        Some(Quantity::Measured { value, unit }) => {
+            let rounded = format!("{value:.6}");
+            if *value != 0. && matches!(rounded.as_str(), "0.000000" | "-0.000000") {
+                format!("{value:e} {unit}")
+            } else {
+                format!("{} {unit}", rounded.trim_end_matches('0').trim_end_matches('.'))
+            }
+        }
+        Some(Quantity::AsNeeded) => "适量".to_owned(),
+        None => "—".to_owned(),
+    }
+}
+
+/// The difference that matters most, in a few characters, and how many more there are.
+fn short_difference(row: &ViewerMaterial) -> String {
+    let no_drawing = filled(row.drawing_no.as_deref()).is_none();
+    let rank = |field| match field {
+        BomDifferenceField::Count => 1,
+        BomDifferenceField::DrawingNo => 2,
+        BomDifferenceField::Name => 3,
+        BomDifferenceField::Specification => 4,
+        BomDifferenceField::Revision => 5,
+        BomDifferenceField::Contested => 6,
+    };
+    let Some(first) = row.differences.iter().min_by_key(|difference| rank(difference.field)) else { return differences(row) };
+    let sides = || format!("{}≠{}", first.bom.as_deref().unwrap_or("—"), first.model.as_deref().unwrap_or("—"));
+    let text = match first.field {
+        BomDifferenceField::Count => format!("件数 {}", sides()),
+        BomDifferenceField::DrawingNo => {
+            let missing = no_drawing || filled(first.bom.as_deref()).is_none() || filled(first.model.as_deref()).is_none();
+            let associated = row.candidates.iter().find(|group| Some(group.component.as_str()) == first.model.as_deref());
+            let reason = associated
+                .or_else(|| if missing && row.candidates.len() == 1 { row.candidates.first() } else { None })
+                .and_then(|group| filled(Some(&group.reason)));
+            reason.unwrap_or(if missing || associated.is_some() { "图号待核" } else { "图号不同" }).to_owned()
+        }
+        BomDifferenceField::Name => "名称不同".to_owned(),
+        BomDifferenceField::Specification => "规格不同".to_owned(),
+        BomDifferenceField::Revision => format!("版次 {}", sides()),
+        BomDifferenceField::Contested => "共用零件".to_owned(),
+    };
+    if row.differences.len() > 1 { format!("{text} +{}", row.differences.len() - 1) } else { text }
+}
+
+fn differences(row: &ViewerMaterial) -> String {
+    if row.differences.is_empty() {
+        let reasons: BTreeSet<&str> = row.candidates.iter().map(|group| group.reason.as_str()).collect();
+        return reasons.into_iter().collect::<Vec<_>>().join("，");
+    }
+    row.differences
+        .iter()
+        .map(|difference| {
+            let field = match difference.field {
+                BomDifferenceField::DrawingNo => "图号",
+                BomDifferenceField::Revision => "版次",
+                BomDifferenceField::Name => "名称",
+                BomDifferenceField::Specification => "规格",
+                BomDifferenceField::Count => "件数",
+                BomDifferenceField::Contested => {
+                    return format!("与清单{}对应同一零件", difference.model.as_deref().unwrap_or("其他行"));
+                }
+            };
+            format!("{field} BOM {} / 模型 {}", difference.bom.as_deref().unwrap_or("—"), difference.model.as_deref().unwrap_or("—"),)
+        })
+        .collect::<Vec<_>>()
+        .join("，")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use sop_model::{BomCandidateGroup, BomDifference};
+
+    pub(crate) fn material(bom_row: u32, drawing_no: &str, name: &str, paths: &[&str]) -> ViewerMaterial {
+        ViewerMaterial {
+            bom_row,
+            part_no: format!("P-{bom_row}"),
+            drawing_no: Some(drawing_no.to_owned()),
+            name: name.to_owned(),
+            specification: Some("M3×8".to_owned()),
+            qty_product: Some(Quantity::Count { value: 2 }),
+            state: BomMatchState::NeedsReview,
+            candidates: vec![BomCandidateGroup {
+                component: "组件".to_owned(),
+                count: paths.len() as u32,
+                occurrences: paths.iter().map(|path| (*path).to_owned()).collect(),
+                reason: "图号一致".to_owned(),
+            }],
+            differences: vec![BomDifference { field: BomDifferenceField::Count, bom: Some("2".to_owned()), model: Some("3".to_owned()) }],
+        }
+    }
+
+    fn shown(panel: &Panel) -> Vec<String> {
+        panel.paths().into_iter().collect()
+    }
+
+    #[test]
+    fn a_step_without_placements_shows_only_the_single_part_state() {
+        let mut panel = Panel::new(false);
+        assert!(!panel.begin_count(&[], None));
+        assert!(panel.count_search.is_none());
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            assert!(!panel.show(ui, &[], None, false));
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["单零件"]);
+    }
+
+    #[test]
+    fn a_rejected_update_rolls_back_to_the_displayed_rows() {
+        let rows = [material(1, "A", "支架", &["1"]), material(2, "B", "零件", &["2"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_row(&rows[0]);
+        panel.selection_shown();
+        panel.toggle_row(&rows[1]);
+        assert_eq!(panel.selected_rows(&rows).len(), 2);
+        panel.restore_shown();
+        assert_eq!(shown(&panel), ["1"]);
+        assert_eq!(panel.selected_rows(&rows).len(), 1);
+    }
+
+    #[test]
+    fn a_part_menu_takes_the_rows_own_placement() {
+        let rows = [material(1, "AB-1", "组件", &["1", "2"]), material(2, "AB-2", "盖板", &["3"])];
+        let mut panel = Panel::new(true);
+        assert_eq!(panel.run_part_menu(&rows, "2/7", "only:1"), (true, None));
+        assert_eq!(shown(&panel), ["2"]);
+        assert_eq!(panel.run_part_menu(&rows, "3", "toggle:2"), (true, None));
+        assert_eq!(shown(&panel), ["2", "3"]);
+        assert_eq!(panel.run_part_menu(&rows, "2/7", "kind:1"), (true, None));
+        assert_eq!(shown(&panel), ["1", "2"]);
+        assert_eq!(panel.run_part_menu(&rows, "3", "copy:2"), (false, Some("AB-2".into())));
+        assert!(panel.part_menu(&rows, "9").is_empty());
+    }
+
+    #[test]
+    fn the_selected_rows_are_listed_whatever_is_searched() {
+        let mut rows = vec![material(1, "AB-1", "盖板", &["1"]), material(2, "CD-1", "支架", &["2"])];
+        rows[1].state = BomMatchState::NotFound;
+        let mut panel = Panel::new(true);
+        panel.toggle_row(&rows[0]);
+        panel.query = "cd".into();
+        panel.update_search(&rows);
+        let listed = |panel: &Panel| -> Vec<u32> { panel.listed(&rows).map(|row| row.bom_row).collect() };
+        assert_eq!(listed(&panel), [2]);
+        let pinned = |panel: &Panel| -> Vec<u32> { panel.selected_rows(&rows).iter().map(|row| row.bom_row).collect() };
+        assert_eq!(pinned(&panel), [1]);
+        panel.filter = Filter::Review;
+        assert!(listed(&panel).is_empty());
+        assert_eq!(pinned(&panel), [1]);
+        assert_eq!(panel.picture_name(&rows, "整机"), "AB-1 盖板");
+    }
+
+    #[test]
+    fn removing_a_partial_row_keeps_the_other_selection_and_search() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2"]), material(2, "AB-1", "盖板", &["3"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_instance(&rows[0], "2");
+        panel.toggle_row(&rows[1]);
+        panel.query = "没有结果".to_owned();
+        panel.filter = Filter::Missing;
+        assert_eq!(panel.position_count(&rows[0]), "1/2 处");
+        assert_eq!(panel.position_count(&rows[1]), "1 处");
+        assert_eq!(panel.selected_rows(&rows).len(), 2);
+        assert!(panel.remove_row(1));
+        assert_eq!(shown(&panel), ["3"]);
+        assert_eq!(panel.warnings(&rows).len(), 1);
+        assert_eq!(panel.query, "没有结果");
+        assert!(panel.filter == Filter::Missing);
+        assert!(panel.remove_row(2));
+        assert!(panel.paths().is_empty());
+        assert!(panel.selected_rows(&rows).is_empty());
+    }
+
+    #[test]
+    fn only_the_review_badge_forces_the_selection_open() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2"]), material(2, "BC-2", "螺钉", &["3"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_row(&rows[0]);
+        panel.selected_collapsed = true;
+        panel.toggle_row(&rows[1]);
+        assert!(panel.selected_collapsed && matches!(panel.reveal_selected, Some(Reveal::Row(2))));
+        panel.toggle_instance(&rows[0], "1");
+        assert!(panel.selected_collapsed && matches!(panel.reveal_selected, Some(Reveal::Row(1))));
+        panel.only(&rows[1], "3");
+        assert!(panel.selected_collapsed && matches!(panel.reveal_selected, Some(Reveal::Row(2))));
+        panel.show_selected();
+        assert!(!panel.selected_collapsed && matches!(panel.reveal_selected, Some(Reveal::Review)));
+    }
+
+    #[test]
+    fn revealing_a_row_preserves_selection_and_removes_only_blocking_filters() {
+        let rows = [material(1, "AB-1", "盖板", &["1"]), material(2, "CD-2", "支架", &["2"])];
+        let mut panel = Panel::new(true);
+        for row in &rows {
+            panel.toggle_row(row);
+        }
+        panel.query = "支架".into();
+        panel.update_search(&rows);
+        panel.selected_collapsed = true;
+        panel.show_selected();
+        assert!(!panel.selected_collapsed);
+        assert_eq!(panel.query, "支架");
+        panel.filter = Filter::Missing;
+        panel.reveal_row(&rows, 2);
+        assert_eq!(panel.query, "支架");
+        assert!(panel.filter == Filter::All);
+        panel.filter = Filter::Review;
+        panel.reveal_row(&rows, 1);
+        assert!(panel.query.is_empty());
+        assert!(panel.filter == Filter::Review);
+        assert!(panel.expanded.contains(&1));
+        assert_eq!(shown(&panel), ["1", "2"]);
+    }
+
+    #[test]
+    fn the_short_difference_puts_the_count_first() {
+        let mut row = material(1, "AB-1", "盖板", &["1"]);
+        assert_eq!(short_difference(&row), "件数 2≠3");
+        row.differences.insert(0, BomDifference { field: BomDifferenceField::Revision, bom: None, model: Some("B".into()) });
+        assert_eq!(short_difference(&row), "件数 2≠3 +1");
+        row.differences.truncate(1);
+        assert_eq!(short_difference(&row), "版次 —≠B");
+    }
+
+    #[test]
+    fn enter_cannot_select_a_match_hidden_by_the_status_filter() {
+        let mut row = material(1, "AB-1", "盖板", &["1"]);
+        row.state = BomMatchState::Matched;
+        let mut panel = Panel::new(true);
+        panel.filter = Filter::Review;
+        assert!(!panel.select_exact(std::slice::from_ref(&row), "AB_1"));
+        assert!(!panel.has_selection());
+        panel.filter = Filter::All;
+        assert!(panel.select_exact(&[row], "AB_1"));
+    }
+
+    #[test]
+    fn enter_uses_the_unique_exact_match_in_the_visible_group() {
+        let mut rows = [material(1, "AB-1", "盖板", &["1"]), material(2, "AB-1", "支架", &["2"])];
+        rows[1].state = BomMatchState::Confirmed;
+        let mut panel = Panel::new(true);
+        assert!(!panel.select_exact(&rows, "AB_1"));
+        panel.filter = Filter::Matched;
+        assert!(panel.select_result(&rows));
+        assert_eq!(shown(&panel), ["2"]);
+        assert!(!panel.select_result(&rows));
+        panel.filter = Filter::Review;
+        assert!(!panel.select_exact(&rows, "盖板"));
+        assert_eq!(shown(&panel), ["2"]);
+    }
+
+    #[test]
+    fn a_missing_drawing_shows_the_matching_candidates_reason() {
+        let mut row = material(1, "", "盖板", &["1"]);
+        row.drawing_no = None;
+        row.candidates[0].reason = "名称相同".into();
+        row.differences = vec![BomDifference { field: BomDifferenceField::DrawingNo, bom: None, model: Some("组件".into()) }];
+        assert_eq!(short_difference(&row), "名称相同");
+        row.candidates
+            .push(BomCandidateGroup { component: "另一个组件".into(), count: 1, occurrences: vec!["2".into()], reason: "尺寸相符".into() });
+        row.differences[0].model = Some("另一个组件".into());
+        assert_eq!(short_difference(&row), "尺寸相符");
+        row.differences.push(BomDifference { field: BomDifferenceField::Count, bom: Some("3".into()), model: Some("2".into()) });
+        assert_eq!(short_difference(&row), "件数 3≠2 +1");
+        row.differences.truncate(1);
+        row.candidates[1].reason.clear();
+        assert_eq!(short_difference(&row), "图号待核");
+        row.drawing_no = Some("A".into());
+        row.differences[0].bom = Some("A".into());
+        row.differences[0].model = Some("组件".into());
+        assert_eq!(short_difference(&row), "名称相同");
+        row.differences[0].model = Some("B".into());
+        assert_eq!(short_difference(&row), "图号不同");
+    }
+
+    #[test]
+    fn measured_quantities_round_to_six_decimals_without_padding() {
+        let grams = |value| quantity(Some(&Quantity::Measured { value, unit: "g".into() }));
+        assert_eq!(grams(0.1 + 0.2), "0.3 g");
+        assert_eq!(grams(1.2345678), "1.234568 g");
+        assert_eq!(grams(0.000001), "0.000001 g");
+        assert_eq!(grams(0.0000004), "4e-7 g");
+        assert_eq!(grams(9.9999999), "10 g");
+    }
+
+    #[test]
+    fn nested_and_shared_positions_are_counted_per_row_and_once_in_the_summary() {
+        let rows = [material(1, "A", "组件", &["1/2/3", "1", "1/4", "1/4"]), material(2, "B", "盖板", &["1/2/3", "1/5", "10/1"])];
+        let mut panel = Panel::new(true);
+        assert!(panel.toggle_row(&rows[0]));
+        assert!(panel.toggle_row(&rows[1]));
+        assert_eq!(panel.position_count(&rows[0]), "1 处");
+        assert_eq!(panel.position_count(&rows[1]), "3 处");
+        assert_eq!(panel.selection_summary(), "已选 2 行 · 2 处");
+        assert_eq!(shown(&panel), ["1", "1/2/3", "1/4", "1/5", "10/1"]);
+        assert_eq!(position_roots(["1/2/3", "10/1", "1", "1"]), BTreeSet::from(["1", "10/1"]));
+        assert!(panel.toggle_row(&rows[0]));
+        assert_eq!(panel.selection_summary(), "已选 1 行 · 3 处");
+    }
+
+    #[test]
+    fn deselecting_a_child_releases_its_parent() {
+        let row = material(1, "AB-1", "盖板", &["1", "1/1", "1/2", "10/1"]);
+        let mut panel = Panel::default();
+        assert!(panel.toggle_row(&row));
+        assert!(panel.toggle_instance(&row, "1/1"));
+        assert_eq!(shown(&panel), ["1/2", "10/1"]);
+        assert!(panel.toggle_instance(&row, "1"));
+        assert_eq!(shown(&panel), ["1", "1/1", "1/2", "10/1"]);
+    }
+
+    #[test]
+    fn a_picked_part_lights_its_nearest_rows() {
+        let rows = [material(1, "AB-1", "组件", &["1"]), material(2, "AB-2", "盖板", &["1/2"]), material(3, "AB-2", "盖板", &["1/2", "10"])];
+        assert_eq!(rows_of(&rows, "1/2/5"), [2, 3]);
+        assert_eq!(rows_of(&rows, "1/20"), [1]);
+        assert!(rows_of(&rows, "100").is_empty());
+    }
+
+    #[test]
+    fn only_reports_a_change_once() {
+        let row = material(1, "AB-1", "盖板", &["2/4", "2/5"]);
+        let mut panel = Panel::default();
+        assert!(panel.only(&row, "2/4"));
+        assert!(matches!(panel.request(), Some(ViewRequest::Only)));
+        assert!(!panel.only(&row, "2/4"));
+        assert!(matches!(panel.request(), Some(ViewRequest::Only)));
+        assert_eq!(shown(&panel), ["2/4"]);
+    }
+
+    #[test]
+    fn stepping_skips_hidden_positions_and_never_changes_the_selection() {
+        let row = material(7, "AB-1", "盖板", &["1/2/3", "1/20", "3/9", "1/2/3", "30"]);
+        let mut panel = Panel::new(true);
+        let selection = BTreeMap::from([(1, vec!["1/2".to_owned()]), (2, vec!["3".to_owned()])]);
+        panel.restore_selection(selection.clone());
+        let paths = occurrences(&row);
+        assert_eq!(paths, ["1/2/3", "1/20", "3/9", "30"]);
+        let visible: Vec<_> = paths.iter().enumerate().filter_map(|(i, path)| panel.can_focus(path).then_some(i)).collect();
+        assert_eq!(visible, [0, 2]);
+        assert_eq!(adjacent(&visible, None, true), 0);
+        assert_eq!(adjacent(&visible, Some(0), false), 2);
+        assert_eq!(adjacent(&visible, Some(2), true), 0);
+        panel.locate(paths[2]);
+        assert!(matches!(panel.request(), Some(ViewRequest::Locate(path)) if path == "3/9"));
+        assert!(panel.request().is_none());
+        assert_eq!(panel.selected(), &selection);
+        panel.clear();
+        assert!(panel.position.is_none());
+        assert!(panel.can_focus("1/20"));
+    }
+
+    #[test]
+    fn restoring_a_partial_selection_preserves_the_search_and_deduplicates_positions() {
+        let rows = [material(7, "AB-1", "盖板", &["1/1", "1/2"]), material(9, "CD-1", "支架", &["1/2", "2"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_instance(&rows[0], "1/2");
+        let saved = panel.selected().clone();
+        panel.toggle_row(&rows[1]);
+        assert_eq!(panel.selected_paths.len(), 2);
+        panel.filter = Filter::Review;
+        assert!(!panel.select_exact(&rows, "支架"));
+        panel.only(&rows[1], "2");
+        panel.restore_selection(saved.clone());
+        assert_eq!(panel.selected(), &saved);
+        assert!(panel.request().is_none());
+        assert_eq!(panel.position_count(&rows[0]), "1/2 处");
+        assert_eq!(panel.listed(&rows).map(|row| row.bom_row).collect::<Vec<_>>(), [9]);
+        assert!(panel.filter == Filter::Review);
+        panel.toggle_instance(&rows[0], "1/2");
+        assert!(panel.paths().is_empty());
+    }
+
+    #[test]
+    fn search_joins_fields_and_puts_exact_first() {
+        let rows = [material(1, "AB-1.2-A1", "盖板", &["1"]), material(2, "AB-1.2-A", "盖板", &["2"]), material(3, "CD-1", "支架", &["3"])];
+        let mut panel = Panel::new(true);
+        let mut order = |query: &str| {
+            query.clone_into(&mut panel.query);
+            panel.update_search(&rows);
+            let listed: Vec<_> = panel.listed(&rows).map(|row| row.bom_row).collect();
+            assert_eq!(listed, search(&rows, query).iter().map(|row| row.bom_row).collect::<Vec<_>>());
+            listed
+        };
+        assert_eq!(order("ab12a"), [2, 1]);
+        assert_eq!(order("ＡＢ－１．２Ａ"), [2, 1]);
+        let hit = |label: &str, query: &str| emphasis(label, &normalize(label), &normalize(query), &[]);
+        assert_eq!(hit("盖板 AB-1.2-A", "ab12"), Some(7..13));
+        assert_eq!(hit("螺钉 M3×8", "m3*8"), Some(7..12));
+        assert_eq!(order("支架 m3*8"), [3]);
+        assert_eq!(order("支架 M3X8"), [3]);
+        assert!(order("支架 ab12").is_empty());
+        assert_eq!(order(""), [1, 2, 3]);
+    }
+
+    #[test]
+    fn settled_filter_and_highlights_follow_the_query() {
+        let mut rows = [
+            material(1, "AB-12", "盖板", &["1"]),
+            material(2, "AB-1", "盖板", &["2"]),
+            material(3, "CD-1", "支架", &["3"]),
+            material(4, "AB-13", "盖板", &["4"]),
+            material(5, "AB-14", "盖板", &[]),
+        ];
+        rows[0].state = BomMatchState::Matched;
+        rows[1].state = BomMatchState::Confirmed;
+        rows[2].state = BomMatchState::Matched;
+        rows[4].state = BomMatchState::NotFound;
+        let mut panel = Panel::new(true);
+        assert!(!panel.select_exact(&rows, "ab1"));
+        assert_eq!(Filter::OPTIONS.map(|filter| panel.results.listed(filter).len()), [4, 2, 1, 1]);
+        panel.filter = Filter::Matched;
+        assert_eq!(panel.listed(&rows).map(|row| row.bom_row).collect::<Vec<_>>(), [2, 1]);
+        panel.reveal_row(&rows, 2);
+        assert!(panel.filter == Filter::Matched);
+        assert!(!panel.select_exact(&rows, "M3*8"));
+        assert_eq!(Filter::OPTIONS.map(|filter| panel.results.listed(filter).len()), [5, 3, 1, 1]);
+        assert!(panel.results.shows_specifications);
+        assert_eq!(panel.results.highlights[2].specification, Some(0..5));
+        panel.clear_query(&rows);
+        assert!(panel.results.highlights.is_empty());
+        assert_eq!(panel.listed(&rows).count(), 3);
+    }
+
+    #[test]
+    fn difference_text_does_not_mask_a_specification_hit() {
+        let row = material(7, "AB-1", "盖板", &["1"]);
+        let fields = search_fields(&row);
+        let hit = Query::new("3").highlights(&row, &fields);
+        assert!(hit.show_specification());
+        assert_eq!(hit.specification, Some(1..2));
+        let range = Query::new("P7").highlights(&row, &fields).subtitle.unwrap();
+        assert_eq!(&subtitle(&row)[range], "P-7");
+    }
+
+    #[test]
+    fn pasted_excel_descriptions_match_across_name_and_specification() {
+        let mut rows = [material(1, "AB-12", "定位_销", &["1"]), material(2, "AB-1", "定位销", &["2"])];
+        rows[0].specification = Some("Ø6×20".into());
+        rows[1].specification = Some("φ6×25".into());
+        let order = |query: &str| -> Vec<u32> { search(&rows, query).iter().map(|row| row.bom_row).collect() };
+        assert_eq!(order(r"定位销\⌀6*20"), [1]);
+        assert_eq!(order(r"定位_销\Ø6x25"), [2]);
+        assert_eq!(order("AB_1"), [2, 1]);
+        assert_eq!(order("定位销 φ6 20"), [1]);
+        assert!(order(r"支架\φ6×20").is_empty());
+        let mut panel = Panel::new(true);
+        for input in [r"定位销\⌀6*20", "定位_销＼Ø6x20"] {
+            assert!(!panel.select_exact(&rows, input));
+            assert_eq!(panel.listed(&rows).map(|row| row.bom_row).collect::<Vec<_>>(), [1]);
+            let hit = &panel.results.highlights[0];
+            assert_eq!(hit.subtitle, Some(0.."定位_销".len()));
+            assert_eq!(hit.specification, Some(0.."Ø6×20".len()));
+            assert!(hit.show_specification() && panel.results.shows_specifications);
+        }
+        let query = Query::new(r"定位销\Ø6x20");
+        assert_eq!(emphasis("⌀6×20", &normalize("⌀6×20"), &query.joined, &query.fragments), Some(0.."⌀6×20".len()));
+    }
+
+    #[test]
+    fn exact_selection_needs_one_available_row() {
+        let mut rows = vec![material(1, "AB-1", "盖板", &["1"]), material(2, "AB-12", "盖板", &["2"]), material(3, "CD-1", "支架", &["3"])];
+        let mut panel = Panel::default();
+        assert!(!panel.select_exact(&rows, "ab1"));
+        assert!(!panel.select_exact(&rows, "支架"));
+        assert!(panel.select_exact(&rows, "cd 1"));
+        assert!(!panel.select_exact(&rows, "cd1"));
+        assert_eq!(shown(&panel), ["3"]);
+
+        panel.clear();
+        rows[2].state = BomMatchState::NotFound;
+        assert!(!panel.select_exact(&rows, "cd1"));
+        assert!(panel.paths().is_empty());
+        panel.toggle_row(&rows[0]);
+        for action in ["kind:3", "only:3", "toggle:3"] {
+            assert_eq!(panel.run_part_menu(&rows, "3", action), (false, None));
+        }
+        assert!(!panel.only(&rows[0], "9"));
+        assert_eq!(shown(&panel), ["1"]);
+    }
+
+    #[test]
+    fn contested_reference_is_a_bom_row() {
+        let mut row = material(2, "AB-1", "盖板", &["2/4"]);
+        row.differences = vec![BomDifference { field: BomDifferenceField::Contested, bom: None, model: Some("第 3 行".into()) }];
+        assert_eq!(differences(&row), "与清单第 3 行对应同一零件");
+    }
+
+    #[test]
+    fn warnings_cover_only_selected_rows() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2", "3"]), material(2, "CD-1", "支架", &["4"])];
+        let mut panel = Panel::default();
+        assert!(panel.warnings(&rows).is_empty());
+        panel.toggle_instance(&rows[0], "2");
+        assert_eq!(panel.warnings(&rows), ["AB-1 盖板 · 已选 1/3 个候选位置，用量 2 件 · 件数 BOM 2 / 模型 3"]);
+    }
+}

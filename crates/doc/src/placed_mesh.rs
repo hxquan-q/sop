@@ -125,13 +125,24 @@ impl ModelBody {
     /// replace a mesh another reader has already made. Approximate levels belong
     /// only to the viewport, never to this cell.
     pub fn accept_reference(&self, mesh: Mesh) -> bool {
+        self.accept_reference_with_limit(mesh, 1_000_000)
+    }
+
+    /// One desktop part can exceed a browser batch. This is an upper bound, not a target.
+    pub const LOCAL_MESH_LIMIT: usize = 4 * 1024 * 1024;
+
+    pub fn accept_local_reference(&self, mesh: Mesh) -> bool {
+        self.accept_reference_with_limit(mesh, Self::LOCAL_MESH_LIMIT)
+    }
+
+    fn accept_reference_with_limit(&self, mesh: Mesh, count: usize) -> bool {
         let body = self.reference_body();
         if mesh.triangle_count() == 0
             || !mesh.buffers_within(solidcraft_geom::MeshBufferLimits {
-                positions: 1_000_000,
-                triangles: 1_000_000,
+                positions: count,
+                triangles: count,
                 edges: body.edge_count(),
-                stations: 1_000_000,
+                stations: count,
                 faces: body.face_count(),
                 unowned_face: None,
             })
@@ -306,6 +317,9 @@ impl PlacedMesh {
         let source = cell
             .get_or_init(|| {
                 let plan = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
+                if let Some(reference) = matching_reference(&self.body, &self.mesh, self.tolerance, q) {
+                    return Some(reference);
+                }
                 self.body.mesh_of(&plan).ok().map(Arc::new)
             })
             .clone()?;
@@ -561,6 +575,20 @@ pub(super) fn definition_plan(
         }
     })
     .clone()
+}
+
+/// For an unplaced solidcore definition the reference and plan meshes evaluate the same plan at
+/// bit-identical tolerances. Use an existing result only: an empty mesh can mean evaluation failed.
+pub(super) fn matching_reference(body: &Body, mesh: &MeshCell, tolerance: f64, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
+    let reference = mesh.get()?;
+    let original = kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) };
+    let planned = kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) };
+    (reference.triangle_count() != 0
+        && !body.is_mesh()
+        && body.held_body().is_none()
+        && body.display_share().is_none()
+        && original.key() == planned.key())
+    .then(|| reference.clone())
 }
 
 /// The reference mesh of a definition `body`, made once in `mesh`. Where its display plan is made
@@ -1140,6 +1168,7 @@ mod tests {
             let seen = p.mesh_bounds_in(&tilted);
             assert!(p.cached_mesh().is_none(), "no moved copy is made");
             let (plan_mesh, pm) = p.plan_mesh_in_place_at(q).unwrap();
+            assert!(Arc::ptr_eq(&plan_mesh, &own), "the normal plan reuses the reference evaluated before it");
             assert!(Arc::ptr_eq(&plan_mesh, &source.plan_mesh_at(q).unwrap()));
             assert_eq!(pm, m);
             let moved = p.mesh();

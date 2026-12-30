@@ -3,12 +3,17 @@
 use super::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static DEFER_MEASUREMENTS: AtomicBool = AtomicBool::new(false);
+static VIEWER_DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 const BINDING: &str = "cache/import.json";
 const MAX_BINDING: usize = 1 << 20;
 const MAX_ENTRIES: usize = 500;
 const IMPORT_CACHE_BYTES: u64 = 512 << 20;
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DISPLAY_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// A converted STEP import's entry ([`ImportCache::step_store`]).
 const STORED_EXT: &str = "step-import";
 /// Framing magic prefixed to `.step-import` entries so stale entries from earlier evaluation
@@ -100,11 +105,136 @@ pub struct ImportCache {
     directory: PathBuf,
     pub(super) budget: u64,
     keep_other_builds: bool,
+    private: bool,
+}
+
+fn linked(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 impl ImportCache {
+    /// A read-only viewer needs no eager mass integration. Already computed measures are still
+    /// saved and missing ones are evaluated by the kernel on demand.
+    pub fn defer_measurements() {
+        DEFER_MEASUREMENTS.store(true, Ordering::Relaxed);
+    }
+
+    /// The viewer and doc.open create their caches separately from the same process-local path.
+    pub fn set_viewer_directory(directory: &Path) {
+        VIEWER_DIRECTORY.get_or_init(|| directory.to_owned());
+    }
+
+    pub fn viewer() -> Option<Self> {
+        VIEWER_DIRECTORY.get().cloned().map(Self::new)
+    }
+
     pub fn new(directory: PathBuf) -> Self {
-        Self { directory, budget: IMPORT_CACHE_BYTES, keep_other_builds: false }
+        let private = VIEWER_DIRECTORY.get().is_some_and(|root| directory.starts_with(root));
+        Self { directory, budget: IMPORT_CACHE_BYTES, keep_other_builds: false, private }
+    }
+
+    /// Check parents first: even inspecting a child of a junction follows the junction.
+    fn check_directory(&self) -> Result<()> {
+        if !self.private {
+            return Ok(());
+        }
+        if !self.directory.is_absolute() || self.directory.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(invalid("invalid viewer cache directory"));
+        }
+        let mut path = PathBuf::new();
+        for component in self.directory.components() {
+            path.push(component);
+            if !matches!(component, std::path::Component::Normal(_)) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() && !linked(&meta) => {}
+                Ok(_) => return Err(invalid("viewer cache directory is linked or not a directory")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(invalid(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn regular_file(&self, meta: &std::fs::Metadata) -> bool {
+        meta.is_file() && (!self.private || !linked(meta))
+    }
+
+    fn open_entry(&self, path: &Path) -> Option<(std::fs::File, u64)> {
+        self.check_directory().ok()?;
+        if !self.regular_file(&std::fs::symlink_metadata(path).ok()?) {
+            return None;
+        }
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        if self.private {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            // Keep the right to refresh the timestamp on this handle, without reopening the name.
+            options.append(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !self.regular_file(&meta) {
+            return None;
+        }
+        if self.private {
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                return None;
+            }
+            #[cfg(windows)]
+            if winapi_util::file::information(&file).ok()?.number_of_links() != 1 {
+                return None;
+            }
+        }
+        Some((file, meta.len()))
+    }
+
+    fn touch(&self, path: &Path, file: &std::fs::File) {
+        let now = std::time::SystemTime::now();
+        if self.private {
+            let _ = file.set_modified(now);
+        } else {
+            let _ = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(now));
+        }
+    }
+
+    // A private display store has its own directory and budget. Its per-part pruning
+    // must not block the model writer when the viewer is closing.
+    fn writer(&self) -> &'static std::sync::Mutex<()> {
+        if self.private && self.directory.file_name().is_some_and(|name| name == "display") { &DISPLAY_WRITER } else { &WRITER }
+    }
+
+    fn write_entry(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.check_directory()?;
+        std::fs::create_dir_all(&self.directory).map_err(invalid)?;
+        let _writer = self.writer().lock().map_err(|_| invalid("import cache lock"))?;
+        self.check_directory()?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !self.regular_file(&meta) => return Err(invalid("import cache entry is not a regular file")),
+            Err(e) if self.private && e.kind() != std::io::ErrorKind::NotFound => return Err(invalid(e)),
+            _ => {}
+        }
+        self.prune(bytes.len() as u64, MAX_ENTRIES - 1)?;
+        if self.private {
+            self.check_directory()?;
+            crate::safe_write::write_atomic_no_follow_private(path, bytes).map_err(invalid)?;
+        } else {
+            crate::write_atomic(path, bytes, false).map_err(invalid)?;
+        }
+        self.prune(0, MAX_ENTRIES)
     }
 
     /// Keep entries written by other builds (only evicting them under the size/count budget):
@@ -137,7 +267,7 @@ impl ImportCache {
     /// A cache of its own in the folder `name` inside this one, with the same budget: entries
     /// there never evict this cache's, nor these theirs.
     pub fn within(&self, name: &str) -> Self {
-        Self { directory: self.directory.join(name), budget: self.budget, keep_other_builds: self.keep_other_builds }
+        Self { directory: self.directory.join(name), budget: self.budget, keep_other_builds: self.keep_other_builds, private: self.private }
     }
 
     /// The key of the model this build evaluated for the design read from `content`
@@ -164,12 +294,8 @@ impl ImportCache {
     pub fn read_design_with_model(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool, solidcraft_doc::Model)> {
         let path = self.path(key)?;
         self.join_pending(Some(&path));
-        if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
-            return None;
-        }
-        let file = std::fs::File::open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > self.budget.min(max_design() as u64) {
+        let (file, len) = self.open_entry(&path)?;
+        if len > self.budget.min(max_design() as u64) {
             return None;
         }
         let mut reader = DesignContainerReader::new(file).ok()?;
@@ -200,30 +326,35 @@ impl ImportCache {
     /// opened files and under its budget ([`solidcraft_kernel::ImportStore`]): `None` when this
     /// build trusts no cache.
     pub fn step_store(&self) -> Option<std::sync::Arc<dyn solidcraft_kernel::ImportStore>> {
+        self.bounded_store(max_expanded().saturating_mul(4))
+    }
+
+    /// The same expiry, build identity and atomic replacement rules, with a smaller bound
+    /// for callers storing individual display definitions rather than a whole import.
+    pub fn bounded_store(&self, limit: usize) -> Option<std::sync::Arc<dyn solidcraft_kernel::ImportStore>> {
         let identity = native_cache::import_store_identity()?;
-        Some(std::sync::Arc::new(StepStore { cache: self.clone(), identity }))
+        Some(std::sync::Arc::new(StepStore { cache: self.clone(), identity, limit }))
     }
 
     /// The kept import `key` ([`STORED_EXT`]), decompressed when its framed identity matches
     /// `identity`; any absent, mismatched, oversized or damaged entry is a miss.
-    fn read_stored(&self, key: &str, identity: &str) -> Option<Vec<u8>> {
+    fn read_stored(&self, key: &str, identity: &str, limit: usize) -> Option<Vec<u8>> {
         let path = self.entry(key, STORED_EXT)?;
-        let metadata = std::fs::symlink_metadata(&path).ok()?;
-        if !metadata.file_type().is_file() || metadata.len() > self.budget {
+        let (mut file, len) = self.open_entry(&path)?;
+        if len > self.budget {
             return None;
         }
-        let mut file = std::fs::File::open(&path).ok()?;
         if read_stored_identity(&mut file).ok().flatten()? != identity.as_bytes() {
             return None;
         }
-        let limit = max_expanded().saturating_mul(4) as u64;
+        let limit = limit as u64;
         let mut bytes = Vec::new();
-        flate2::read::DeflateDecoder::new(std::io::BufReader::new(file)).take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+        flate2::read::DeflateDecoder::new(std::io::BufReader::new(&file)).take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
         if bytes.len() as u64 > limit {
             return None;
         }
         // Read: it is the newest entry to keep when the cache is pruned.
-        let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        self.touch(&path, &file);
         Some(bytes)
     }
 
@@ -246,14 +377,7 @@ impl ImportCache {
         if packed.len() as u64 > self.budget {
             return Err(invalid("import cache size"));
         }
-        std::fs::create_dir_all(&self.directory).map_err(invalid)?;
-        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
-        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
-            return Err(invalid("import cache entry is not a regular file"));
-        }
-        self.prune(packed.len() as u64, MAX_ENTRIES - 1)?;
-        crate::write_atomic(&path, &packed, false).map_err(invalid)?;
-        self.prune(0, MAX_ENTRIES)
+        self.write_entry(&path, &packed)
     }
 
     /// Any absent, incompatible or damaged entry is a miss, before the caller changes a design.
@@ -261,15 +385,11 @@ impl ImportCache {
     pub fn read(&self, key: &str) -> Option<(Document, solidcraft_doc::SavedModel, Value)> {
         let path = self.path(key)?;
         self.join_pending(Some(&path));
-        if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        let (file, len) = self.open_entry(&path)?;
+        if len > self.budget.min(max_design() as u64) {
             return None;
         }
-        let file = std::fs::File::open(&path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > self.budget.min(max_design() as u64) {
-            return None;
-        }
-        let mut reader = DesignContainerReader::new(file).ok()?;
+        let mut reader = DesignContainerReader::new(&file).ok()?;
         let binding: Value = serde_json::from_slice(&reader.reader.limited_part(BINDING, MAX_BINDING).ok()?).ok()?;
         if binding.get("key").and_then(Value::as_str) != Some(key) {
             return None;
@@ -292,7 +412,7 @@ impl ImportCache {
         let reply = binding.get("reply")?.as_object()?.clone();
         // Read: it is the newest entry to keep when the cache is pruned, and stays fresh if
         // another installed version shares this cache folder.
-        let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        self.touch(&path, &file);
         Some((doc, model, Value::Object(reply)))
     }
 
@@ -339,18 +459,7 @@ impl ImportCache {
         if bytes.len() as u64 > self.budget.min(max_design() as u64) {
             return Err(invalid("import cache size"));
         }
-        std::fs::create_dir_all(&self.directory).map_err(invalid)?;
-        // Serialize eviction and writes within this process. Atomic replacement also keeps
-        // concurrent application instances from reading an incomplete entry.
-        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
-        // Design saves deliberately follow links; disposable cache entries must never replace
-        // a linked file outside this store.
-        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
-            return Err(invalid("import cache entry is not a regular file"));
-        }
-        self.prune(bytes.len() as u64, MAX_ENTRIES - 1)?;
-        crate::write_atomic(&path, &bytes, false).map_err(invalid)?;
-        self.prune(0, MAX_ENTRIES)
+        self.write_entry(&path, &bytes)
     }
 
     /// [`Self::write`], once `finish` has completed the model (SMLib's check of an import's parts,
@@ -372,11 +481,13 @@ impl ImportCache {
             // Marks the write done when this closure ends, written or not.
             let _finished = finished;
             // `finish` may say the model no longer stands (an import's check healed a part).
-            if !finish(&mut model) {
+            if !solidcraft_profile::scope("import", "cache.check_parts", || finish(&mut model)) {
                 return;
             }
-            warm_model_measures(&model.bodies);
-            if let Err(e) = cache.write(&key, &doc, &model, &reply) {
+            if !DEFER_MEASUREMENTS.load(Ordering::Relaxed) {
+                warm_model_measures(&model.bodies);
+            }
+            if let Err(e) = solidcraft_profile::scope("import", "cache.write_model", || cache.write(&key, &doc, &model, &reply)) {
                 log::info!("import was not cached: {e}");
             }
         };
@@ -426,6 +537,7 @@ impl ImportCache {
     }
 
     fn entries(&self) -> Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {
+        self.check_directory()?;
         let mut entries = Vec::new();
         let dir = match std::fs::read_dir(&self.directory) {
             Ok(dir) => dir,
@@ -438,7 +550,9 @@ impl ImportCache {
             let managed = path.file_stem().and_then(|name| name.to_str()).and_then(|key| self.path(key)).is_some();
             if managed && entry.file_type().map_err(invalid)?.is_file() && path.extension().is_some_and(|e| e == "sc" || e == STORED_EXT) {
                 let meta = entry.metadata().map_err(invalid)?;
-                entries.push((meta.modified().map_err(invalid)?, path, meta.len()));
+                if self.regular_file(&meta) {
+                    entries.push((meta.modified().map_err(invalid)?, path, meta.len()));
+                }
             }
         }
         entries.sort();
@@ -457,16 +571,8 @@ impl ImportCache {
         let ext = path.extension().and_then(std::ffi::OsStr::to_str)?;
         if ext == STORED_EXT {
             let current_id = native_cache::import_store_identity()?;
-            let meta = std::fs::symlink_metadata(path).ok()?;
-            if !meta.file_type().is_file() {
-                return None;
-            }
-            let mut file = std::fs::File::open(path).ok()?;
-            let file_meta = file.metadata().ok()?;
-            if !file_meta.is_file() {
-                return None;
-            }
-            if file_meta.len() > self.budget {
+            let (mut file, len) = self.open_entry(path)?;
+            if len > self.budget {
                 return Some(false);
             }
             return match read_stored_identity(&mut file) {
@@ -479,16 +585,8 @@ impl ImportCache {
             return None;
         }
         solidcraft_kernel::persistent_cache_kernel()?;
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        let file = std::fs::File::open(path).ok()?;
-        let file_meta = file.metadata().ok()?;
-        if !file_meta.is_file() {
-            return None;
-        }
-        if file_meta.len() > self.budget.min(max_design() as u64) {
+        let (file, len) = self.open_entry(path)?;
+        if len > self.budget.min(max_design() as u64) {
             return Some(false);
         }
         let mut archive = match zip::ZipArchive::new(file) {
@@ -528,7 +626,8 @@ impl ImportCache {
         native_cache::manifest_matches_import_build(manifest_entry.take(limit))
     }
 
-    fn remove_entry(path: &Path) -> Result<bool> {
+    fn remove_entry(&self, path: &Path) -> Result<bool> {
+        self.check_directory()?;
         match std::fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -546,7 +645,7 @@ impl ImportCache {
         let mut kept = Vec::new();
         for (modified, path, len) in entries {
             if !self.keep_other_builds && Self::is_expired_other_build(modified, now) && self.entry_matches_current_build(&path) == Some(false) {
-                let _ = Self::remove_entry(&path)?;
+                let _ = self.remove_entry(&path)?;
                 continue;
             }
             kept.push((modified, path, len));
@@ -557,7 +656,7 @@ impl ImportCache {
             if size <= self.budget && left <= count {
                 break;
             }
-            let _ = Self::remove_entry(&path)?;
+            let _ = self.remove_entry(&path)?;
             size = size.saturating_sub(len);
             left = left.saturating_sub(1);
         }
@@ -572,12 +671,12 @@ impl ImportCache {
         if self.keep_other_builds || solidcraft_kernel::persistent_cache_kernel().is_none() {
             return Ok(0);
         }
-        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
+        let _writer = self.writer().lock().map_err(|_| invalid("import cache lock"))?;
         let now = std::time::SystemTime::now();
         let entries = self.entries()?;
         let mut removed = 0usize;
         for (modified, path, _) in entries {
-            if Self::is_expired_other_build(modified, now) && self.entry_matches_current_build(&path) == Some(false) && Self::remove_entry(&path)? {
+            if Self::is_expired_other_build(modified, now) && self.entry_matches_current_build(&path) == Some(false) && self.remove_entry(&path)? {
                 removed += 1;
             }
         }
@@ -586,9 +685,10 @@ impl ImportCache {
 
     pub fn clear(&self) -> Result<usize> {
         self.join_pending(None);
-        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
+        let _writer = self.writer().lock().map_err(|_| invalid("import cache lock"))?;
         let entries = self.entries()?;
         for (_, path, _) in &entries {
+            self.check_directory()?;
             std::fs::remove_file(path).map_err(invalid)?;
         }
         Ok(entries.len())
@@ -629,6 +729,7 @@ fn read_stored_identity(file: &mut std::fs::File) -> std::io::Result<Option<Vec<
 struct StepStore {
     cache: ImportCache,
     identity: String,
+    limit: usize,
 }
 
 impl solidcraft_kernel::ImportStore for StepStore {
@@ -637,7 +738,7 @@ impl solidcraft_kernel::ImportStore for StepStore {
     }
 
     fn read(&self, key: &str) -> Option<Vec<u8>> {
-        self.cache.read_stored(key, &self.identity)
+        self.cache.read_stored(key, &self.identity, self.limit)
     }
 
     fn write(&self, key: &str, bytes: &[u8]) {
@@ -656,6 +757,48 @@ mod tests {
 
     fn step_with_timestamp(ts: &str) -> Vec<u8> {
         [PREFIX, ts.as_bytes(), SUFFIX].concat()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewer_cache_never_reads_writes_or_prunes_through_links() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let viewer = root.join("cache");
+        ImportCache::set_viewer_directory(&viewer);
+        let cache = ImportCache::viewer().unwrap().within("display");
+        assert!(ImportCache::new(viewer.clone()).private);
+        assert!(!ImportCache::new(root.join("shared")).private);
+        let key = "a".repeat(64);
+        let path = cache.entry(&key, STORED_EXT).unwrap();
+        cache.write_stored(&key, "build", b"mesh").unwrap();
+        assert_eq!(cache.read_stored(&key, "build", 4).unwrap(), b"mesh");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let outside = root.join("outside");
+        fs::rename(&path, &outside).unwrap();
+        let original = fs::read(&outside).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(cache.read_stored(&key, "build", 4).is_none());
+        assert!(cache.write_stored(&key, "build", b"new").is_err());
+        assert_eq!(cache.clear().unwrap(), 0);
+        assert_eq!(fs::read(&outside).unwrap(), original);
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&outside, &path).unwrap();
+        assert!(cache.read_stored(&key, "build", 4).is_none());
+        fs::remove_file(&outside).unwrap();
+
+        let moved = root.join("moved");
+        fs::rename(&viewer, &moved).unwrap();
+        symlink(&moved, &viewer).unwrap();
+        assert!(cache.read_stored(&key, "build", 4).is_none());
+        assert!(cache.write_stored(&key, "build", b"new").is_err());
+        assert!(cache.prune(0, 0).is_err());
+        assert!(cache.clear().is_err());
+        assert_eq!(fs::read(moved.join("display").join(path.file_name().unwrap())).unwrap(), original);
     }
 
     #[test]

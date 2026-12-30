@@ -80,6 +80,10 @@ mod drag_layer;
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "viewer_pick.rs"]
+mod viewer_pick;
+
 /// Active middle, right, or extra mouse-button navigation drag state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ButtonNav {
@@ -113,6 +117,7 @@ pub(crate) struct ViewScenes {
     sketch_key: u64,
     sketch_hold: SketchHold,
     wireframe: crate::wireframe_silhouettes::Outlines,
+    tessellation_failures: std::collections::BTreeSet<String>,
     hl_slot: SceneSlot,
     hl_key: u64,
     hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
@@ -190,6 +195,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.sketch_key, &mut vp.sketch_key);
         std::mem::swap(&mut self.sketch_hold, &mut vp.sketch_hold);
         std::mem::swap(&mut self.wireframe, &mut vp.wireframe);
+        std::mem::swap(&mut self.tessellation_failures, &mut vp.tessellation_failures);
         std::mem::swap(&mut self.hl_slot, &mut vp.hl_slot);
         std::mem::swap(&mut self.hl_blocks, &mut vp.hl_blocks);
         std::mem::swap(&mut self.hl_made, &mut vp.hl_made);
@@ -208,6 +214,14 @@ impl ViewScenes {
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
     }
+}
+
+/// One extra picture for a read-only viewer. A different isolation replaces the previous one.
+struct ViewerPicture {
+    slot: u64,
+    isolated: bool,
+    parked: ViewScenes,
+    palette: std::sync::Mutex<crate::scene_palette::PaletteArena>,
 }
 
 #[derive(Default)]
@@ -368,6 +382,9 @@ pub struct ViewportState {
     pub(crate) tile: Option<u64>,
     /// A native window has a separate renderer slot for its ground and every tile.
     window_scene_slots: Option<std::collections::HashMap<Option<u64>, u64>>,
+    viewer_picture: Option<Box<ViewerPicture>>,
+    viewer_notices: Vec<Rect>,
+    pub(crate) viewer_upload_error: solidcraft_viewport_gpu::view::UploadError,
     /// The cards of a tiled window with the body of each (below its header), for their controls.
     pub(crate) cards: Vec<(u64, Rect)>,
     /// A press in a tiled canvas asks for focus once this frame's controls have run.
@@ -718,6 +735,8 @@ pub struct ViewportState {
     pub quiet_motion: Option<QuietMotion>,
     /// Select Other: its list, a press being held, and click cycling.
     pub select_other: crate::select_other::State,
+    #[cfg(not(target_arch = "wasm32"))]
+    part_pick: Option<Box<viewer_pick::Pending>>,
     /// The element the drawing snap is held on (`]` and `[`).
     pub(crate) snap_cycle: crate::snap_cycle::State,
     /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
@@ -1513,11 +1532,8 @@ fn bodies_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::A
 /// The boxes of the shown bodies, in view or not.
 fn shown_body_boxes(app: &SolveApp) -> Vec<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
-    body_bounds(app, &st)
-        .iter()
-        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0)
-        .map(|(_, b)| *b)
-        .collect()
+    let shown = app.session.body_visibility();
+    body_bounds(app, &st).iter().filter(|(name, b)| !b.is_empty() && shown(name) && app.display_opacity(name) > 0.0).map(|(_, b)| *b).collect()
 }
 
 /// The boxes of what the view shows part of: its bodies, or in a design that shows none (sketches only)
@@ -1594,6 +1610,7 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     app.session.uid.hash(&mut h);
     doc.hash(&mut h);
     Colouring::of(app).hash(&mut h);
+    app.viewer_colours.key.hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -1626,6 +1643,7 @@ fn view_keys(
     app.preferences.vertex_markers.hash(&mut h);
     // The cached ground AO receiver and the ellipse share the selected ground plane.
     app.preferences.ground_shadow_follows_model.hash(&mut h);
+    includes_floor(app).hash(&mut h);
     // The level this window draws at, not the process-wide one another window may have set.
     crate::prefs::drawn_quality(app).hash(&mut h);
     // How bodies are drawn: from their plans on the GPU, or built here (until the evaluation
@@ -2197,6 +2215,16 @@ fn at_display_key(key: u64, display: f64) -> u64 {
     h.finish()
 }
 
+/// A look's key for a body a viewer draws in a colour of its own: copies of a part share palette
+/// slots only in the same one.
+fn at_viewer_colour_key(key: u64, colour: Option<[u8; 3]>) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let Some(colour) = colour else { return key };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (key, colour).hash(&mut h);
+    h.finish()
+}
+
 /// What a body's display opacity changes in the scenes and picks ([`SolveApp::display_opacity`]).
 fn display_opacity_key(app: &SolveApp) -> Option<&solidcraft_engine::doc::display_opacity::DisplayOpacity> {
     Some(&*app.session.visibility.opacity).filter(|set| !set.is_empty() && !crate::render_workspace::active(app))
@@ -2258,13 +2286,17 @@ pub(crate) const ISOLATE_SHOWS: [(solidcraft_engine::schema::view_navigation::Is
 /// the setting at Hidden. Such a body stays hidden in the design, but is drawn and can be picked
 /// ([`body_shown`]).
 pub(crate) fn isolate_ghost(app: &SolveApp, name: &str) -> Option<solidcraft_engine::schema::view_navigation::IsolateShow> {
+    isolate_ghost_when(app, name, || !app.session.body_visible(name))
+}
+
+fn isolate_ghost_when(app: &SolveApp, name: &str, hidden: impl FnOnce() -> bool) -> Option<solidcraft_engine::schema::view_navigation::IsolateShow> {
     use solidcraft_engine::schema::view_navigation::IsolateShow;
     let show = app.preferences.isolate_others;
     if show == IsolateShow::Hidden {
         return None;
     }
     let before = app.session.visibility.before_isolate.as_ref()?;
-    (before.shown_bodies.contains(name) && !app.session.body_visible(name) && app.display_opacity(name) > 0.0).then_some(show)
+    (before.shown_bodies.contains(name) && hidden() && app.display_opacity(name) > 0.0).then_some(show)
 }
 
 /// Body `b` is drawn as its edges alone because an Isolate hid it and the view shows that as
@@ -2547,6 +2579,19 @@ fn edge_px(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 4], si
         solidcraft_viewport_gpu::view::EDGE_PX
     } else {
         solidcraft_viewport_gpu::view::EDGE_PX_MOVING
+    }
+}
+
+impl SolveApp {
+    /// Only capture a complete picture of the current set of visible parts.
+    pub fn viewer_picture_ready(&self, ctx: &egui::Context) -> Result<bool, String> {
+        if self.is_loading_parts() {
+            return Ok(false);
+        }
+        if let Some(error) = self.viewport.tessellation_failures.first() {
+            return Err(error.clone());
+        }
+        Ok(!self.viewport.wireframe.busy() && ao_settled(self, ctx))
     }
 }
 
@@ -3169,6 +3214,7 @@ fn cached_appearance(
             appearance.keys.clear();
         }
         let identity = at_display_key(body_appearance_key(doc, b, &appearance.faces, colored), display);
+        let identity = at_viewer_colour_key(identity, app.viewer_colours.of(&b.name));
         if let Some((key, resolved)) = appearance.bodies.get(&b.name)
             && *key == identity
         {
@@ -3204,6 +3250,17 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
             opacity: 1.0,
             display: app.display_opacity(&b.name),
             face_looks: surface_types_looks(&b.body),
+            pbr: None,
+        };
+    }
+    let own = app.viewer_colours.of(&b.name);
+    if let Some([red, green, blue]) = own {
+        return ResolvedAppearance {
+            component: Some(Color32::from_rgb(red, green, blue)),
+            body: None,
+            opacity: doc.model_body_opacity(b),
+            display: app.display_opacity(&b.name),
+            face_looks: Default::default(),
             pbr: None,
         };
     }
@@ -3271,6 +3328,10 @@ fn plan_class(app: &SolveApp, faces: &[crate::gpu::TriClass]) -> Option<crate::g
     (first == crate::gpu::TriClass::Opaque || app.viewport.gpu.is_some_and(|g| g.oit)).then_some(first)
 }
 
+fn see_through(opacity: f64, display: f64) -> bool {
+    opacity * display < 0.999
+}
+
 /// The classes [`build_scene`] gives `b`'s faces: faded outside the active component, else
 /// see-through below full opacity (the body's, or a face's own look).
 fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> Vec<crate::gpu::TriClass> {
@@ -3287,9 +3348,57 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     (0..b.body.face_count())
         .map(|f| {
             let opacity = resolved.face_looks.get(&f).map_or(resolved.opacity, |l| l.opacity);
-            if opacity * resolved.display < 0.999 { crate::gpu::TriClass::Glass } else { crate::gpu::TriClass::Opaque }
+            if see_through(opacity, resolved.display) { crate::gpu::TriClass::Glass } else { crate::gpu::TriClass::Opaque }
         })
         .collect()
+}
+
+/// The viewer's appearance inputs that can change without a change to the placed bodies or visibility.
+pub fn viewer_appearance_key(app: &SolveApp) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.session.active_component.hash(&mut h);
+    app.session.active_occurrence_path.hash(&mut h);
+    Colouring::of(app).hash(&mut h);
+    app.viewer_colours.key.hash(&mut h);
+    h.finish()
+}
+
+/// Which B-rep faces can hide a viewer annotation. Keep a mask only for mixed finishes.
+pub enum OpaqueFaces {
+    All,
+    None,
+    Mixed(Vec<bool>),
+}
+
+impl OpaqueFaces {
+    pub fn of(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> Self {
+        let classes = face_classes(app, b, &active_body_names(app));
+        let opaque = |class: &crate::gpu::TriClass| *class == crate::gpu::TriClass::Opaque;
+        if classes.iter().all(opaque) {
+            Self::All
+        } else if classes.iter().any(opaque) {
+            Self::Mixed(classes.iter().map(opaque).collect())
+        } else {
+            Self::None
+        }
+    }
+
+    /// First opaque crossing, including a cut face even when the exterior is translucent.
+    pub fn depth(&self, b: &solidcraft_engine::doc::ModelBody, o: Vec3, d: Vec3, section: &[SectionPlane]) -> Result<Option<f64>, String> {
+        if matches!(self, Self::All) {
+            return solidcraft_engine::kept_body_depth(b, o, d, section);
+        }
+        if let Some((t, _)) = crate::view_pick::section_entry(section, o, d)
+            && b.is_closed()
+            && b.body.classify_point(o + d * t).map_err(|e| e.to_string())? == solidcraft_kernel::PointClass::Inside
+        {
+            return Ok(Some(t));
+        }
+        let Self::Mixed(opaque) = self else { return Ok(None) };
+        // A transparent entry face can have an opaque exit, or share an edge with an opaque face.
+        let hits = b.body.face_hits_by_ray(o.into(), d.into()).map_err(|e| e.to_string())?;
+        Ok(hits.into_iter().find(|h| opaque[h.face] && crate::view_pick::section_keeps(section, h.point.into())).map(|h| h.distance))
+    }
 }
 
 /// Whether the model scene draws `b` from its plan's GPU-evaluated triangles (and with which
@@ -4479,7 +4588,7 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
         .iter()
         .filter_map(|body| {
             let error = body.reference_error()?;
-            in_body_scene(app, body).then(|| solidcraft_engine::view::tessellation_error(body, &error))
+            in_body_scene(app, body, app.body_drawn(&body.name)).then(|| solidcraft_engine::view::tessellation_error(body, &error))
         })
         .collect();
     let previous = &app.viewport.tessellation_failures;
@@ -4876,7 +4985,9 @@ fn build_scene_published(app: &SolveApp, st: &Arc<solidcraft_engine::doc::ModelS
     if let Ok(mut b) = app.viewport.blocks.lock() {
         *b = made;
     }
-    sc.ground_ao = ground_ao(app, ground_bounds(app, st));
+    if includes_floor(app) {
+        sc.ground_ao = ground_ao(app, ground_bounds(app, st));
+    }
     section_outlines(&mut sc, app, st);
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
@@ -5186,8 +5297,8 @@ fn thin_edges(
     (cache.mask_key, cache.bodies.clone())
 }
 
-fn in_body_scene(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
-    (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some()) && !app.preview.effective_replaced().contains(&b.name)
+fn in_body_scene(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, drawn: bool) -> bool {
+    (drawn || isolate_ghost(app, &b.name).is_some()) && !app.preview.effective_replaced().contains(&b.name)
 }
 
 /// The scene of the shown bodies of `st` that `takes` (by their place in it) and nothing else,
@@ -5220,10 +5331,17 @@ fn body_scene(
     // Every shown body, and the ones this scene takes. The arena and the appearance cache
     // keep every shown body, so a scene of some of them (a drag drawn as a layer) leaves the
     // others' slots and looks as they were.
-    let visible = |b: &&solidcraft_engine::doc::ModelBody| in_body_scene(app, b);
-    let shown_names: Vec<&str> = st.bodies.iter().filter(visible).map(|b| b.name.as_str()).collect();
-    let shown: Vec<&solidcraft_engine::doc::ModelBody> =
-        st.bodies.iter().enumerate().filter(|(i, b)| takes(*i) && visible(b)).map(|(_, b)| b).collect();
+    let drawn = app.bodies_drawn();
+    let mut shown_names = Vec::new();
+    let mut shown = Vec::new();
+    for (i, body) in st.bodies.iter().enumerate() {
+        if in_body_scene(app, body, drawn(&body.name)) {
+            shown_names.push(body.name.as_str());
+            if takes(i) {
+                shown.push(body);
+            }
+        }
+    }
     let mut arena = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
     arena.sync(shown_names.iter().copied());
     // Resolve looks once per body and appearance state: a theme, visibility or LOD rebuild does
@@ -5264,13 +5382,17 @@ fn body_scene(
                         key
                     }
                 };
-                let identity = at_display_key(identity, display);
+                let own = app.viewer_colours.of(&b.name);
+                let identity = at_viewer_colour_key(at_display_key(identity, display), own);
                 let copy = b
                     .placed_definition()
                     // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                     // its face slots: shared, they would name no motion, and a joint drag would leave it.
                     .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                    .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
+                    .map(|definition| {
+                        let look = at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display);
+                        (definition, at_viewer_colour_key(look, own))
+                    });
                 let slots = match copy {
                     Some((definition, look)) => {
                         let key =
@@ -5417,7 +5539,7 @@ fn body_scene(
                     let opacity = look.map_or(opacity, |l| l.opacity);
                     let (rgba, class) = if faded {
                         (at_display(c4(color.gamma_multiply(0.35)), display), crate::gpu::TriClass::Faded)
-                    } else if opacity * display < 0.999 {
+                    } else if see_through(opacity, display) {
                         let mut rgba = c4(color);
                         rgba[3] = glass_alpha(opacity, display);
                         (rgba, crate::gpu::TriClass::Glass)
@@ -5488,7 +5610,7 @@ fn body_scene(
         // are built as before).
         let look = if faded {
             crate::gpu::InstanceLook::Faded
-        } else if opacity * display < 0.999 {
+        } else if see_through(opacity, display) {
             crate::gpu::InstanceLook::Glass
         } else {
             crate::gpu::InstanceLook::Opaque
@@ -6426,6 +6548,7 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
 /// Whether the view includes ground-shadow data. Projected shadows handle their visible side on the GPU.
 fn ground_shadow_shown(app: &SolveApp) -> bool {
     app.ui.ground_shadow
+        && includes_floor(app)
         && app.ui.visual_style != 2
         && (app.cam.pitch > 0.0 || app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected)
 }
@@ -6453,7 +6576,8 @@ fn ground_boxes_of(
     keep: impl Fn(&str) -> bool,
 ) -> Vec<solidcraft_engine::geom::Aabb3> {
     let boxes = body_bounds(app, st);
-    let shown = st.bodies.iter().zip(boxes.iter()).filter(|(x, (_, bb))| !bb.is_empty() && app.body_drawn(&x.name) && keep(&x.name));
+    let drawn = app.bodies_drawn();
+    let shown = st.bodies.iter().zip(boxes.iter()).filter(|(x, (_, bb))| !bb.is_empty() && drawn(&x.name) && keep(&x.name));
     shown.map(|(_, (_, bb))| frame_bounds(app, box_corners(bb).into_iter())).collect()
 }
 
@@ -6471,6 +6595,12 @@ fn box_corners(bb: &solidcraft_engine::geom::Aabb3) -> [Vec3; 8] {
             if i & 4 == 0 { bb.min.z } else { bb.max.z },
         )
     })
+}
+
+/// The sampling radius includes hidden bodies. On the virtual floor under a small isolated
+/// part this can stamp repeated silhouettes into a picture. Keep occlusion on the parts.
+fn includes_floor(app: &SolveApp) -> bool {
+    app.viewer.is_none() || (!app.is_clean() && app.session.visibility.before_isolate.is_none() && app.session.section.is_empty())
 }
 
 /// The ground the model's ambient occlusion darkens (#3413) under the bodies whose box in the
@@ -7944,6 +8074,12 @@ pub(crate) fn pick_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, ctx: &egui:
     crate::tspline_edit::past_own_sheet(app, pos, hits)
 }
 
+/// A click in a viewer's window takes a whole part, so no edge or vertex is looked for: working
+/// out a body's edge ends reads its exact faces, seconds of them in a large casting.
+fn picks_parts_alone(app: &SolveApp) -> bool {
+    app.viewer.is_some() && crate::selection_mode::lights_whole(app)
+}
+
 fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Vec<Hit> {
     // The T-spline net editor picks its own markers and nothing else; while it picks the edges a
     // side attaches to, the model's, as any edge input does (`pick_cached` leaves the sheet out).
@@ -7972,6 +8108,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     (app.session.sketching_view, crate::sketch_view::active_sketch(app)).hash(&mut h);
     app.tool.as_ref().map(|tool| (tool.cmd, &tool.spline_handles)).hash(&mut h);
     app.dialog.is_none().hash(&mut h);
+    picks_parts_alone(app).hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     snapping_mesh_corners(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
@@ -9044,6 +9181,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
     // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
     let edge_bodies = match &tree {
+        _ if !through && picks_parts_alone(app) => BodyIndices::All(0..0),
         Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, 8.01).is_none_or(|r| r.contains(pos))).into_iter()),
         None => BodyIndices::All(0..st.bodies.len()),
     };
@@ -14021,6 +14159,13 @@ impl ViewportState {
     /// large one. The design drawn next replaces those its first frames ask for, but not the others,
     /// and behind the start page no design is drawn: it stayed in memory.
     pub(crate) fn forget_design(&mut self) {
+        self.viewer_notices.clear();
+        self.tessellation_failures.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cancel_part_pick();
+        self.forget_viewer_picture();
+        self.palette = Default::default();
+        self.viewer_upload_error = Default::default();
         ViewScenes::default().swap(self);
         self.lod_patch = None;
         self.pick_bounds = Default::default();
@@ -14076,11 +14221,55 @@ impl ViewportState {
         self.window_scene_slots()
     }
 
-    pub(crate) fn scene_slot(&mut self) -> Option<u64> {
-        let Some(slots) = &mut self.window_scene_slots else { return self.tile };
+    fn next_window_slot() -> u64 {
         // The lower half belongs to tile ids in the main window and slot 0.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
-        Some(*slots.entry(self.tile).or_insert_with(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A closing viewer needs neither the active refinement nor the parked comparison.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_viewer_work(&mut self) {
+        self.cancel_part_pick();
+        self.lod.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).cancel_pending();
+        if let Some(picture) = &mut self.viewer_picture {
+            picture.parked.lod.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).cancel_pending();
+        }
+    }
+
+    /// Areas already painted by viewport notices and readouts in this frame.
+    pub fn viewer_notices(&self) -> &[Rect] {
+        &self.viewer_notices
+    }
+
+    pub(crate) fn viewer_picture_slot(&self) -> Option<u64> {
+        self.viewer_picture.as_ref().map(|picture| picture.slot)
+    }
+
+    pub(crate) fn forget_viewer_picture(&mut self) {
+        self.viewer_picture = None;
+    }
+
+    fn show_isolation(&mut self, isolated: bool) {
+        if self.viewer_picture.as_ref().is_some_and(|p| p.isolated) == isolated {
+            return;
+        }
+        let mut picture = self.viewer_picture.take().unwrap_or_else(|| {
+            Box::new(ViewerPicture { slot: Self::next_window_slot(), isolated: false, parked: ViewScenes::default(), palette: Default::default() })
+        });
+        // Palette indices, highlight ranges and pending uploads belong to the same GPU picture.
+        picture.parked.swap(self);
+        std::mem::swap(&mut self.palette, &mut picture.palette);
+        self.lod_patch = None;
+        picture.isolated = isolated;
+        self.viewer_picture = Some(picture);
+    }
+
+    pub(crate) fn scene_slot(&mut self) -> Option<u64> {
+        if let Some(slots) = &mut self.window_scene_slots {
+            return Some(*slots.entry(self.tile).or_insert_with(Self::next_window_slot));
+        }
+        self.tile.or_else(|| self.viewer_picture.as_ref().filter(|p| p.isolated).map(|p| p.slot))
     }
 }
 
@@ -14100,6 +14289,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(test)]
     crate::dialogs::another_window_sets_quality();
+    if app.viewer.is_some() && app.viewport.tile.is_none() && app.viewport.window_scene_slots.is_none() {
+        let isolated = app.session.visibility.before_isolate.is_some()
+            && app.preferences.isolate_others == solidcraft_engine::schema::view_navigation::IsolateShow::Hidden;
+        app.viewport.show_isolation(isolated);
+    }
     let scene_slot = app.viewport.scene_slot();
     if app.viewport.scene_target != scene_slot {
         app.viewport.invalidate_view_uploads();
@@ -14226,6 +14420,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
+    let pick_part =
+        cfg!(not(target_arch = "wasm32")) && picks_parts_alone(app) && crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Parts;
+    #[cfg(not(target_arch = "wasm32"))]
+    viewer_pick::poll(app, ui.ctx(), &proj, pick_part);
     crate::snap_cycle::update(app, &proj, app.viewport.mouse);
     let skip_picking = crate::pattern_skip::active(app);
     let skip_markers = crate::pattern_skip::project(app, &proj);
@@ -14299,7 +14497,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     let hits = picked
         .map(|p| {
-            if primary_down || swatch_released || resp.clicked() || resp.secondary_clicked() {
+            if !pick_part && (primary_down || swatch_released || resp.clicked() || resp.secondary_clicked()) {
                 pick_cached(app, &proj, p)
             } else {
                 pick_hover(app, &proj, p, ui.ctx())
@@ -14368,8 +14566,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press =
         brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
-    let (held, hold_box) =
-        crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
+    let (held, hold_box) = crate::select_other::track_hold(
+        app,
+        ui.ctx(),
+        &proj,
+        inside && !skip_picking && app.viewer.is_none(),
+        primary_pressed,
+        primary_down,
+        hover,
+        navigating_from_press,
+    );
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
     }
@@ -14530,7 +14736,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             },
             edge_px,
             product: false,
-            upload_error: None,
+            upload_error: app.viewer.as_ref().map(|_| app.viewport.viewer_upload_error.clone()),
             key: published_key(app),
             slot: app.viewport.slot.clone(),
             sketch_key: app.viewport.sketch_key,
@@ -15168,7 +15374,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && !last_release_moved_value
         {
-            if crate::sketch_move_ui::anchor_click(app, &proj, p) {
+            if pick_part {
+                #[cfg(not(target_arch = "wasm32"))]
+                viewer_pick::request(app, ui.ctx(), &proj, p, viewer_pick::Action::Select { add, toggle: allow_toggle, pen: pen_select });
+            } else if crate::sketch_move_ui::anchor_click(app, &proj, p) {
                 // Setting the anchor must never replace the entity selection.
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
@@ -15393,10 +15602,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::dim_view::tap_size::note_selection(app, ui.ctx());
             }
         }
+        // A viewer's second click cycles parts. It must not also edit or select the hovered mesh.
+        let double_clicked = !pick_part && resp.double_clicked();
         // A pen double-tap takes the whole body or sketch under it. Its two taps toggled the
         // item there and back, so the selection before them gains the whole.
         if pen_select
-            && resp.double_clicked()
+            && double_clicked
             && hover_glyph.is_none()
             && !held
             && app.tool.is_none()
@@ -15414,7 +15625,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click a dimension: edit its value in place (a finished sketch's shown dimension
         // too, without editing the sketch).
-        let dim_edit = resp.double_clicked()
+        let dim_edit = double_clicked
             && hover_glyph.is_none()
             && !held
             && !crate::dim_view::editing()
@@ -15429,7 +15640,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 || crate::dim_view::model_double_click(app, p));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it,
         // unless it belongs to a closed group (a double-click on a closed group opens Edit Group Contents).
-        if resp.double_clicked()
+        if double_clicked
             && hover_glyph.is_none()
             && !held
             && !dim_edit
@@ -15441,15 +15652,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::sketch_text::open(app, &entity);
         }
         // Double-click a curve or point of a closed group: Edit Group Contents.
-        let contents = resp.double_clicked()
-            && !pen_select
-            && !held
-            && !dim_edit
-            && app.tool.is_none()
-            && app.dialog.is_none()
-            && double_click_group_member(app);
+        let contents =
+            double_clicked && !pen_select && !held && !dim_edit && app.tool.is_none() && app.dialog.is_none() && double_click_group_member(app);
         // Double-click a sketch curve: select the chain joined to it end to end.
-        if resp.double_clicked()
+        if double_clicked
             && !pen_select
             && !held
             && !dim_edit
@@ -15471,7 +15677,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click a curve while a Mirror/Move/Copy/Scale/pattern Entities input is open:
         // add the whole connected chain to that input (#8390).
-        if resp.double_clicked() && !held && !dim_edit && app.tool.is_none() && app.dialog.is_some() {
+        if double_clicked && !held && !dim_edit && app.tool.is_none() && app.dialog.is_some() {
             let _ = crate::sketch_modify_ui::double_click_entities(app);
         }
         // Double-click a bead, on a face, an edge or a corner of it: open its weld in the Weld panel
@@ -15482,7 +15688,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             _ => None,
         };
         if let Some(weld) = hovered_bead
-            && resp.double_clicked()
+            && double_clicked
             && !pen_select
             && !held
             && !dim_edit
@@ -15494,7 +15700,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::dialogs_weld::edit(app, weld);
         }
         // Double-click an edge: select the edges that continue it smoothly (the loop).
-        if resp.double_clicked()
+        if double_clicked
             && hovered_bead.is_none()
             && !pen_select
             && !held
@@ -15514,7 +15720,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click a face: edit a linked component in place, activate another component, or
         // else open the editor of the feature that made the face (as the Browser's row does).
-        if resp.double_clicked()
+        if double_clicked
             && hovered_bead.is_none()
             && !pen_select
             && !held
@@ -15531,7 +15737,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Double-click a construction plane, axis or point: open its editor, as its row in the
         // History does. The origin planes, axes and points have none. A sketch open in any view keeps it from
         // opening: the editor would finish that sketch.
-        if resp.double_clicked()
+        if double_clicked
             && !pen_select
             && !held
             && !dim_edit
@@ -15557,7 +15763,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
-        if resp.double_clicked()
+        if double_clicked
             && picked.is_some()
             && hover_glyph.is_none()
             && hits.is_empty()
@@ -15585,7 +15791,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.
-        let pen_wheel = crate::pen_wheel::wants(app);
+        let pen_wheel = !pick_part && crate::pen_wheel::wants(app);
         if pen_wheel
             && !finger_hold
             && !crate::sketch_tools::detach_simulated_hit(app, p)
@@ -15601,7 +15807,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::pen_wheel::open(app, p, held_mods, true);
         }
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
-            if crate::tools::placing_radial_switch(app).is_some() {
+            if pick_part {
+                #[cfg(not(target_arch = "wasm32"))]
+                viewer_pick::request(app, ui.ctx(), &proj, p, viewer_pick::Action::Menu);
+            } else if crate::tools::placing_radial_switch(app).is_some() {
                 // Placing a dimension on a circle or arc, or drawing a circle or arc: the view's own
                 // menu, with Switch to Radius / Diameter at its top (`context_menu::viewport_items`);
                 // the tool and the shape stay.
@@ -16213,6 +16422,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.viewport.pen_sketch_stroke.is_none()
         && (hold_box || (app.tool.is_none() || crate::tools::takes_box(app)) && !ink_drag && !held)
         && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
+        && app.viewer.is_none()
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -16334,7 +16544,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if skip_picking {
         crate::pattern_skip::paint(app, &painter, &skip_markers);
-    } else {
+    } else if !(app.viewer.is_some() && app.is_clean() && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { .. })))
+    {
+        // Keep the live section in section_planes(), but leave its handles out of viewer pictures.
         crate::canvas::show(app, ui, &painter, &proj);
     }
     crate::sketch_tools::show(app, ui, &painter, &proj);
@@ -16376,6 +16588,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scale_bar::show(app, ui, &proj, crate::shell::content_rect(app, overlay_rect), &taken)
         };
         toasts.extend(scale_bar);
+        if app.viewer.is_some() {
+            app.viewport.viewer_notices.clone_from(&toasts);
+            app.viewport.viewer_notices.extend(readout);
+        }
     }
     if !card
         && app.preferences.space_mouse_in_view
@@ -16572,6 +16788,10 @@ fn usage_notice_pending(_app: &SolveApp) -> bool {
 
 pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect, readout: Option<Rect>) -> Vec<Rect> {
     app.record_viewport_module(ui.ctx(), "notices");
+    if app.viewer.is_some() && app.is_clean() {
+        // A picture is taken of this view.
+        return Vec::new();
+    }
 
     if app.computing_shown_since().is_none() {
         app.notice_frame.dismissed_computing = None;
@@ -18958,6 +19178,34 @@ pub fn look_at_selection(app: &mut SolveApp) {
 mod tests {
     use cad_geom::det::DetMath;
     #[test]
+    fn viewer_isolation_keeps_a_single_extra_picture_until_the_design_closes() {
+        let mut viewport = super::ViewportState { key: 11, hl_key: 12, ..Default::default() };
+        let root = viewport.slot.clone();
+        viewport.show_isolation(false);
+        assert!(viewport.viewer_picture_slot().is_none());
+        viewport.show_isolation(true);
+        let other = viewport.scene_slot().unwrap();
+        assert_ne!(other, 0);
+        assert_eq!(viewport.key, 0);
+        viewport.key = 23;
+        viewport.hl_key = 24;
+        viewport.scene_target = Some(other);
+        let isolated = viewport.slot.clone();
+        assert!(!std::sync::Arc::ptr_eq(&root, &isolated));
+        viewport.show_isolation(false);
+        assert_eq!((viewport.key, viewport.hl_key, viewport.scene_target), (11, 12, None));
+        assert!(std::sync::Arc::ptr_eq(&viewport.slot, &root));
+        viewport.show_isolation(true);
+        assert_eq!((viewport.key, viewport.hl_key, viewport.scene_target), (23, 24, Some(other)));
+        assert!(std::sync::Arc::ptr_eq(&viewport.slot, &isolated));
+        viewport.forget_design();
+        assert!(viewport.viewer_picture_slot().is_none());
+        assert_eq!((viewport.key, viewport.hl_key, viewport.scene_slot()), (0, 0, None));
+        viewport.show_isolation(true);
+        assert_ne!(viewport.viewer_picture_slot(), Some(other));
+    }
+
+    #[test]
     fn native_picture_slots_keep_ground_and_hidden_views_but_forget_foreign_ownership() {
         let mut viewport = super::ViewportState::default();
         viewport.isolate_window_scenes();
@@ -19023,11 +19271,16 @@ mod tests {
         app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(after);
         publish_model_scene(app, 1);
         assert_eq!(app.viewport.tessellation_failures.len(), 2);
+        assert!(app.viewer_picture_ready(&h.ctx).unwrap_err().starts_with("A — "));
         assert!(matches!(&app.status, Some((text, _, true)) if text.starts_with("A — ")), "{:?}", app.status);
         app.session.visibility.hidden_bodies.push("A".into());
         publish_model_scene(app, 2);
         assert_eq!(app.viewport.tessellation_failures.len(), 1);
+        assert!(app.viewer_picture_ready(&h.ctx).unwrap_err().starts_with("B — "));
         assert!(matches!(&app.status, Some((text, _, true)) if text.starts_with("B — ")), "{:?}", app.status);
+        app.session.visibility.hidden_bodies.push("B".into());
+        publish_model_scene(app, 3);
+        assert!(app.viewer_picture_ready(&h.ctx).is_ok());
     }
 
     #[test]
@@ -22678,6 +22931,340 @@ mod tests {
         assert_eq!(scene_key_base(&app), off);
     }
 
+    struct Host;
+    impl crate::viewer::Viewer for Host {
+        fn name(&self) -> &str {
+            "host"
+        }
+        fn mark(&self, _: &egui::Painter, _: egui::Pos2) {}
+        fn home(&mut self, _: &mut SolveApp, _: &mut egui::Ui) {}
+        fn file_rows(&self, _: &SolveApp) -> Vec<crate::ui_kit::Item> {
+            Vec::new()
+        }
+        fn run_file_row(&mut self, _: &mut SolveApp, _: &egui::Context, _: &str) {}
+        fn ribbon(&mut self, _: &mut SolveApp, _: &mut egui::Ui, _: egui::Rect, _: egui::Rect) {}
+        fn panel_title(&self) -> String {
+            String::new()
+        }
+        fn panel(&mut self, _: &mut SolveApp, _: &mut egui::Ui) {}
+        fn overlay(&mut self, _: &mut SolveApp, _: &mut egui::Ui, _: egui::Rect) {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_viewer_picks(app: &mut SolveApp, ctx: &egui::Context) {
+        while app.viewport.picking_part() {
+            std::thread::yield_now();
+            hover_frame(app, ctx, vec![]);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pick_viewer_at(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, at: Pos2) {
+        viewer_pick::request(app, ctx, proj, at, viewer_pick::Action::Select { add: false, toggle: false, pen: false });
+        while app.viewport.picking_part() {
+            std::thread::yield_now();
+            viewer_pick::poll(app, ctx, proj, true);
+        }
+    }
+
+    /// A right-click on a part in a viewer's window picks the part and asks for the viewer's menu.
+    #[test]
+    fn a_right_click_on_a_part_asks_for_the_viewers_menu() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Screw"})).unwrap();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "Screw"})).unwrap();
+        s.execute("component.activate.parent", &json!({})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.preferences.navigation.choose_preset(crate::prefs::nav_preset(crate::prefs::OPENSCAD_NAV));
+        let ctx = crate::fonts::test_context();
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = (0..48)
+            .map(|k| pos2(100.0 + 100.0 * (k % 8) as f32, 100.0 + 80.0 * (k / 8) as f32))
+            .find(|p| {
+                hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(*p)]);
+                app.viewport.hover.is_some()
+            })
+            .expect("the part is in view");
+        app.session.selection.clear();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        hover_frame(&mut app, &ctx, vec![button(true)]);
+        hover_frame(&mut app, &ctx, vec![button(false)]);
+        #[cfg(not(target_arch = "wasm32"))]
+        finish_viewer_picks(&mut app, &ctx);
+        assert_eq!(app.viewer_menu, Some(at));
+        assert!(matches!(app.session.selection.as_slice(), [Sel::Occurrence { .. }]), "{:?}", app.session.selection);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn viewer_picks_cycle_placed_parts_in_an_exploded_view() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Pair"})).unwrap();
+        for z in [0, 4] {
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 2, "corner": [0, 0, z], "operation": "new"})).unwrap();
+        }
+        let back = s.doc.occurrences[0].id;
+        let front = s.execute("occurrence.copy", &json!({"occurrence": back, "translate": [30, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("component.activate.parent", &json!({})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.preferences.navigation.choose_preset(crate::prefs::nav_preset(crate::prefs::OPENSCAD_NAV));
+        app.dialog = Some(crate::dialogs::Dialog::for_command(&app, "explode.create").unwrap());
+        let mut moved = solidcraft_engine::doc::IDENTITY;
+        moved[3][2] = 12.0;
+        app.session.pending_moves.insert(front, moved);
+        app.cam = app.cam.looking_from(Vec3::Z);
+        app.cam.target = Vec3::new(5.0, 5.0, 8.0);
+        app.cam.distance = 60.0;
+        app.ui.perspective = false;
+        let ctx = crate::fonts::test_context();
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = app.viewport.rect.unwrap().center();
+        let click = |app: &mut SolveApp, pos, button| {
+            hover_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                hover_frame(app, &ctx, vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+            finish_viewer_picks(app, &ctx);
+        };
+        for expected in [front, back, front] {
+            click(&mut app, at, egui::PointerButton::Primary);
+            assert_eq!(app.session.selection, [Sel::Occurrence { path: vec![expected] }]);
+        }
+        let resized = projection(&app, app.viewport.rect.unwrap().shrink(25.0));
+        pick_viewer_at(&mut app, &ctx, &resized, at);
+        assert_eq!(app.session.selection, [Sel::Occurrence { path: vec![front] }], "a resized view starts at the front");
+        let child = egui::ViewportId::from_hash_of("part viewer");
+        let mut input = egui::RawInput { viewport_id: child, screen_rect: Some(resized.rect), ..Default::default() };
+        input.viewports.insert(child, Default::default());
+        ctx.run_ui(input, |ui| {
+            if ui.ctx().current_pass_index() == 0 {
+                pick_viewer_at(&mut app, ui.ctx(), &resized, at);
+            }
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(app.session.selection, [Sel::Occurrence { path: vec![front] }], "another window with the same projection starts at the front");
+        click(&mut app, at, egui::PointerButton::Secondary);
+        assert_eq!(app.viewer_menu, Some(at));
+        assert_eq!(app.session.selection, [Sel::Occurrence { path: vec![front] }]);
+        click(&mut app, pos2(100.0, 100.0), egui::PointerButton::Secondary);
+        assert_eq!(app.viewer_menu, None);
+        app.session.visibility.disabled_occurrences.push(vec![front]);
+        click(&mut app, at, egui::PointerButton::Secondary);
+        assert_eq!(app.session.selection, [Sel::Occurrence { path: vec![back] }]);
+        app.session.visibility.disabled_occurrences.clear();
+        app.session.selection.clear();
+        app.session.section = vec![SectionPlane { id: 1, origin: Vec3::new(0.0, 0.0, 8.0), normal: Vec3::Z }];
+        click(&mut app, at, egui::PointerButton::Secondary);
+        assert_eq!(app.session.selection, [Sel::Occurrence { path: vec![back] }]);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "solidcore"))]
+    #[test]
+    fn viewer_picks_report_a_broken_body_without_losing_the_good_hit_or_clearing_on_error() {
+        use solidcraft_engine::{doc::ModelBody, kernel};
+
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 4, "width": 4, "height": 10, "corner": [0, 0, 0], "body_name": "GoodBox"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.cam = app.cam.looking_from(Vec3::Z);
+        app.cam.target = Vec3::new(5.0, 5.0, 0.0);
+        app.cam.distance = 80.0;
+        app.ui.perspective = false;
+        let ctx = crate::fonts::test_context();
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+
+        // As in view.pick: valid in the record, refused by the kernel when firing the ray.
+        let base = kernel::box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 10.0, 25.0)).unwrap();
+        let mut saved = kernel::api::record::native::decode(&kernel::encode_native_body(&base).unwrap()).unwrap();
+        saved.solid.edges[0].tolerance = 2.0;
+        let broken = kernel::Body::from_record(saved.solid).unwrap();
+        let last = app.session.model.results.last_mut().unwrap();
+        for name in ["BrokenBox", "BrokenCopy"] {
+            Arc::make_mut(&mut last.state).bodies.push(ModelBody::new(name.into(), broken.clone(), last.id));
+        }
+        app.session.selection.clear();
+        for x in [2.0, 8.0] {
+            app.status = None;
+            let at = proj.to_screen(Vec3::new(x, x, 0.0)).unwrap();
+            pick_viewer_at(&mut app, &ctx, &proj, at);
+            assert_eq!(app.session.selection, [Sel::Body { name: "GoodBox".into() }]);
+            let (message, _, error) = app.status.as_ref().unwrap();
+            assert!(*error && message.contains("BrokenBox") && message.contains("BrokenCopy") && message.contains("edge tolerance"), "{message}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn viewer_picks_never_commit_a_mesh_only_hover() {
+        let mut app = single_reference_grid(2);
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.preferences.navigation.choose_preset(crate::prefs::nav_preset(crate::prefs::OPENSCAD_NAV));
+        app.cam = app.cam.looking_from(Vec3::Z);
+        app.cam.target = Vec3::new(0.25, 0.75, 0.0);
+        app.cam.distance = 6.0;
+        app.ui.perspective = false;
+        let ctx = crate::fonts::test_context();
+        hover_frame(&mut app, &ctx, vec![]);
+        let pos = app.viewport.rect.unwrap().center();
+        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        assert!(matches!(&app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Grid"));
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Secondary;
+            hover_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+        }
+        finish_viewer_picks(&mut app, &ctx);
+        assert_eq!(app.viewer_menu, None);
+        assert!(app.session.selection.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn viewer_picks_keep_queued_shift_and_ctrl_clicks_and_drop_cancelled_answers() {
+        use viewer_pick::Action::{Menu, Select};
+
+        let mut s = solidcraft_engine_app::session();
+        for (name, x) in [("A", 0), ("B", 12), ("C", 24)] {
+            let params = json!({"length": 8, "width": 8, "height": 2, "corner": [x, 0, 0], "operation": "new", "body_name": name});
+            s.execute("solid.box", &params).unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.cam = app.cam.looking_from(Vec3::Z);
+        app.cam.target = Vec3::new(16.0, 4.0, 0.0);
+        app.cam.distance = 80.0;
+        app.ui.perspective = false;
+        let ctx = crate::fonts::test_context();
+        hover_frame(&mut app, &ctx, vec![]);
+        let proj = projection(&app, app.viewport.rect.unwrap());
+        let [a, b, c] = [4.0, 16.0, 28.0].map(|x| proj.to_screen(Vec3::new(x, 4.0, 2.0)).unwrap());
+        let plain = Select { add: false, toggle: false, pen: false };
+        let shift = Select { add: true, toggle: false, pen: false };
+        let ctrl = Select { add: true, toggle: true, pen: false };
+        viewer_pick::request(&mut app, &ctx, &proj, a, Menu);
+        viewer_pick::request(&mut app, &ctx, &proj, b, plain);
+        finish_viewer_picks(&mut app, &ctx);
+        assert_eq!(app.viewer_menu, None, "a newer click supersedes the queued menu");
+        assert_eq!(app.session.selection, [Sel::Body { name: "B".into() }]);
+        viewer_pick::request(&mut app, &ctx, &proj, a, Menu);
+        finish_viewer_picks(&mut app, &ctx);
+        assert_eq!(app.viewer_menu, Some(a));
+        let menu = egui::Id::unique("part-menu");
+        crate::ui_kit::Menu::record_open(&ctx, menu, proj.rect, app.viewport.layer.unwrap());
+        assert!(crate::ui_kit::Menu::is_open(&ctx, menu));
+        for (at, action) in [(a, plain), (b, shift), (a, ctrl), (b, shift), (c, shift)] {
+            viewer_pick::request(&mut app, &ctx, &proj, at, action);
+        }
+        assert!(!crate::ui_kit::Menu::is_open(&ctx, menu));
+        assert_eq!(app.viewer_menu, None, "the next click dismisses the old menu immediately");
+        assert!(app.viewport.picking_part());
+        finish_viewer_picks(&mut app, &ctx);
+        let expected = [Sel::Body { name: "B".into() }, Sel::Body { name: "C".into() }];
+        assert_eq!(app.session.selection, expected);
+        viewer_pick::request(&mut app, &ctx, &proj, a, Menu);
+        viewer_pick::request(&mut app, &ctx, &proj, b, plain);
+        let cancelled = app.viewport.part_pick.as_ref().unwrap().progress.clone();
+        app.viewport.cancel_part_pick();
+        assert!(cancelled.is_cancelled());
+        assert!(!app.session.stop_token().is_stopped());
+        assert!(!app.viewport.picking_part());
+        viewer_pick::request(&mut app, &ctx, &proj, c, ctrl);
+        assert!(Arc::ptr_eq(&cancelled, &app.viewport.part_pick.as_ref().unwrap().progress), "the old worker must exit first");
+        finish_viewer_picks(&mut app, &ctx);
+        let expected = [Sel::Body { name: "B".into() }];
+        assert_eq!(app.viewer_menu, None);
+        assert_eq!(app.session.selection, expected);
+        viewer_pick::request(&mut app, &ctx, &proj, a, Menu);
+        let stale = app.viewport.part_pick.as_ref().unwrap().progress.clone();
+        app.session.visibility.hidden_bodies.push("A".into());
+        finish_viewer_picks(&mut app, &ctx);
+        assert!(stale.is_cancelled());
+        assert_eq!(app.viewer_menu, None);
+        assert_eq!(app.session.selection, expected);
+    }
+
+    #[test]
+    fn viewer_pictures_and_isolated_parts_have_no_ambient_floor() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"corner":[0,0,0], "length":4, "width":4, "height":4, "body_name":"Pin"})).unwrap();
+        s.execute("solid.box", &json!({"corner":[200,0,0], "length":4, "width":4, "height":4, "body_name":"Other"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.home.open = false;
+        app.preferences.ambient_occlusion = true;
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        app.ui.ground_shadow = true;
+        app.cam.pitch = 0.5;
+        assert!(ground_shadow_shown(&app));
+        let normal = scene_key_base(&app);
+        assert!(build_scene(&app).ground_ao.is_some());
+        app.show_clean(true);
+        assert!(!ground_shadow_shown(&app));
+        assert_ne!(scene_key_base(&app), normal);
+        assert!(build_scene(&app).ground_ao.is_none());
+        assert!(ao_radius(&app) > 0.0);
+        app.show_clean(false);
+        assert_eq!(scene_key_base(&app), normal);
+        assert!(build_scene(&app).ground_ao.is_some());
+        app.run("browser.visibility", json!({"items":["Pin"],"visible":true,"isolate":true})).unwrap();
+        assert!(app.session.body_visible("Pin") && !app.session.body_visible("Other"));
+        assert!(build_scene(&app).ground_ao.is_none());
+        assert!(!ground_shadow_shown(&app));
+        app.viewer = None;
+        assert!(build_scene(&app).ground_ao.is_some());
+    }
+
+    /// A viewer's colour is one placement's: the other copies of the part keep the look the
+    /// design gives them, a face's own among them, and the design is not touched.
+    #[test]
+    fn a_viewer_colours_one_placement_of_a_part() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Screw"})).unwrap();
+        s.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 0], "body_name": "Screw"})).unwrap();
+        s.execute("appearance.assign", &json!({"body": "Screw", "faces": [[2, 2, 4]], "color": "#c3c8cd"})).unwrap();
+        let first = s.doc.occurrences[0].id;
+        let second = s.execute("occurrence.copy", &json!({"occurrence": first, "translate": [10, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let red = std::collections::BTreeMap::from([(vec![second], [200, 30, 20])]);
+        let plain = scene_key_base(&app);
+        app.set_viewer_colours(red.clone());
+        assert_eq!(scene_key_base(&app), plain, "only in a viewer's window");
+        app.set_viewer(std::rc::Rc::new(std::cell::RefCell::new(Host)));
+        // The colour each placement's faces are drawn in, from the scene as it is built.
+        let drawn = |app: &SolveApp| {
+            let scene = build_scene(app);
+            let world = crate::open_meshing::shown_world(app);
+            assert_eq!(world.bodies.len(), 2);
+            let arena = app.viewport.palette.lock().unwrap();
+            let faces = |b: &solidcraft_engine::doc::ModelBody| -> Vec<[u8; 3]> {
+                let slots = arena.slots(&b.name).unwrap();
+                (0..b.body.face_count()).map(|f| scene.palette.get(slots.face(f)).map(|c| [c[0], c[1], c[2]]).unwrap()).collect()
+            };
+            world.bodies.iter().map(faces).collect::<Vec<_>>()
+        };
+        let (own, doc, key) = (drawn(&app), app.session.doc.clone(), scene_key_base(&app));
+        // (copies of a part are drawn a step or two apart)
+        let near = |a: &[u8; 3], b: &[u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+        assert!(own.iter().all(|faces| faces.iter().any(|c| near(c, &[0xc3, 0xc8, 0xcd]))), "{own:?}");
+        app.set_viewer_colours(red);
+        assert_ne!(scene_key_base(&app), key, "the scene is built again");
+        let now = drawn(&app);
+        let paths = solidcraft_engine::doc::world_body_paths(&doc, &app.session.model.state());
+        assert_eq!(paths.len(), now.len());
+        for ((path, actual), original) in paths.iter().zip(&now).zip(&own) {
+            if path == &[second] {
+                assert!(actual.iter().all(|c| near(c, &[200, 30, 20])), "{now:?}");
+            } else {
+                assert_eq!(path, &[first]);
+                assert_eq!(actual, original);
+            }
+        }
+        app.set_viewer_colours(Default::default());
+        assert_eq!((scene_key_base(&app), drawn(&app)), (key, own));
+        assert!(std::sync::Arc::ptr_eq(&doc, &app.session.doc));
+    }
+
     /// A hovered face of a see-through body is lit in the colour the model draws it in: when
     /// colouring by component, the component's colour, not the face's own look.
     #[test]
@@ -24665,6 +25252,7 @@ mod tests {
             if !app.viewport.wireframe.busy() {
                 break;
             }
+            assert_eq!(app.viewer_picture_ready(&egui::Context::default()), Ok(false));
         }
         assert!(!app.viewport.wireframe.busy(), "the bounded fixture completes its silhouette work");
         refresh_sketch_scene(&mut app, &wire_projection);

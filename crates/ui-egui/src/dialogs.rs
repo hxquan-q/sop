@@ -7788,6 +7788,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
     }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
+        let error = if app.viewer.is_some() { crate::viewer::plain(&error) } else { error };
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
         if matches!(d.kind, Kind::SketchModify(_)) && awaiting_selection(&error) {
@@ -7951,7 +7952,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                     let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
                     fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
-                fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                if app.viewer.is_none() {
+                    fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                }
             }
             let rect = render_region(ui, fields);
             if let Some(list) = &listed {
@@ -11974,6 +11977,10 @@ fn section_support(s: &Session, item: &Sel) -> Option<cad_values::Plane> {
 /// Orbit rings on the section's plane: about its x (X Angle) and about its y as X Angle turned
 /// it (Y Angle), where the plane cuts nearest the view's centre (its ghost's centre).
 pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
+    // A viewer cuts along the axes.
+    if app.viewer.is_some() {
+        return None;
+    }
     let base = section::base(&app.session, d, false).ok()?;
     // While a ring is dragged the rings keep the turn they had when the drag began: a ring drawn
     // on a frame that turns with its own angle follows the pointer only half way.

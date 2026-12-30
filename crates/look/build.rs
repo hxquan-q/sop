@@ -107,6 +107,9 @@ fn icon_data() -> Result<(), String> {
             svgs.push(format!("({id:?}, {fam:?}, include_str!({:?}))", abs.display().to_string()));
         }
     }
+    if !cfg!(feature = "icon-art") {
+        svgs.clear();
+    }
     let _ = writeln!(out, "pub const MASTERS: &[(&str, &str, &str)] = &[{}];", svgs.join(", "));
     let aliases = table("aliases.toml")?;
     let mut al = Vec::new();

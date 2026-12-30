@@ -1767,7 +1767,7 @@ pub struct Frame {
     pub product_lights: Option<Vec<[f32; 16]>>,
     /// Product preview uses its own batches, retaining the Design viewport's uploads.
     pub product: bool,
-    /// Product preview only: receives a GPU error raised by its geometry upload.
+    /// Receives a failed geometry upload so a capture cannot save the previous picture.
     pub upload_error: Option<UploadError>,
     pub key: u64,
     pub slot: SceneSlot,
@@ -5887,6 +5887,9 @@ impl Renderer {
     /// Shared product uploads and pipelines remain available to the surviving views.
     pub fn retain_views(&mut self, slots: &[u64]) {
         let live: std::collections::HashSet<u64> = slots.iter().copied().collect();
+        if !live.contains(&self.hiz_slot) {
+            self.hiz = None;
+        }
         if !live.contains(&self.pic_slot) {
             self.activate(0);
             if !live.contains(&0) {
@@ -6061,6 +6064,15 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        if let Some(sink) = &cb.upload_error {
+            let unavailable = own.is_none() && (res.pic.isolated || res.window_differs()) && cb.size_px.iter().all(|&side| side >= 1.0);
+            if unavailable && res.refused_upload.is_none() {
+                res.refused_upload = Some("GPU 显存不足，无法绘制当前视图".to_owned());
+            }
+            if let Some(reason) = &res.refused_upload {
+                *sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.clone());
+            }
+        }
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.

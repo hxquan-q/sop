@@ -283,6 +283,9 @@ pub struct State {
     /// A spline insertion consumed this pen or finger press until it lifts.
     held_spline_point: bool,
     cycle: Option<Cycle>,
+    /// The projection, window and tile of the viewer's latest part click.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) part_view_key: u64,
     /// The row being given to a picking tool: the only thing under its click.
     pub(crate) forced: Option<Hit>,
 }
@@ -1399,6 +1402,10 @@ pub fn hover_override(app: &mut SolveApp) {
 fn cycle_key(app: &SolveApp) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.session.revision.hash(&mut h);
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.viewer.is_some() {
+        app.viewport.select_other.part_view_key.hash(&mut h);
+    }
     for v in [app.cam.yaw, app.cam.pitch, app.cam.roll, app.cam.distance, app.cam.target.x, app.cam.target.y, app.cam.target.z] {
         v.to_bits().hash(&mut h);
     }
@@ -1418,23 +1425,60 @@ pub fn note_click(app: &mut SolveApp, at: Pos2, sel: Option<Sel>) {
     remember(app, at, sel);
 }
 
-/// A plain click at `at`: when it repeats the last one (same spot, nothing changed since), select
-/// the next thing under the cursor and return true.
-pub fn cycle_click(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
-    let Some(c) = app.viewport.select_other.cycle.clone() else { return false };
-    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
-        return false;
-    }
-    let rows = rows_capped(app, proj, at, false).0;
+pub(crate) fn repeats_click(app: &SolveApp, at: Pos2) -> bool {
+    app.viewport
+        .select_other
+        .cycle
+        .as_ref()
+        .is_some_and(|c| c.at.distance(at) <= CYCLE_SLOP && c.key == cycle_key(app) && c.selection == app.session.selection)
+}
+
+fn cycle<T>(app: &mut SolveApp, rows: &[T], selection: fn(&T) -> &Sel, pick: fn(&mut SolveApp, &T) -> String) -> bool {
+    let Some(c) = &app.viewport.select_other.cycle else { return false };
     if rows.len() < 2 {
         return false;
     }
-    let next = rows.iter().position(|r| crate::selection::same_item(&r.sel, &c.chosen)).map_or(0, |k| (k + 1) % rows.len());
-    let Some(row) = rows.get(next).cloned() else { return false };
-    apply(app, &row, false, false);
-    app.set_status(format!("{} ({} of {})", row.label, next + 1, rows.len()), false);
-    remember(app, c.at, Some(row.sel));
+    let at = c.at;
+    let next = rows.iter().position(|r| crate::selection::same_item(selection(r), &c.chosen)).map_or(0, |k| (k + 1) % rows.len());
+    let Some(row) = rows.get(next) else { return false };
+    let label = pick(app, row);
+    let place =
+        if app.viewer.is_some() { format!("{label} {}/{}", next + 1, rows.len()) } else { format!("{label} ({} of {})", next + 1, rows.len()) };
+    app.set_status(place, false);
+    remember(app, at, Some(selection(row).clone()));
     true
+}
+
+/// A plain click at `at`: when it repeats the last one (same spot, nothing changed since), select
+/// the next thing under the cursor and return true.
+pub fn cycle_click(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    if !repeats_click(app, at) {
+        return false;
+    }
+    let rows = rows_capped(app, proj, at, false).0;
+    cycle(
+        app,
+        &rows,
+        |row| &row.sel,
+        |app, row| {
+            apply(app, row, false, false);
+            row.label.clone()
+        },
+    )
+}
+
+/// The viewer's ray already put distinct placements in front-to-back order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cycle_parts(app: &mut SolveApp, parts: &[Sel]) -> bool {
+    cycle(
+        app,
+        parts,
+        |part| part,
+        |app, part| {
+            crate::viewport::select(app, Some(part.clone()), false, false);
+            label(app, part)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

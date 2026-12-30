@@ -584,6 +584,7 @@ mod view_window_scale;
 pub mod view_windows;
 #[cfg(test)]
 mod view_windows_tests;
+pub mod viewer;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;
@@ -1066,6 +1067,11 @@ pub struct SolveApp {
     pub(crate) browser_ahead: Option<std::rc::Rc<dyn deferred::BrowserAheadHost>>,
     /// Compact browser embed: retain model panels and joint controls without application chrome.
     pub embedded: bool,
+    /// A viewer hosts the window ([`viewer`]): one assembly to look at, no modelling tools.
+    pub viewer: Option<viewer::Handle>,
+    pub(crate) viewer_colours: viewer::Colours,
+    /// Where a part was right-clicked, until the viewer opens its menu there.
+    pub viewer_menu: Option<egui::Pos2>,
     /// Editing embed (#8517): the host page owns the files and the window's chrome. No
     /// application bar, no start page, no New/Open/Save/Close or Preferences shortcuts; the
     /// ribbon, browser, timeline and properties stay, and the host reads and replaces the
@@ -1704,7 +1710,14 @@ impl SolveApp {
         safe_graphics::steady_cursor(self, ctx);
     }
 
-    pub fn new(mut session: Session, services: Services) -> Self {
+    pub fn new(session: Session, services: Services) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        solidcraft_engine::slicer_files::clean_old();
+        Self::from_session(session, services)
+    }
+
+    /// A viewer does not own the desktop application's slicer files.
+    pub fn from_session(mut session: Session, services: Services) -> Self {
         // The command families that live in crates of their own, before the first command lookup (every program and
         // test that opens a window comes through here; a second call does nothing).
         solidcraft_engine_app::install();
@@ -1730,8 +1743,6 @@ impl SolveApp {
         }
         let mut render_workspace = render_workspace::State::default();
         render_workspace.image_host = image_host;
-        #[cfg(not(target_arch = "wasm32"))]
-        solidcraft_engine::slicer_files::clean_old();
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
@@ -2005,6 +2016,9 @@ impl SolveApp {
             fit_waits: 0,
             flat_view: Default::default(),
             embedded: false,
+            viewer: None,
+            viewer_colours: viewer::Colours::default(),
+            viewer_menu: None,
             embed_editor: false,
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),
@@ -5607,6 +5621,11 @@ impl SolveApp {
         self.body_visible(name) && self.display_opacity(name) > 0.0
     }
 
+    fn bodies_drawn(&self) -> impl Fn(&str) -> bool + '_ {
+        let shown = self.session.body_visibility();
+        move |name| (shown(name) || self.edits_source(name)) && self.display_opacity(name) > 0.0
+    }
+
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
         // A colour previewed on the picked objects shows as it is, not under the selection's blue.
@@ -5627,7 +5646,10 @@ impl SolveApp {
                 }
             }
         }
-        if let Some(d) = &self.dialog {
+        // The viewer keeps direct selections in F11 but does not tint a measurement's faces.
+        if let Some(d) = &self.dialog
+            && (self.viewer.is_none() || !self.is_clean())
+        {
             v.extend(d.highlighted(&self.session));
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
@@ -5676,6 +5698,9 @@ impl SolveApp {
     /// axes are shown the same way (#28555); the planes stay as they are. Measure (#31093),
     /// Joint (#32218), and Joint Origin (#35040) never bring a hidden Origin back.
     pub fn origin_visible(&self) -> bool {
+        if self.viewer.is_some() && self.is_clean() {
+            return false;
+        }
         self.origin_shown() || ((self.picking_plane() || self.picking_axis()) && !self.keeps_hidden_origin())
     }
 
@@ -5768,7 +5793,9 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+        let text = i18n::tr_diagnostic(&s.into());
+        // Only an error is the engine's own words; other messages may name a file.
+        self.set_localized_status(if error && self.viewer.is_some() { viewer::plain(&text) } else { text }, error);
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose
@@ -6384,7 +6411,7 @@ impl SolveApp {
         let shared = self.preferences.navigation.navigator_fit;
         self.pending_fit = Some((self.cam, bounds, false, shared));
         self.fit_waits = 0;
-        self.cam = if shared { self.navigator_fitted(self.cam) } else { self.fitted(self.cam) };
+        self.cam = self.fit_known_bounds(self.cam, &bounds, shared);
     }
 
     /// Frame `bounds` at once, keeping the view direction (programmatic use).
@@ -6398,13 +6425,18 @@ impl SolveApp {
     }
 
     /// `cam` moved to frame the whole model.
-    pub fn fitted(&self, mut cam: Camera) -> Camera {
-        let b = viewport::view_bounds(self);
+    pub fn fitted(&self, cam: Camera) -> Camera {
+        self.fit_known_bounds(cam, &viewport::view_bounds(self), false)
+    }
+
+    fn fit_known_bounds(&self, mut cam: Camera, b: &solidcraft_engine::geom::Aabb3, shared: bool) -> Camera {
         if b.is_empty() {
             cam.target = cad_values::Vec3::ZERO;
             cam.distance = 150.0;
+        } else if shared {
+            cam = self.navigator_fitted_bounds(cam, b).unwrap_or_else(|| self.fitted_bounds(cam, b));
         } else {
-            cam = self.fitted_bounds(cam, &b);
+            cam = self.fitted_bounds(cam, b);
         }
         cam
     }
@@ -6440,8 +6472,7 @@ impl SolveApp {
     /// corner, arrow or axis clicked after it keep one zoom and one centre; only the direction
     /// changes.
     fn navigator_fitted(&self, cam: Camera) -> Camera {
-        let bounds = viewport::view_bounds(self);
-        self.navigator_fitted_bounds(cam, &bounds).unwrap_or_else(|| self.fitted(cam))
+        self.fit_known_bounds(cam, &viewport::view_bounds(self), true)
     }
 
     /// [`Self::navigator_fitted`] for `bounds`, or `None` when the layout can't frame it yet.
@@ -6596,8 +6627,9 @@ impl SolveApp {
             return;
         }
         self.pending_fit = None;
-        let request = Some((self.cam, viewport::view_bounds(self), true, false));
-        let to = self.fitted(self.cam);
+        let bounds = viewport::view_bounds(self);
+        let request = Some((self.cam, bounds, true, false));
+        let to = self.fit_known_bounds(self.cam, &bounds, false);
         self.animate_to(to);
         self.pending_fit = request;
     }
@@ -6682,8 +6714,9 @@ impl SolveApp {
             // With the navigators' Fit on, Home shares their zoom, so a face clicked after it
             // keeps the zoom (#10091).
             let shared = self.preferences.navigation.navigator_fit;
-            self.pending_fit = Some((to, viewport::view_bounds(self), true, shared));
-            to = if shared { self.navigator_fitted(to) } else { self.fitted(to) };
+            let bounds = viewport::view_bounds(self);
+            self.pending_fit = Some((to, bounds, true, shared));
+            to = self.fit_known_bounds(to, &bounds, shared);
         } else {
             // With something selected, Fit frames the selection.
             match viewport::selection_bounds(self) {
@@ -6956,7 +6989,9 @@ impl SolveApp {
             }
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
-            if !self.embedded {
+            if self.viewer.is_some() {
+                self.viewer_shortcuts(ctx);
+            } else if !self.embedded {
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {
@@ -7476,7 +7511,9 @@ impl SolveApp {
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
-        open_meshing::show(self, ui.ctx());
+        if self.viewer.is_none() || !self.is_clean() {
+            open_meshing::show(self, ui.ctx());
+        }
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());
         network_prompt::show(self, ui.ctx());
@@ -7598,6 +7635,7 @@ impl SolveApp {
                 let mut controls = view_tiles::controls_ui(ui, app.session.uid, app.docs.views.active().id, rect);
                 render_workspace::host_result_overlays(app, &mut controls);
                 viewport::show_host_controls(app, &mut controls, rect);
+                app.viewer_overlay(&mut controls, rect);
             });
         }
         crate::sketch_view::show_notice(self, ui);

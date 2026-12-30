@@ -1416,6 +1416,10 @@ enum FileAction {
 
 /// File view replaces the workspace while keeping the open design and its history intact.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if app.viewer.is_some() {
+        app.with_viewer(|viewer, app| viewer.home(app, ui));
+        return;
+    }
     // Coming back to the window: the file may have been put back meanwhile.
     if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
         app.home.recheck_missing();

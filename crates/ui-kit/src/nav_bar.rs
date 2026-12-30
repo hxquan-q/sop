@@ -66,6 +66,8 @@ pub struct Bar<'a> {
     /// The More button (`Rect::NOTHING`: nothing folded).
     pub more: Rect,
     pub labels: BarLabels,
+    /// A right-click offers to change the bar.
+    pub customisable: bool,
 }
 
 /// A menu a slot opens.
@@ -228,7 +230,9 @@ pub fn show_requested(
             if let Some(alias) = slot.alias {
                 solidcraft_ui_registry::publish_handle(alias, response.rect.center());
             }
-            context_menu(&response, (slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels, &mut action);
+            if bar.customisable {
+                context_menu(&response, (slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels, &mut action);
+            }
             if response.clicked() && slot.kind != NavigationKind::Separator {
                 if slot.kind == NavigationKind::Menu {
                     open = if open == slot.id {
@@ -261,7 +265,9 @@ pub fn show_requested(
             );
             crate::navigation_tooltip(&response, bar.rect, bar.edge, &bar.labels.more, None);
             solidcraft_ui_registry::publish_target("nav:more", response.rect);
-            context_menu(&response, None, None, &bar.labels, &mut action);
+            if bar.customisable {
+                context_menu(&response, None, None, &bar.labels, &mut action);
+            }
             if response.clicked() {
                 open = if open == "more" { String::new() } else { "more".to_owned() };
             }
@@ -275,7 +281,7 @@ pub fn show_requested(
     });
     if child_context {
         crate::Menu::dismiss(ui.ctx(), background.id.with("shared_menu"));
-    } else {
+    } else if bar.customisable {
         context_menu(&background, None, None, &bar.labels, &mut action);
     }
     if !open.is_empty() && anchor.is_positive() {
@@ -299,7 +305,9 @@ pub fn show_requested(
                         item.children = menu_items(slot.id, &contents.entries, !contents.close_on_pick);
                         item.enabled = !item.children.is_empty();
                     }
-                    item.context = context_items((slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels);
+                    if bar.customisable {
+                        item.context = context_items((slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels);
+                    }
                     item
                 })
                 .collect::<Vec<_>>()

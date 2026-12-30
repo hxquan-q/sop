@@ -520,6 +520,15 @@ fn measure_beside(
     None
 }
 
+/// The Properties window: beside the view compass in a viewer, clear of the parts.
+fn window<'a>(app: &SolveApp, heading: &'a str) -> ui_kit::Window<'a> {
+    let window = ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", heading);
+    match &app.viewport.layout {
+        Some(layout) if app.viewer.is_some() => window.placed(egui::Align2::RIGHT_TOP, layout.axis_view.right_bottom()),
+        _ => window,
+    }
+}
+
 /// While a measurement runs beside the window: a card saying so (Close drops it), and the
 /// Properties card in its place once the reply is in.
 fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
@@ -540,16 +549,15 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
         Some((done, total)) => tr!("ui.properties.measuring_bodies", done = &done.to_string(), total = &total.to_string()),
         None => tr!(app, "ui.properties.measuring").to_string(),
     };
-    let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui_kit::text(ui, &text, ui_kit::Text::Note("measuring"));
-            });
-            if let Some((done, total)) = bodies.filter(|(_, total)| *total > 0) {
-                ui_kit::progress(ui, "properties_measuring", done as f32 / total as f32);
-            }
+    let (closed, action) = window(app, &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui_kit::text(ui, &text, ui_kit::Text::Note("measuring"));
         });
+        if let Some((done, total)) = bodies.filter(|(_, total)| *total > 0) {
+            ui_kit::progress(ui, "properties_measuring", done as f32 / total as f32);
+        }
+    });
     if closed || action == ui_kit::Action::Cancel {
         // Closed while measuring: it stays closed at the next selection (#24463).
         app.menu.props_follows = None;
@@ -689,6 +697,9 @@ fn axis_label(n: usize) -> String {
 /// out of it (#8095) in the principal axis colours, never the X, Y and Z ones, and named at its
 /// tip as the window's row names it, "Principal axis 1" (#24488).
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    if app.viewer.is_some() {
+        return;
+    }
     let Some((centre, axes, reach)) = app.menu.props.as_ref().and_then(|(_, v)| centre_and_axes(v)) else { return };
     let Some(at) = proj.to_screen(centre) else { return };
     let tk = solidcraft_theme::Tokens::view();
@@ -792,7 +803,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let total = &v["total"];
     let bodies = v["bodies"].as_array().cloned().unwrap_or_default();
     let skipped = total["open_bodies_skipped"].as_u64().unwrap_or(0);
-    if let [b] = bodies.as_slice()
+    // A viewed STEP rarely says what its parts are made of: figures from an assumed density mislead.
+    let weighed = app.viewer.is_none();
+    if weighed
+        && let [b] = bodies.as_slice()
         && b["closed"] == true
     {
         rows.push(("Material", b["material"].as_str().unwrap_or_default().to_string()));
@@ -801,7 +815,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     if !bodies.is_empty() && skipped == bodies.len() as u64 {
         rows.push(("", solidcraft_ui_text::tr_label("Open surface — no volume").to_string()));
     } else {
-        rows.push(("Mass", crate::prefs::show_mass(app, number(total, "mass_g"))));
+        if weighed {
+            rows.push(("Mass", crate::prefs::show_mass(app, number(total, "mass_g"))));
+        }
         if let Some(mass) = v["physical_override"]["mass"].as_f64() {
             // The override is in kilograms; it shows as the Mass row does.
             rows.push(("Mass override", crate::prefs::show_mass(app, mass * 1000.0)));
@@ -815,7 +831,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let geometry = if total.get("center_of_mass").is_some() { Some(total) } else { bodies.first().filter(|_| bodies.len() == 1) };
     if let Some(b) = geometry {
         let unit = crate::prefs::unit_scale(&app.session.doc.units).1;
-        if let Some(c) = b["center_of_mass"].as_array() {
+        if let Some(c) = b["center_of_mass"].as_array().filter(|_| weighed) {
             let c: Vec<String> = c.iter().map(|x| crate::prefs::show_mm_bare(app, x.as_f64().unwrap_or(f64::NAN))).collect();
             rows.push(("Center of mass", format!("({}) {unit}", c.join(", "))));
         }
@@ -826,22 +842,25 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             rows.push(("Bounding box", format!("{} {unit}", d.join(" × "))));
         }
     }
-    rows.push(("Faces / edges / vertices", format!("{} / {} / {}", total["faces"], total["edges"], total["vertices"])));
-    // Several placements measured together (#32005): a row for each, its mass and volume, and
-    // no Position and Rotation, which are one placement's.
+    if weighed {
+        rows.push(("Faces / edges / vertices", format!("{} / {} / {}", total["faces"], total["edges"], total["vertices"])));
+    }
+    // Several placements measured together (#32005): one row per placement, without Position and Rotation.
     let together: Vec<(String, String)> = v["placements"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|row| {
             let name = row["name"].as_str().map(str::to_string).unwrap_or_else(|| row["occurrence"].to_string());
-            (name, format!("{} · {}", crate::prefs::show_mass(app, number(row, "mass_g")), crate::prefs::show_mm(app, number(row, "volume_mm3"), 3)))
+            let volume = crate::prefs::show_mm(app, number(row, "volume_mm3"), 3);
+            let value = if weighed { format!("{} · {volume}", crate::prefs::show_mass(app, number(row, "mass_g"))) } else { volume };
+            (name, value)
         })
         .collect();
     let together_title = tr!(app, "properties.placements").to_string();
-    let placement = v.get("placement").filter(|_| together.is_empty()).cloned();
+    let placement = v.get("placement").filter(|_| weighed && together.is_empty()).cloned();
     let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
-    let first = point(&total["first_moment_g_mm"]).filter(|_| number(total, "mass_g") > 0.0).map(|m| {
+    let first = point(&total["first_moment_g_mm"]).filter(|_| weighed && number(total, "mass_g") > 0.0).map(|m| {
         let m: Vec<String> = [m.x, m.y, m.z].iter().map(|x| number_text(app, x * k)).collect();
         format!("({}) g·{unit}", m.join(", "))
     });
@@ -854,17 +873,22 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         let named: Vec<String> = unmeasured.iter().map(Unmeasured::text).collect();
         tr!("ui.properties.unmeasured", bodies = &named.join(", "))
     });
-    let warnings = other_warnings(&reply_warnings, &unmeasured);
+    let mut warnings = other_warnings(&reply_warnings, &unmeasured);
+    let unmeasured_text = if weighed { unmeasured_text } else { unmeasured_text.map(|text| crate::viewer::plain(&text)) };
+    if !weighed {
+        warnings.iter_mut().for_each(|warning| *warning = crate::viewer::plain(warning));
+    }
     // The closed bodies whose mesh does not close, which leave the tensor unknown.
     let omitted: Vec<String> = counted(total["inertia_omitted_bodies"].as_array().into_iter().flatten().filter_map(Value::as_str))
         .into_iter()
         .map(|(name, count)| with_count(name, count))
         .collect();
     let omitted_text = (!omitted.is_empty()).then(|| tr!("ui.properties.inertia_omitted", bodies = &omitted.join(", ")));
-    let inertia = inertia_rows(app, total);
+    let inertia = if weighed { inertia_rows(app, total) } else { Vec::new() };
     let note = tr!("ui.properties.inertia_note", unit = unit);
     // A component's closed bodies have mass, but a mesh that would not close gave no tensor.
-    let unavailable = inertia.is_empty()
+    let unavailable = weighed
+        && inertia.is_empty()
         && total["inertia_g_mm2"].is_null()
         && ((number(total, "mass_g") > 0.0 && total.get("first_moment_g_mm").is_some()) || omitted_text.is_some());
     let (first_label, section, unavailable_text) = (
@@ -877,70 +901,69 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
     let heading = window_title(&title, &v);
-    let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
-            // Each value copies itself as shown, unit and all, when clicked (#12218).
-            for (label, value) in &rows {
-                let label = solidcraft_ui_text::tr_label(label);
-                let name = format!("{label}: {value}");
-                ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
-            }
-            if let Some(text) = &unmeasured_text {
-                ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
-            }
-            for (n, warning) in warnings.iter().enumerate() {
-                ui_kit::text(ui, warning, ui_kit::Text::Note(&format!("properties_warning_{n}")));
-            }
-            if let Some(placement) = &placement {
-                copied |= show_placement(app, ui, placement, &copy_hint);
-            }
-            if let Some(first) = &first {
-                let name = format!("{first_label}: {first}");
-                ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
-            }
-            if !together.is_empty() {
-                ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
-                    for (name, value) in &together {
-                        let cell = format!("{name}: {value}");
-                        ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+    let (closed, action) = window(app, &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+        // Each value copies itself as shown, unit and all, when clicked (#12218).
+        for (label, value) in &rows {
+            let label = solidcraft_ui_text::tr_label(label);
+            let name = format!("{label}: {value}");
+            ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
+        }
+        if let Some(text) = &unmeasured_text {
+            ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
+        }
+        for (n, warning) in warnings.iter().enumerate() {
+            ui_kit::text(ui, warning, ui_kit::Text::Note(&format!("properties_warning_{n}")));
+        }
+        if let Some(placement) = &placement {
+            copied |= show_placement(app, ui, placement, &copy_hint);
+        }
+        if let Some(first) = &first {
+            let name = format!("{first_label}: {first}");
+            ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
+        }
+        if !together.is_empty() {
+            ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
+                for (name, value) in &together {
+                    let cell = format!("{name}: {value}");
+                    ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+                }
+            });
+        }
+        if !inertia.is_empty() || unavailable {
+            ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
+                if unavailable {
+                    ui_kit::text(ui, &unavailable_text, ui_kit::Text::Note("inertia_unavailable"));
+                    if let Some(text) = &omitted_text {
+                        ui_kit::text(ui, text, ui_kit::Text::Note("inertia_omitted_bodies"));
                     }
-                });
-            }
-            if !inertia.is_empty() || unavailable {
-                ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
-                    if unavailable {
-                        ui_kit::text(ui, &unavailable_text, ui_kit::Text::Note("inertia_unavailable"));
-                        if let Some(text) = &omitted_text {
-                            ui_kit::text(ui, text, ui_kit::Text::Note("inertia_omitted_bodies"));
-                        }
-                        return;
-                    }
-                    ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
-                    for (n, (label, cells)) in inertia.iter().enumerate() {
-                        ui_kit::row(ui, label, |ui| {
-                            ui.columns(cells.len(), |columns| {
-                                for (i, (column, cell)) in columns.iter_mut().zip(cells).enumerate() {
-                                    let name = cell_name(label, cells.len(), i, cell);
-                                    copied |= ui_kit::copy_cell(column, cell, &name, true, &copy_hint);
-                                }
-                            })
+                    return;
+                }
+                ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
+                for (n, (label, cells)) in inertia.iter().enumerate() {
+                    ui_kit::row(ui, label, |ui| {
+                        ui.columns(cells.len(), |columns| {
+                            for (i, (column, cell)) in columns.iter_mut().zip(cells).enumerate() {
+                                let name = cell_name(label, cells.len(), i, cell);
+                                copied |= ui_kit::copy_cell(column, cell, &name, true, &copy_hint);
+                            }
+                        })
+                    });
+                    // Under the tensor's last row: copy it whole.
+                    if n == 2
+                        && let Some(text) = &copy
+                    {
+                        ui_kit::row(ui, "", |ui| {
+                            let button = ui_kit::button(ui, &copy_label, ui_kit::Button::Small);
+                            crate::scenario::publish_handle("properties:copy_inertia", button.rect.center());
+                            if button.clicked() {
+                                ui.ctx().copy_text(text.clone());
+                            }
                         });
-                        // Under the tensor's last row: copy it whole.
-                        if n == 2
-                            && let Some(text) = &copy
-                        {
-                            ui_kit::row(ui, "", |ui| {
-                                let button = ui_kit::button(ui, &copy_label, ui_kit::Button::Small);
-                                crate::scenario::publish_handle("properties:copy_inertia", button.rect.center());
-                                if button.clicked() {
-                                    ui.ctx().copy_text(text.clone());
-                                }
-                            });
-                        }
                     }
-                });
-            }
-        });
+                }
+            });
+        }
+    });
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
     }
