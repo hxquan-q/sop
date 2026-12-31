@@ -17,7 +17,12 @@ def opaque(tag: str) -> str:
     return hashlib.sha256(tag.encode("utf-8")).hexdigest()[:6]
 
 
-def collect_flags(src_dir: Path, cargo_home: Path, home_dir: Path) -> list[str]:
+def collect_flags(
+    src_dir: Path,
+    cargo_home: Path,
+    home_dir: Path,
+    target_dir: Path | None = None,
+) -> list[str]:
     src = src_dir.resolve()
     cargo = cargo_home.resolve()
     home = home_dir.resolve()
@@ -28,6 +33,8 @@ def collect_flags(src_dir: Path, cargo_home: Path, home_dir: Path) -> list[str]:
         (str(cargo / "registry" / "src"), "r"),
         (str(cargo / "git" / "checkouts"), "g"),
     ]
+    if target_dir is not None:
+        root_rules.append((str(target_dir.resolve()), "t"))
     # Order general root prefixes shallowest-first so deeper paths (e.g. src inside HOME) win under last-match-wins.
     rules: list[tuple[str, str]] = sorted(
         root_rules,
@@ -89,10 +96,11 @@ def main() -> None:
     parser.add_argument("--src-dir", required=True, type=Path)
     parser.add_argument("--cargo-home", default=Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), type=Path)
     parser.add_argument("--home", default=Path.home(), type=Path)
+    parser.add_argument("--target-dir", default=None, type=Path)
     parser.add_argument("--encoded", action="store_true", help="Emit 0x1f-separated CARGO_ENCODED_RUSTFLAGS")
     args = parser.parse_args()
 
-    flags = collect_flags(args.src_dir, args.cargo_home, args.home)
+    flags = collect_flags(args.src_dir, args.cargo_home, args.home, args.target_dir)
     sep = "\x1f" if args.encoded else " "
     print(sep.join(flags), end="")
 

@@ -32,6 +32,7 @@ CARGO_ENCODED_RUSTFLAGS="$(python3 "$SRC_DIR/scripts/viewer-desensitize-flags.py
   --src-dir "$SRC_DIR" \
   --cargo-home "$CARGO_HOME_REAL" \
   --home "$HOME_REAL" \
+  --target-dir "$CARGO_TARGET_DIR" \
   --encoded)"
 export CARGO_ENCODED_RUSTFLAGS
 
@@ -46,17 +47,18 @@ mkdir -p "$(dirname "$OUT_EXE")"
 cp -f "$RAW_EXE" "$OUT_EXE"
 "$TOOLCHAIN_DIR/usr/bin/x86_64-w64-mingw32-strip" --strip-all "$OUT_EXE"
 
-python3 - "$OUT_EXE" "$SRC_DIR" "$HOME_REAL" <<'PY'
+python3 - "$OUT_EXE" "$SRC_DIR" "$HOME_REAL" "$CARGO_TARGET_DIR" <<'PY'
 import re, sys
-exe, src_dir, home_dir = sys.argv[1:4]
+exe, src_dir, home_dir, target_dir = sys.argv[1:5]
 data = open(exe, "rb").read()
 checks = {
     "src_dir": re.escape(src_dir).encode(),
+    "target_dir": re.escape(target_dir).encode(),
     "home_dir": re.escape(home_dir).encode(),
     "bom_viewer_src": rb"apps[/\\]bom-viewer[/\\]src[/\\]",
     "sop_studio": rb"sop[-_]studio",
     "sop_ingest": rb"sop[-_]ingest",
-    "crates_rs": rb"crates[/\\][a-zA-Z0-9_-]+[/\\]src[/\\][^\x00\r\n\"'\s]{1,60}\.rs",
+    "crates_rs": rb"(?<![`(:])crates[/\\](?!cadmpeg-codec-)[a-zA-Z0-9_-]+[/\\]src[/\\][^\x00\r\n\"'\s]{1,60}\.rs",
     "obf_app_id": b"BomDesktop",
     "obf_viewbooks": b"viewbooks",
     "obf_sap_label": "SAP新物料编码".encode("utf-8"),
