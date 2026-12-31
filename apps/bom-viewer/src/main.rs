@@ -50,6 +50,7 @@ struct Host {
     closing: Option<Closing>,
     close_after_picture: bool,
     display: display::DisplayCache,
+    cache_clear_job: Option<Worker<Result<(usize, u64), String>>>,
     device_tess: DeviceTessellation,
     #[cfg(feature = "bench-view")]
     probe: Option<viewer::bench::Probe>,
@@ -74,6 +75,7 @@ impl Host {
             closing: None,
             close_after_picture: false,
             display: display::DisplayCache::default(),
+            cache_clear_job: None,
             device_tess: DeviceTessellation::default(),
             #[cfg(feature = "bench-view")]
             probe: viewer::bench::Probe::from_env(),
@@ -87,8 +89,12 @@ impl Host {
             solidcraft_engine::io::ImportCache::set_viewer_directory(&dir);
             solidcraft_engine::use_import_cache_dir(dir.clone());
             if let Err(error) = std::thread::Builder::new().name("viewer-cache".into()).spawn(move || {
-                if let Err(error) = solidcraft_engine::io::ImportCache::new(dir).prune_stale() {
+                let root = solidcraft_engine::io::ImportCache::new(dir);
+                if let Err(error) = root.prune_other_builds_now() {
                     solidcraft_engine::note!("viewer cache: {error}");
+                }
+                if let Err(error) = root.within("display").prune_other_builds_now() {
+                    solidcraft_engine::note!("viewer display cache: {error}");
                 }
             }) {
                 solidcraft_engine::note!("viewer cache: {error}");
@@ -150,6 +156,40 @@ impl Host {
             (Poll::Done(_), None) | (Poll::Failed, _) => self.gpu_failed(),
         }
         self.gpu_job = None;
+    }
+
+    fn poll_cache_clear(&mut self, ctx: &egui::Context) {
+        if let Some(worker) = &self.cache_clear_job {
+            match worker.poll() {
+                Poll::Running => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                Poll::Done(Ok((0, _))) => self.shell.set_status("本地缓存已为空".to_owned(), false),
+                Poll::Done(Ok((count, bytes))) => {
+                    let mib = bytes as f64 / (1024.0 * 1024.0);
+                    self.shell.set_status(format!("已清空 {count} 项本地缓存（释放 {mib:.1} MB）"), false);
+                }
+                Poll::Done(Err(error)) => self.shell.set_status(format!("本地缓存清理失败：{error}"), true),
+                Poll::Failed => self.shell.set_status("本地缓存清理线程异常".to_owned(), true),
+            }
+            self.cache_clear_job = None;
+            self.viewer.borrow_mut().set_clearing_cache(false);
+        }
+        if self.viewer.borrow_mut().take_clear_cache_request() {
+            let display = std::mem::take(&mut self.display);
+            match Worker::spawn("clear-cache", ctx.clone(), move || {
+                display.finish();
+                display::clear_caches()
+            }) {
+                Ok(worker) => {
+                    self.cache_clear_job = Some(worker);
+                    self.viewer.borrow_mut().set_clearing_cache(true);
+                    self.shell.set_status("正在清理本地缓存".to_owned(), false);
+                }
+                Err(error) => self.shell.set_status(format!("本地缓存清理失败：{error}"), true),
+            }
+        }
     }
 
     fn select_mesh_path(&mut self) {
@@ -245,6 +285,7 @@ impl eframe::App for Host {
             closing.poll(ctx, saving_recent);
             return;
         }
+        self.poll_cache_clear(ctx);
         self.poll_gpu(ctx, frame);
         #[cfg(feature = "bench-view")]
         if self.probe.is_some()

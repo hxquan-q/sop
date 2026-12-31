@@ -104,6 +104,7 @@ fn warm_model_measures(bodies: &[solidcraft_kernel::Body]) {
 pub struct ImportCache {
     directory: PathBuf,
     pub(super) budget: u64,
+    compression: u32,
     keep_other_builds: bool,
     private: bool,
 }
@@ -139,7 +140,21 @@ impl ImportCache {
 
     pub fn new(directory: PathBuf) -> Self {
         let private = VIEWER_DIRECTORY.get().is_some_and(|root| directory.starts_with(root));
-        Self { directory, budget: IMPORT_CACHE_BYTES, keep_other_builds: false, private }
+        Self { directory, budget: IMPORT_CACHE_BYTES, compression: 1, keep_other_builds: false, private }
+    }
+
+    /// Override the maximum byte budget for this cache directory.
+    #[must_use]
+    pub fn with_budget(mut self, budget: u64) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Override the deflate compression level (1..=9) for stored `.step-import` entries.
+    #[must_use]
+    pub fn with_compression(mut self, level: u32) -> Self {
+        self.compression = level.clamp(1, 9);
+        self
     }
 
     /// Check parents first: even inspecting a child of a junction follows the junction.
@@ -267,7 +282,13 @@ impl ImportCache {
     /// A cache of its own in the folder `name` inside this one, with the same budget: entries
     /// there never evict this cache's, nor these theirs.
     pub fn within(&self, name: &str) -> Self {
-        Self { directory: self.directory.join(name), budget: self.budget, keep_other_builds: self.keep_other_builds, private: self.private }
+        Self {
+            directory: self.directory.join(name),
+            budget: self.budget,
+            compression: self.compression,
+            keep_other_builds: self.keep_other_builds,
+            private: self.private,
+        }
     }
 
     /// The key of the model this build evaluated for the design read from `content`
@@ -371,7 +392,7 @@ impl ImportCache {
         framed.extend_from_slice(STORED_MAGIC);
         framed.extend_from_slice(&id_len.to_le_bytes());
         framed.extend_from_slice(id_bytes);
-        let mut encoder = flate2::write::DeflateEncoder::new(framed, flate2::Compression::fast());
+        let mut encoder = flate2::write::DeflateEncoder::new(framed, flate2::Compression::new(self.compression));
         encoder.write_all(bytes).map_err(invalid)?;
         let packed = encoder.finish().map_err(invalid)?;
         if packed.len() as u64 > self.budget {
@@ -683,15 +704,51 @@ impl ImportCache {
         Ok(removed)
     }
 
+    /// Drop managed entries belonging to other builds or unreadable legacy formats immediately,
+    /// for single-app private caches not shared with another installed binary.
+    pub fn prune_other_builds_now(&self) -> Result<usize> {
+        if self.keep_other_builds || solidcraft_kernel::persistent_cache_kernel().is_none() {
+            return Ok(0);
+        }
+        let _writer = self.writer().lock().map_err(|_| invalid("import cache lock"))?;
+        let entries = self.entries()?;
+        let mut removed = 0usize;
+        for (_, path, _) in entries {
+            if self.entry_matches_current_build(&path) == Some(false) && self.remove_entry(&path)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Total bytes occupied by managed `.sc` and `.step-import` entries in this store.
+    pub fn total_bytes(&self) -> u64 {
+        self.entries().map(|entries| entries.into_iter().fold(0u64, |sum, (_, _, len)| sum.saturating_add(len))).unwrap_or(0)
+    }
+
     pub fn clear(&self) -> Result<usize> {
+        self.clear_with_bytes().map(|(count, _)| count)
+    }
+
+    /// Remove every managed entry under the writer lock and return `(removed_count, freed_bytes)`.
+    pub fn clear_with_bytes(&self) -> Result<(usize, u64)> {
         self.join_pending(None);
         let _writer = self.writer().lock().map_err(|_| invalid("import cache lock"))?;
         let entries = self.entries()?;
-        for (_, path, _) in &entries {
+        let mut removed = 0usize;
+        let mut bytes = 0u64;
+        for (_, path, len) in &entries {
             self.check_directory()?;
-            std::fs::remove_file(path).map_err(invalid)?;
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    removed += 1;
+                    bytes = bytes.saturating_add(*len);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(invalid(err)),
+            }
         }
-        Ok(entries.len())
+        Ok((removed, bytes))
     }
 }
 

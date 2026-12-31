@@ -13,7 +13,8 @@ autotests = false
 workspace = true
 
 [features]
-default = ["usage-stats", "solidcore", "mesh-convert", "cadir"]
+default = ["usage-stats", "solidcore", "mesh-convert", "cadir", "plugins"]
+plugins = ["solidcraft-engine/plugins"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-kernel/solidcore", "solidcraft-engine-app/solidcore"]
@@ -51,8 +52,7 @@ solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
-# plugins: the UI installs and runs plugins and starts their screens (`plugin_screens.rs`).
-solidcraft-engine = { workspace = true, features = ["plugins"] }
+solidcraft-engine = { workspace = true }
 solidcraft-engine-app = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
 solidcraft-control = { workspace = true }
@@ -127,7 +127,7 @@ egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
 # test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "plugins", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through

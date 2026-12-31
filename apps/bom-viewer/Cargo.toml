@@ -1,6 +1,6 @@
 [package]
 name = "bom-viewer"
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = ["fast-alloc"]
-bench-view = ["dep:sha2"]
+bench-view = []
 fast-alloc = ["dep:mimalloc"]
 
 [dependencies]
@@ -26,7 +26,7 @@ solidcraft-viewport-gpu.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "wayland", "x11", "clipboard"] }
 egui.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
 rfd.workspace = true
 sop-ingest = { path = "../../vendor/sop-studio/crates/sop-ingest" }
 sop-model = { path = "../../vendor/sop-studio/crates/sop-model" }

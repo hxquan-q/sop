@@ -6,9 +6,11 @@ use std::time::Duration;
 use solidcraft_engine::{Session, doc::ModelState, io::ImportCache, kernel, mesh_wire};
 use solidcraft_ui_egui::{SolveApp, starting::Worker};
 
-const BUILD: &str = concat!(env!("SOLIDCRAFT_COMMIT"), ":", env!("SOLIDCRAFT_EVALUATION_SOURCE"));
+const BUILD: &str = concat!("v2:", env!("SOLIDCRAFT_EVALUATION_SOURCE"));
 // Leave room for at least one other assembly in the 500-entry store.
 const DEFINITIONS: usize = 250;
+const DISPLAY_CACHE_BYTES: u64 = 256 << 20;
+const DISPLAY_COMPRESSION: u32 = 4;
 type Store = Arc<dyn kernel::ImportStore>;
 
 #[derive(Default)]
@@ -19,6 +21,14 @@ pub(crate) struct DisplayCache {
     pub(crate) restored: usize,
 }
 
+fn read_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |count| count.get().clamp(3, 8))
+}
+
+fn write_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |count| (count.get() / 2).clamp(1, 4))
+}
+
 fn location() -> Option<Store> {
     if solidcraft_engine::geom::env::var_os("NO_MODEL_CACHE").is_some() {
         return None;
@@ -27,7 +37,21 @@ fn location() -> Option<Store> {
     if std::env::var_os("BOM_BENCH_NO_DISPLAY_CACHE").is_some() {
         return None;
     }
-    ImportCache::viewer()?.within("display").bounded_store(mesh_wire::LOCAL_LIMIT)
+    ImportCache::viewer()?
+        .within("display")
+        .with_budget(DISPLAY_CACHE_BYTES)
+        .with_compression(DISPLAY_COMPRESSION)
+        .bounded_store(mesh_wire::LOCAL_LIMIT)
+}
+
+pub(crate) fn clear_caches() -> Result<(usize, u64), String> {
+    let Some(root) = ImportCache::viewer() else {
+        return Ok((0, 0));
+    };
+    let display = root.within("display");
+    let (removed_display, bytes_display) = display.clear_with_bytes().map_err(|err| err.to_string())?;
+    let (removed_root, bytes_root) = root.clear_with_bytes().map_err(|err| err.to_string())?;
+    Ok((removed_display + removed_root, bytes_display.saturating_add(bytes_root)))
 }
 
 fn definitions(world: &ModelState) -> Vec<usize> {
@@ -54,12 +78,12 @@ impl DisplayCache {
         if reused {
             let _span = solidcraft_engine::profile::span("desktop", "viewer.reference_read");
             let hits = Mutex::new(HashSet::new());
-            kernel::for_each_on_threads(&missing, 3, |&i| {
+            kernel::for_each_on_threads(&missing, read_threads(), |&index| {
                 if kernel::watch::cancelled() {
                     return;
                 }
-                if mesh_wire::LocalReference::new(BUILD, &world.bodies[i]).is_some_and(|reference| reference.read(store.as_ref())) {
-                    hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(i);
+                if mesh_wire::LocalReference::new(BUILD, &world.bodies[index]).is_some_and(|reference| reference.read(store.as_ref())) {
+                    hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(index);
                 }
             });
             if kernel::watch::cancelled() {
@@ -88,17 +112,17 @@ impl DisplayCache {
             || {},
             move || {
                 let _span = solidcraft_engine::profile::span("desktop", "viewer.reference_write");
-                for i in missing {
+                kernel::for_each_on_threads(&missing, write_threads(), |&index| {
                     if life.strong_count() == 0 {
-                        break;
+                        return;
                     }
-                    let Some(b) = world.upgrade().and_then(|w| w.bodies.get(i).cloned()) else { break };
-                    if b.reference_ready()
-                        && let Some(reference) = mesh_wire::LocalReference::new(BUILD, &b)
+                    let Some(body) = world.upgrade().and_then(|state| state.bodies.get(index).cloned()) else { return };
+                    if body.reference_ready()
+                        && let Some(reference) = mesh_wire::LocalReference::new(BUILD, &body)
                     {
                         reference.write(store.as_ref());
                     }
-                }
+                });
             },
         ) {
             Ok(worker) => self.saving = Some(worker),

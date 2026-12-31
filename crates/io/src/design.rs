@@ -5406,6 +5406,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn prune_other_builds_now_drops_fresh_mismatched_and_legacy_entries_while_keeping_current() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-prune-now-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = ImportCache::new(dir.clone()).with_budget(64 << 20).with_compression(4);
+        let store = cache.bounded_store(1 << 20).expect("test build trusts import store");
+        let current_key = "a".repeat(64);
+        let payload = vec![0x42u8; 32 * 1024];
+        store.write(&current_key, &payload);
+        assert_eq!(store.read(&current_key).as_deref(), Some(payload.as_slice()));
+        let current_bytes = cache.total_bytes();
+        assert!(current_bytes > 0 && current_bytes < payload.len() as u64);
+
+        let legacy_path = dir.join(format!("{}.step-import", "b".repeat(64)));
+        std::fs::write(&legacy_path, b"unframed-legacy-bytes").unwrap();
+        let other_build_path = dir.join(format!("{}.step-import", "c".repeat(64)));
+        let mut framed = b"SCIMP01\0".to_vec();
+        let fake_id = br#"["old-format","old-producer","solidcore","deadbeef"]"#;
+        framed.extend_from_slice(&(fake_id.len() as u32).to_le_bytes());
+        framed.extend_from_slice(fake_id);
+        std::fs::write(&other_build_path, &framed).unwrap();
+
+        assert_eq!(cache.prune_other_builds_now().unwrap(), 2);
+        assert!(!legacy_path.exists() && !other_build_path.exists());
+        assert_eq!(store.read(&current_key).as_deref(), Some(payload.as_slice()));
+        assert_eq!(cache.total_bytes(), current_bytes);
+        let (removed, freed) = cache.clear_with_bytes().unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(freed, current_bytes);
+        assert_eq!(cache.total_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #17697 review: a pending import-cache write stays visible to every reader until it is
     /// done, so a second reader that comes while the first waits waits too and reads the entry.
     #[test]
