@@ -62,9 +62,7 @@ pub(crate) struct ReviewSummary {
 }
 
 pub(crate) fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(path).join(crate::APP_ID).join("reviews"))
+    std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()).map(|path| PathBuf::from(path).join(crate::APP_ID).join("reviews"))
 }
 
 #[cfg(test)]
@@ -202,7 +200,12 @@ impl ReviewStore {
 
     /// Decisions from other saved versions of the same drawing's list. A row whose own content is
     /// unchanged keeps its decision; a row that changed is left for review. The newest list wins.
-    pub(crate) fn carry_from_dir(dir: &Path, step_sha256: &str, bom_sha256: Option<&str>, rows: &[ViewerMaterial]) -> Result<(Self, Carried), String> {
+    pub(crate) fn carry_from_dir(
+        dir: &Path,
+        step_sha256: &str,
+        bom_sha256: Option<&str>,
+        rows: &[ViewerMaterial],
+    ) -> Result<(Self, Carried), String> {
         let mut store = Self::empty(step_sha256, bom_sha256);
         let own = store.path(dir);
         let entries = match std::fs::read_dir(dir) {
@@ -220,7 +223,7 @@ impl ReviewStore {
                 Some((entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), path))
             })
             .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|file| std::cmp::Reverse(file.0));
         let digests: Vec<Option<String>> = rows.iter().map(|row| row_digest(row).ok()).collect();
         let mut seen = 0usize;
         for (_, path) in files {
@@ -337,7 +340,8 @@ impl ReviewStore {
     fn record(&mut self, row: &ViewerMaterial, verdict: ReviewVerdict) -> Result<(), String> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("系统时间无效，{e}"))?;
         let updated_at_ms = u64::try_from(time.as_millis()).map_err(|_| "核对时间超出范围")?;
-        let decision = ReviewDecision { bom_row: row.bom_row, part_no: row.part_no.clone(), verdict, updated_at_ms, row_sha256: Some(row_digest(row)?) };
+        let decision =
+            ReviewDecision { bom_row: row.bom_row, part_no: row.part_no.clone(), verdict, updated_at_ms, row_sha256: Some(row_digest(row)?) };
         self.decisions.insert(row.bom_row, decision);
         Ok(())
     }
@@ -480,11 +484,7 @@ pub(crate) fn export_review_csv(path: &Path, rows: &[ViewerMaterial], store: &Re
             }
         };
         let count = crate::panel::position_roots(paths.iter().copied()).len();
-        let detail = if row.differences.is_empty() && state != BomMatchState::NeedsReview {
-            String::new()
-        } else {
-            crate::panel::differences(row)
-        };
+        let detail = if row.differences.is_empty() && state != BomMatchState::NeedsReview { String::new() } else { crate::panel::differences(row) };
         let columns = [
             &row.bom_row.to_string(),
             row.part_no.as_str(),

@@ -144,7 +144,13 @@ impl Viewer {
     }
 
     fn workspace_state(&mut self, app: &mut SolveApp) -> Option<(String, ViewerSnapshot, Vec<u8>)> {
-        if app.home.open || app.is_loading_parts() || self.editing() || self.picture.is_some() || app.viewport.picking_part() || self.display_error.is_some() {
+        if app.home.open
+            || app.is_loading_parts()
+            || self.editing()
+            || self.picture.is_some()
+            || app.viewport.picking_part()
+            || self.display_error.is_some()
+        {
             return None;
         }
         let step = self.source.as_ref()?.assembly.sha256.clone();
@@ -225,7 +231,10 @@ impl Viewer {
             .session
             .section
             .iter()
-            .map(|plane| ViewerSectionPlane { origin: [plane.origin.x, plane.origin.y, plane.origin.z], normal: [plane.normal.x, plane.normal.y, plane.normal.z] })
+            .map(|plane| ViewerSectionPlane {
+                origin: [plane.origin.x, plane.origin.y, plane.origin.z],
+                normal: [plane.normal.x, plane.normal.y, plane.normal.z],
+            })
             .collect();
         let mut display = ViewerDisplay {
             scope: ViewerScope::Parts,

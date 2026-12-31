@@ -608,18 +608,20 @@ impl Viewer {
             self.panel.cancel_summary_editor();
             return;
         }
-        if let Some(view) = self.pending_workspace.take() {
-            if app.is_loading_parts() || app.home.open || self.editing() || self.picture.is_some() {
+        match self.pending_workspace.take() {
+            Some(view) if app.is_loading_parts() || app.home.open || self.editing() || self.picture.is_some() => {
                 self.pending_workspace = Some(view);
-            } else if let Err(error) = self.restore_view(app, &view) {
-                app.set_status(format!("上次的选区未能恢复：{error}"), false);
             }
+            Some(view) => {
+                if let Err(error) = self.restore_view(app, &view) {
+                    app.set_status(format!("上次的选区未能恢复：{error}"), false);
+                }
+            }
+            None => {}
         }
         self.autosave_workspace(app, ctx);
-        if let Some(sel) = app.viewer_toggle.take() {
-            if let Sel::Occurrence { path } = sel {
-                self.combo_toggle_part(app, &path_text(&path));
-            }
+        if let Some(Sel::Occurrence { path }) = app.viewer_toggle.take() {
+            self.combo_toggle_part(app, &path_text(&path));
         }
         let no_text_focus = self.editor_focus.is_none();
         let escape = no_text_focus && ctx.input(|input| input.key_pressed(Key::Escape));
@@ -2461,7 +2463,7 @@ impl Viewer {
             "reference" | "hide-part" => self.context_command(app, &row.id),
             "occurrence.properties" => app.start(&row.id),
             id if id.starts_with("appearance:") => {
-                if let Some(key) = id["appearance:".len()..].parse::<u32>().ok() {
+                if let Ok(key) = id["appearance:".len()..].parse::<u32>() {
                     let changed = match self.rows.iter().find(|r| r.bom_row == key) {
                         Some(row) if !self.panel.selected().contains_key(&key) => self.panel.select_all_row(row),
                         _ => false,

@@ -203,7 +203,8 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                     command("auto", "自动分色", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
                     tool("summaries", "汇总标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
                     tool("note", "单件标注", "pin").on_if(one_part && idle),
-                    tool("label.reset", "重置标注位置", "rotate-ccw").on_if(idle && (panel.has_label_offsets() || viewer.has_locator_offset() || panel.has_notes() || selected)),
+                    tool("label.reset", "重置标注位置", "rotate-ccw")
+                        .on_if(idle && (panel.has_label_offsets() || viewer.has_locator_offset() || panel.has_notes() || selected)),
                     tool("appearance", "物料配色", "palette").on_if(bom_selected && idle),
                     tool("original", "恢复原色", "box").on_if(idle),
                 ],
@@ -626,7 +627,11 @@ impl Viewer {
 
 /// Cut what is shown now through its middle.
 fn section(app: &mut SolveApp, normal: [f64; 3]) -> Result<serde_json::Value, String> {
-    let along = app.session.section.iter().any(|plane| [plane.normal.x, plane.normal.y, plane.normal.z].iter().zip(normal).map(|(a, b)| a * b).sum::<f64>().abs() > 0.5);
+    let along = app
+        .session
+        .section
+        .iter()
+        .any(|plane| [plane.normal.x, plane.normal.y, plane.normal.z].iter().zip(normal).map(|(a, b)| a * b).sum::<f64>().abs() > 0.5);
     if along {
         // Already cut along this axis: keep the plane where the engineer put it.
         solidcraft_ui_egui::dialogs::edit_section(app);

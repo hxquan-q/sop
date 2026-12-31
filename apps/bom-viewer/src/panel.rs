@@ -226,14 +226,6 @@ impl Panel {
         self.block_action.take()
     }
 
-    pub(crate) fn is_blocks_tab(&self) -> bool {
-        self.tab == PanelTab::Blocks
-    }
-
-    pub(crate) fn card_row(&self) -> Option<u32> {
-        self.card
-    }
-
     pub(crate) fn review_changed(&mut self, rows: &[ViewerMaterial], key: u32) {
         self.totals.remove(&key);
         self.index.clear();
@@ -2981,7 +2973,7 @@ pub(crate) mod tests {
             run(panel, Vec::new());
         };
         click(&mut panel, "bom-tab:blocks");
-        assert!(panel.is_blocks_tab());
+        assert!(panel.tab == PanelTab::Blocks);
         click(&mut panel, "dialog:button::把已选组合存为模块");
         assert_eq!(panel.take_block(), Some(BlockAction::Save));
         click(&mut panel, "dialog:button::只看这个");
@@ -2991,7 +2983,7 @@ pub(crate) mod tests {
         click(&mut panel, "dialog:button::看到这一步");
         assert_eq!(panel.take_block(), Some(BlockAction::Step(0)));
         click(&mut panel, "bom-tab:list");
-        assert!(!panel.is_blocks_tab());
+        assert!(panel.tab == PanelTab::List);
 
         assert!(panel.set_selection_paths(&rows, &["1".into(), "3".into(), "7/9".into()]));
         assert_eq!(shown(&panel), ["1", "3", "7/9"]);
@@ -3029,18 +3021,18 @@ pub(crate) mod tests {
             run(panel, rows, Vec::new());
         };
         click(&mut panel, &rows, "dialog:button::逐条核对");
-        assert_eq!(panel.card_row(), Some(1));
+        assert_eq!(panel.card, Some(1));
         run(
             &mut panel,
             &rows,
             vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
         );
         assert_eq!(panel.take_review(), Some(ReviewAction::ConfirmRow(1)));
-        assert_eq!(panel.card_row(), Some(2), "Enter confirms the row and moves on");
+        assert_eq!(panel.card, Some(2), "Enter confirms the row and moves on");
         rows[0].state = BomMatchState::Confirmed;
         click(&mut panel, &rows, "dialog:button::先放着");
-        assert_eq!(panel.card_row(), None, "the only pending row was set aside");
+        assert_eq!(panel.card, None, "the only pending row was set aside");
         click(&mut panel, &rows, "dialog:button::逐条核对");
-        assert_eq!(panel.card_row(), Some(2), "set-aside rows come back on the next pass");
+        assert_eq!(panel.card, Some(2), "set-aside rows come back on the next pass");
     }
 }

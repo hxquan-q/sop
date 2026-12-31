@@ -283,16 +283,15 @@ impl Panel {
     }
 
     pub fn editing(&self) -> bool {
-        self.palette.editor.is_some()
-            || self.labels.editor.is_some()
-            || self.labels.editing_summary.is_some()
-            || self.count_search.is_some()
+        self.palette.editor.is_some() || self.labels.editor.is_some() || self.labels.editing_summary.is_some() || self.count_search.is_some()
     }
 
     pub fn appearance_window(&mut self, ctx: &egui::Context, rows: &[ViewerMaterial]) {
         let Some(key) = self.palette.editor else { return };
         let selected = self.selected_rows(rows);
-        let Some(current) = selected.iter().find(|r| r.bom_row == key).or_else(|| selected.first()).copied().or_else(|| rows.iter().find(|r| r.bom_row == key)) else {
+        let Some(current) =
+            selected.iter().find(|r| r.bom_row == key).or_else(|| selected.first()).copied().or_else(|| rows.iter().find(|r| r.bom_row == key))
+        else {
             self.palette.editor = None;
             return;
         };

@@ -1,6 +1,6 @@
 //! 搭积木：按 STEP 摘要保存的命名模块，每块是一组已选安装位置。
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
@@ -35,14 +35,8 @@ impl BlockBook {
         let mut book = Self::default();
         for item in value.get("blocks").and_then(Value::as_array).into_iter().flatten() {
             let (Some(id), Some(name)) = (item.get("id").and_then(Value::as_str), item.get("name").and_then(Value::as_str)) else { continue };
-            let paths: Vec<String> = item
-                .get("paths")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
+            let paths: Vec<String> =
+                item.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
             if paths.is_empty() || book.blocks.iter().any(|block| block.id == id) {
                 continue;
             }
