@@ -410,6 +410,9 @@ fn commit(app: &mut SolveApp, click: &Click, parts: Vec<Sel>, faces: Vec<Option<
         Action::Select { add, toggle, pen } => {
             let (add, toggle) = if pen { (sel.is_some(), true) } else { (add, toggle) };
             super::select(app, sel.clone(), add, toggle);
+            if app.viewer.is_some() && toggle && !pen {
+                app.viewer_toggle = sel.clone();
+            }
             crate::select_other::note_click(app, click.at, if add || pen { None } else { sel });
         }
     }

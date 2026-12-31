@@ -1072,6 +1072,8 @@ pub struct SolveApp {
     pub(crate) viewer_colours: viewer::Colours,
     /// Where a part was right-clicked, until the viewer opens its menu there.
     pub viewer_menu: Option<egui::Pos2>,
+    /// The part a Ctrl+click in a viewer toggled in the shell selection.
+    pub viewer_toggle: Option<solidcraft_engine::Sel>,
     /// Editing embed (#8517): the host page owns the files and the window's chrome. No
     /// application bar, no start page, no New/Open/Save/Close or Preferences shortcuts; the
     /// ribbon, browser, timeline and properties stay, and the host reads and replaces the
@@ -2019,6 +2021,7 @@ impl SolveApp {
             viewer: None,
             viewer_colours: viewer::Colours::default(),
             viewer_menu: None,
+            viewer_toggle: None,
             embed_editor: false,
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),

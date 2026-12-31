@@ -149,6 +149,8 @@ pub struct Viewer {
     hidden_open: bool,
     pub(crate) explode_open: bool,
     pub(crate) explode_factor: f64,
+    /// The style the white model replaced, put back when it is switched off.
+    saved_style: Option<u8>,
     pub(crate) viewbook_open: bool,
     viewbook: viewbook::ViewBook,
     viewbook_active: Option<usize>,
@@ -235,6 +237,7 @@ impl Viewer {
             hidden_open: false,
             explode_open: false,
             explode_factor: 0.0,
+            saved_style: None,
             viewbook_open: false,
             viewbook: viewbook::ViewBook::default(),
             viewbook_active: None,
@@ -541,6 +544,7 @@ impl Viewer {
         self.hidden_open = false;
         self.viewbook_open = false;
         self.explode_open = false;
+        self.saved_style = None;
         self.apply_explode_factor(app, 0.0);
         app.set_viewer_box_mode(false);
         // The next assembly is chosen afresh: the last BOM is not its own.
@@ -601,6 +605,11 @@ impl Viewer {
             }
         }
         self.autosave_workspace(app, ctx);
+        if let Some(sel) = app.viewer_toggle.take() {
+            if let Sel::Occurrence { path } = sel {
+                self.combo_toggle_part(app, &path_text(&path));
+            }
+        }
         let no_text_focus = self.editor_focus.is_none();
         let escape = no_text_focus && ctx.input(|input| input.key_pressed(Key::Escape));
         if app.home.open || self.picture.is_some() || escape {
@@ -1078,15 +1087,26 @@ impl Viewer {
             let mut pending_mapping: Option<BTreeSet<String>> = None;
             let message = match action {
                 ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
-                    next_store.confirm_row(&self.baseline_rows[baseline_index])?;
-                    "已确认匹配".to_owned()
+                    // One confirmation covers the whole part: its top-level row and process rows.
+                    let mut confirmed = 0;
+                    for k in crate::panel::chain_rows(&self.baseline_rows, key) {
+                        let Some(other) = self.baseline_rows.iter().find(|r| r.bom_row == k) else { continue };
+                        if other.state == BomMatchState::NeedsReview && other.candidates.iter().any(|c| !c.occurrences.is_empty()) {
+                            next_store.confirm_row(other)?;
+                            confirmed += 1;
+                        }
+                    }
+                    if confirmed > 1 { format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认") } else { "已确认匹配".to_owned() }
                 }
                 ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
-                    let was_claimed = self.claimed_rows.contains(&key);
+                    let chain = crate::panel::chain_rows(&self.baseline_rows, key);
+                    let was_claimed = chain.iter().any(|k| self.claimed_rows.contains(k));
                     if was_claimed {
                         pending_mapping = Some(BTreeSet::new());
                     }
-                    next_store.withdraw_row(key)?;
+                    for k in chain {
+                        next_store.withdraw_row(k)?;
+                    }
                     claimed_now = Some(false);
                     "已退回复核".to_owned()
                 }
@@ -1166,8 +1186,17 @@ impl Viewer {
         } else {
             match action {
                 ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
-                    self.rows[index].state = BomMatchState::Confirmed;
-                    "已确认匹配".to_owned()
+                    let mut confirmed = 0;
+                    for k in crate::panel::chain_rows(&self.rows, key) {
+                        if let Some(other) = self.rows.iter_mut().find(|r| r.bom_row == k)
+                            && other.state == BomMatchState::NeedsReview
+                            && other.candidates.iter().any(|c| !c.occurrences.is_empty())
+                        {
+                            other.state = BomMatchState::Confirmed;
+                            confirmed += 1;
+                        }
+                    }
+                    if confirmed > 1 { format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认") } else { "已确认匹配".to_owned() }
                 }
                 ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
                     if self.claimed_rows.contains(&key) {
@@ -1606,6 +1635,36 @@ impl Viewer {
             app.session.selection.clear();
         }
         ui.ctx().request_repaint();
+    }
+
+    /// Ctrl+click in the view: add the part to the combination, or take it out again.
+    fn combo_toggle_part(&mut self, app: &mut SolveApp, path: &str) {
+        if self.editing() || app.is_loading_parts() || app.home.open {
+            return;
+        }
+        let changed = self.panel.combo_toggle(&self.rows, path);
+        if changed {
+            self.update_selection(app, true);
+        }
+    }
+
+    /// White model for SOP pictures: the uncoloured parts go white and the edges are left out.
+    pub(crate) fn toggle_sop_look(&mut self, app: &mut SolveApp) {
+        if self.editing() {
+            return;
+        }
+        let on = !self.panel.white_model();
+        self.panel.set_white_model(on);
+        if on {
+            self.saved_style = Some(app.ui.visual_style);
+            if let Err(error) = app.run("view.visual_style", serde_json::json!({ "style": "shaded" })) {
+                app.set_status(error, true);
+            }
+        } else if let Some(style) = self.saved_style.take() {
+            app.ui.visual_style = style;
+        }
+        app.session.selection.clear();
+        self.panel.refresh_colours(app, false);
     }
 
     pub(crate) fn material_command(&mut self, app: &mut SolveApp, id: &str) {
@@ -2282,6 +2341,9 @@ impl Viewer {
         let path = picked(app).map(|part| part.path).unwrap_or_default();
         let mut items = self.panel.part_menu(&self.rows, &path);
         self.reference_actions(&path, &mut items);
+        if let Some(key) = rows_of(&self.rows, &path).into_iter().next() {
+            items.push(Item::action(&format!("appearance:{key}"), "配色与标注…", "palette"));
+        }
         items.push(Item::action("normal", "正视此面", "square").key("N"));
         items.push(Item::action("quick.face", "快测此面", "measure"));
         let note = if self.panel.note_exists(app) { "编辑标注" } else { "添加标注" };
@@ -2309,6 +2371,17 @@ impl Viewer {
             }
             "reference" | "hide-part" => self.context_command(app, &row.id),
             "occurrence.properties" => app.start(&row.id),
+            id if id.starts_with("appearance:") => {
+                if let Some(key) = id["appearance:".len()..].parse::<u32>().ok() {
+                    let changed = match self.rows.iter().find(|r| r.bom_row == key) {
+                        Some(row) if !self.panel.selected().contains_key(&key) => self.panel.select_all_row(row),
+                        _ => false,
+                    };
+                    self.panel.edit_color(key);
+                    self.update_selection(app, changed);
+                    self.panel.edit_color(key);
+                }
+            }
             id => {
                 let (changed, text) = self.panel.run_part_menu(&self.rows, &path, id);
                 if let Some(text) = text {

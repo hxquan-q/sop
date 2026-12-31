@@ -34,6 +34,8 @@ pub(super) struct Palette {
     last: Colours,
     pub(super) bodies: BTreeSet<Vec<u64>>,
     pub(super) editor: Option<u32>,
+    /// SOP 出图样式：没有单独上色的零件一律白色。
+    white_model: bool,
     dirty: bool,
 }
 
@@ -254,7 +256,26 @@ impl Panel {
             }
         }
         let muted = self.palette.muted_background && !self.counting();
-        Ok(self.palette.expand(&roots, muted))
+        let mut out = self.palette.expand(&roots, muted);
+        if self.palette.white_model {
+            for path in &self.palette.bodies {
+                out.entry(path.clone()).or_insert([245, 246, 248]);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn white_model(&self) -> bool {
+        self.palette.white_model
+    }
+
+    pub fn set_white_model(&mut self, on: bool) {
+        self.palette.white_model = on;
+        self.palette.dirty = true;
+    }
+
+    pub(crate) fn edit_color(&mut self, key: u32) {
+        self.palette.editor = Some(key);
     }
 
     pub fn edit_appearance(&mut self) {
@@ -271,7 +292,7 @@ impl Panel {
     pub fn appearance_window(&mut self, ctx: &egui::Context, rows: &[ViewerMaterial]) {
         let Some(key) = self.palette.editor else { return };
         let selected = self.selected_rows(rows);
-        let Some(current) = selected.iter().find(|r| r.bom_row == key).or_else(|| selected.first()) else {
+        let Some(current) = selected.iter().find(|r| r.bom_row == key).or_else(|| selected.first()).copied().or_else(|| rows.iter().find(|r| r.bom_row == key)) else {
             self.palette.editor = None;
             return;
         };

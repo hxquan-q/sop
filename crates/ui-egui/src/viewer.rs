@@ -173,6 +173,7 @@ impl SolveApp {
         }
         self.home.open = false;
         self.viewer_colours = Colours::default();
+        self.viewer_toggle = None;
         self.viewport.viewer_interaction = Default::default();
         self.viewer_menu = None;
         self.quick_measure = Default::default();

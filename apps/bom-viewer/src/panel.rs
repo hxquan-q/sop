@@ -181,6 +181,7 @@ pub struct Panel {
     /// The placement last picked in the view; its rows are shown once.
     picked: Option<String>,
     lit: Vec<u32>,
+    fold: Fold,
 }
 
 impl Panel {
@@ -466,7 +467,8 @@ impl Panel {
             });
         }
         ui.separator();
-        let count = self.results.listed(self.filter).len();
+        let listed = self.listed_heads();
+        let count = listed.len();
         let mut area = ScrollArea::vertical().id_salt("bom-rows").auto_shrink([false, false]);
         if searched {
             area = area.vertical_scroll_offset(0.0);
@@ -482,17 +484,24 @@ impl Panel {
         let variable = !self.expanded.is_empty() || self.results.shows_specifications;
         let mut draw = |ui: &mut Ui, range: Range<usize>| {
             for position in range {
-                let index = self.results.listed(self.filter)[position];
+                let index = listed[position];
                 let row = &rows[index];
-                let lit = self.lit.contains(&row.bom_row);
+                let lit = self.lit.contains(&row.bom_row) || self.fold.kids(index).any(|i| self.lit.contains(&rows[i].bom_row));
                 let hit = self.results.highlights.get(index);
+                // A search that only matched a process row shows its part, expanded.
+                let kid_hit = self.fold.kids(index).any(|i| {
+                    self.results.highlights.get(i).is_some_and(|h| h.label.is_some() || h.subtitle.is_some() || h.specification.is_some())
+                });
+                if kid_hit {
+                    self.expanded.insert(row.bom_row);
+                }
                 let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
                 let folded = !self.expanded.contains(&row.bom_row) && !hit.is_some_and(Highlights::show_specification);
                 let rect = if folded && !ui.is_rect_visible(rect) {
                     ui.allocate_space(rect.size()).1
                 } else {
                     let hits = hit.cloned().unwrap_or_default();
-                    ui.push_id(row.bom_row, |ui| changed |= self.material(ui, row, lit, hits)).response.rect
+                    ui.push_id(row.bom_row, |ui| changed |= self.material(ui, rows, row, lit, hits)).response.rect
                 };
                 if jump == Some(row.bom_row) {
                     ui.scroll_to_rect(rect, Some(Align::Min));
@@ -576,6 +585,32 @@ impl Panel {
         self.locate_cursor.insert(row.bom_row, 0);
         self.selected_changed(row.bom_row);
         true
+    }
+
+    /// Ctrl+click in the 3D view: add one placement to the combination, or take it out again.
+    pub(crate) fn combo_toggle(&mut self, rows: &[ViewerMaterial], path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let lit = rows_of(rows, path);
+        if lit.is_empty() {
+            if self.extra_selection().contains(path) {
+                return self.remove_extra(path);
+            }
+            self.push_history();
+            let mut extra = self.extra_selection().clone();
+            extra.insert(path.to_owned());
+            self.set_extra_selection(extra);
+            return true;
+        }
+        for key in lit {
+            let Some(row) = rows.iter().find(|r| r.bom_row == key) else { continue };
+            let Some(own) = placement(row, path).map(str::to_owned) else { continue };
+            if selectable(row) {
+                return self.toggle_instance(row, &own);
+            }
+        }
+        false
     }
 
     fn remove_extra(&mut self, path: &str) -> bool {
@@ -1020,7 +1055,10 @@ impl Panel {
         if !self.filter.includes(row.state) {
             self.filter = Filter::All;
         }
-        self.expanded.insert(key);
+        if let Some(index) = rows.iter().position(|row| row.bom_row == key) {
+            let head = self.fold.head.get(index).copied().unwrap_or(index);
+            self.expanded.insert(rows[head].bom_row);
+        }
     }
 
     fn clear_query(&mut self, rows: &[ViewerMaterial]) {
@@ -1228,7 +1266,21 @@ impl Panel {
         if self.index.len() != rows.len() {
             self.index = rows.iter().map(search_fields).collect();
         }
+        self.fold = Fold::of(rows);
         self.results = Results::new(rows, &self.index, &self.query);
+    }
+
+    /// The top-level rows listed under the current filter and search, in listed order.
+    fn listed_heads(&self) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for &index in self.results.listed(self.filter) {
+            let head = self.fold.head.get(index).copied().unwrap_or(index);
+            if seen.insert(head) {
+                out.push(head);
+            }
+        }
+        out
     }
 
     /// 搜索只剩一行，且图号或料号完全一致时选中整行。选择没变时返回 false。
@@ -1244,7 +1296,7 @@ impl Panel {
         self.index[index].is_exact(&self.results.joined) && !self.selection.contains_key(&row.bom_row) && self.toggle_row(row)
     }
 
-    fn material(&mut self, ui: &mut Ui, row: &ViewerMaterial, lit: bool, hits: Highlights) -> bool {
+    fn material(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], row: &ViewerMaterial, lit: bool, hits: Highlights) -> bool {
         let t = Tokens::get();
         let (path_count, roots) = self.total(row);
         let checked_paths = self.selection.get(&row.bom_row).map_or(0, Vec::len);
@@ -1377,6 +1429,53 @@ impl Panel {
                 });
                 changed |= self.instances(ui, row, roots);
             }
+        }
+        if expanded && self.bom {
+            changed |= self.chain_details(ui, rows, row.bom_row);
+        }
+        changed
+    }
+
+    /// Under an expanded top-level row: the other rows of the same part, as their own list lines.
+    fn chain_details(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], head: u32) -> bool {
+        let Some(head_index) = rows.iter().position(|row| row.bom_row == head).filter(|&i| self.fold.head[i] == i) else { return false };
+        let kids: Vec<usize> = self.fold.kids(head_index).collect();
+        if kids.is_empty() {
+            return false;
+        }
+        let t = Tokens::get();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_space(t.space_24 + t.space_8);
+            kit::text(ui, &format!("同一零件的 {} 行", kids.len() + 1), kit::Text::Note("chain-head"));
+        });
+        for i in kids {
+            let row = &rows[i];
+            let number = if row.sequence.is_empty() { row.bom_row.to_string() } else { row.sequence.clone() };
+            let text = if row.name.is_empty() { row.part_no.clone() } else { row.name.clone() };
+            let available = selectable(row);
+            let all = occurrences(row);
+            let chosen = self.selection.get(&row.bom_row).map_or(0, Vec::len);
+            let mut checked = chosen > 0 && chosen == all.len();
+            let mut mixed = chosen > 0 && chosen < all.len();
+            ui.horizontal(|ui| {
+                ui.add_space(t.space_24 + t.space_8);
+                ui.spacing_mut().item_spacing.x = t.space_4;
+                ui.add_enabled_ui(available, |ui| {
+                    let check = checkbox_indeterminate(ui, &format!("{number} {text}"), &mut checked, mixed);
+                    if check.changed() {
+                        changed |= self.toggle_row(row);
+                    }
+                });
+                let (badge, tone) = match row.state {
+                    BomMatchState::NeedsReview => ("待复核", kit::SettingsBadgeTone::Warning),
+                    BomMatchState::NotFound => ("图上未找到", kit::SettingsBadgeTone::Warning),
+                    BomMatchState::Confirmed => ("已确认", kit::SettingsBadgeTone::Success),
+                    BomMatchState::Matched => ("已匹配", kit::SettingsBadgeTone::Neutral),
+                };
+                kit::settings_state_badge(ui, badge, tone);
+            });
+            let _ = &mut mixed;
         }
         changed
     }
@@ -1570,6 +1669,45 @@ fn detail(ui: &mut Ui, inset: f32, value: &str, hit: Option<Range<usize>>) {
             kit::text(ui, value, kit::Text::Note("specification"));
         }
     });
+}
+
+/// Rows of one part fold under their top-level row: the same part's process or alternative rows.
+#[derive(Default)]
+struct Fold {
+    /// For each row, the index in `rows` of the top-level row it hangs under.
+    head: Vec<usize>,
+}
+
+impl Fold {
+    fn of(rows: &[ViewerMaterial]) -> Self {
+        let by_seq: BTreeMap<&str, usize> =
+            rows.iter().enumerate().filter(|(_, row)| !row.sequence.is_empty()).map(|(i, row)| (row.sequence.as_str(), i)).collect();
+        let mut head = vec![0; rows.len()];
+        for (i, slot) in head.iter_mut().enumerate() {
+            let mut cur = i;
+            for _ in 0..64 {
+                let Some(parent) = rows[cur].parent_sequence.as_deref().and_then(|seq| by_seq.get(seq)) else { break };
+                if *parent == cur {
+                    break;
+                }
+                cur = *parent;
+            }
+            *slot = cur;
+        }
+        Self { head }
+    }
+
+    fn kids(&self, head: usize) -> impl Iterator<Item = usize> + '_ {
+        self.head.iter().enumerate().filter(move |&(i, h)| *h == head && i != head).map(|(i, _)| i)
+    }
+}
+
+/// Every BOM row of the same part: its top-level row and the process or alternative rows below it.
+pub(crate) fn chain_rows(rows: &[ViewerMaterial], key: u32) -> Vec<u32> {
+    let Some(pos) = rows.iter().position(|row| row.bom_row == key) else { return vec![key] };
+    let fold = Fold::of(rows);
+    let head = fold.head[pos];
+    std::iter::once(rows[head].bom_row).chain(fold.kids(head).map(|i| rows[i].bom_row)).collect()
 }
 
 /// The BOM rows of the part at `path`, or of the nearest assembly around it that has one.
@@ -1919,6 +2057,8 @@ pub(crate) mod tests {
                 reason: "图号一致".to_owned(),
             }],
             differences: vec![BomDifference { field: BomDifferenceField::Count, bom: Some("2".to_owned()), model: Some("3".to_owned()) }],
+            sequence: String::new(),
+            parent_sequence: None,
         }
     }
 

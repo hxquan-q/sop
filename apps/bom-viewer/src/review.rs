@@ -402,6 +402,8 @@ impl ReviewStore {
             candidates,
             // Keep the original evidence available to the review report after confirmation.
             differences: row.differences.clone(),
+            sequence: row.sequence.clone(),
+            parent_sequence: row.parent_sequence.clone(),
         }
     }
 

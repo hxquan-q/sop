@@ -136,6 +136,7 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                     others("others.transparent", "半透明", "未选的零件半透明显示", 11, "eye", IsolateShow::Transparent),
                     others("others.wireframe", "线框显示", "未选的零件只显示棱边", 12, "style_wireframe", IsolateShow::Wireframe),
                     command("whole", "显示整机", "取消勾选，显示整机", 13, "isolate_off").on_if(whole_enabled(viewer)),
+                    tool("sop_look", "白模", "palette").pressed(panel.white_model()).on_if(idle),
                 ],
             },
             Group {
@@ -597,6 +598,10 @@ impl Viewer {
             "section.clear" => {
                 close_display_dialog(app);
                 app.run("inspect.section", json!({ "clear": true }))
+            }
+            "sop_look" => {
+                self.toggle_sop_look(app);
+                Ok(serde_json::Value::Null)
             }
             _ if STYLES.contains(&id) => app.run("view.visual_style", json!({ "style": id })),
             _ if id.starts_with("view.") || matches!(id, "inspect.measure" | "occurrence.properties") => {

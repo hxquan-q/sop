@@ -192,6 +192,10 @@ pub struct ViewerMaterial {
     pub state: BomMatchState,
     pub candidates: Vec<BomCandidateGroup>,
     pub differences: Vec<BomDifference>,
+    /// 清单里的层级序号，如 `2.0`、`2.1`；没有层级时为所在行的序号文字。
+    pub sequence: String,
+    /// 上级行的序号，顶层行为空。同一顶层下的各行是同一零件的工序或替代件。
+    pub parent_sequence: Option<String>,
 }
 
 /// 同次导出的只读模型与装配清单。实体数只核对显示文件完整性，不作生产用量。

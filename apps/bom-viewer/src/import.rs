@@ -159,6 +159,8 @@ fn material_rows(lines: Vec<sop_ingest::BomLine>, parts: &[Occurrence]) -> Vec<V
             state: judge.state,
             candidates: judge.candidates,
             differences: judge.differences,
+            sequence: line.sequence,
+            parent_sequence: line.parent_sequence,
         })
         .collect()
 }
@@ -176,6 +178,8 @@ fn part_rows(parts: &[Occurrence]) -> Vec<ViewerMaterial> {
                 name: String::new(),
                 specification: None,
                 qty_product: None,
+                sequence: String::new(),
+                parent_sequence: None,
                 state: BomMatchState::Matched,
                 candidates: vec![BomCandidateGroup {
                     component: part.component_name.clone(),
