@@ -8,6 +8,8 @@ use solidcraft_ui_kit as kit;
 use solidcraft_ui_kit::{BackingTooltipExt as _, checkbox_indeterminate, search_field};
 use sop_model::{BomDifferenceField, BomMatchState, Quantity, ViewerMaterial};
 
+use crate::blocks::BlockBook;
+
 #[path = "colour.rs"]
 mod colour;
 #[path = "count.rs"]
@@ -89,6 +91,7 @@ enum PanelTab {
     #[default]
     List,
     Selected,
+    Blocks,
 }
 
 /// A visible assembly occurrence returned by a 3D marquee drag.
@@ -112,6 +115,18 @@ pub(crate) enum ReviewAction {
     WithdrawRow(u32),
     ClaimRow { bom_row: u32, occurrences: Vec<String> },
     ExportCsv,
+}
+
+/// 模块页签发出的动作，由查看器改模块表并写盘。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BlockAction {
+    Save,
+    Show(usize),
+    Add(usize),
+    Step(usize),
+    Rename(usize, String),
+    Remove(usize),
+    Move(usize, isize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,6 +197,12 @@ pub struct Panel {
     picked: Option<String>,
     lit: Vec<u32>,
     fold: Fold,
+    block_action: Option<BlockAction>,
+    /// 正在改名的模块及其名称草稿。
+    block_rename: Option<(usize, String)>,
+    /// 逐条核对卡片当前的行；None 表示不在卡片里。
+    card: Option<u32>,
+    card_skipped: BTreeSet<u32>,
 }
 
 impl Panel {
@@ -199,6 +220,18 @@ impl Panel {
 
     pub(crate) fn has_bom(&self) -> bool {
         self.bom
+    }
+
+    pub(crate) fn take_block(&mut self) -> Option<BlockAction> {
+        self.block_action.take()
+    }
+
+    pub(crate) fn is_blocks_tab(&self) -> bool {
+        self.tab == PanelTab::Blocks
+    }
+
+    pub(crate) fn card_row(&self) -> Option<u32> {
+        self.card
     }
 
     pub(crate) fn review_changed(&mut self, rows: &[ViewerMaterial], key: u32) {
@@ -320,19 +353,25 @@ impl Panel {
     }
 
     /// 只有选中的实例变了才返回 true。
-    pub fn show(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], picked: Option<&Picked>, picking: bool) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], picked: Option<&Picked>, picking: bool, blocks: &BlockBook) -> bool {
         let t = Tokens::get();
         let inset = egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8);
         egui::Frame::new()
             .inner_margin(inset)
             .show(
                 ui,
-                |ui| if self.counting() { self.counting_panel(ui, rows, !picking && picked.is_none()) } else { self.contents(ui, rows, picked) },
+                |ui| {
+                    if self.counting() {
+                        self.counting_panel(ui, rows, !picking && picked.is_none())
+                    } else {
+                        self.contents(ui, rows, picked, blocks)
+                    }
+                },
             )
             .inner
     }
 
-    fn contents(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], picked: Option<&Picked>) -> bool {
+    fn contents(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], picked: Option<&Picked>, blocks: &BlockBook) -> bool {
         if !self.bom && rows.is_empty() && !self.has_selection() {
             kit::text(ui, "单零件", kit::Text::Inline);
             return false;
@@ -340,8 +379,13 @@ impl Panel {
         let t = Tokens::get();
         let list_tab = format!("{} {}", if self.bom { "物料清单" } else { "零件清单" }, rows.len());
         let combo_tab = if self.has_selection() { format!("已选组合 · {}处", self.selected_positions) } else { "已选组合".to_owned() };
-        let mut tab_index = usize::from(self.tab == PanelTab::Selected);
-        let tab_labels = [list_tab.as_str(), combo_tab.as_str()];
+        let blocks_tab = if blocks.blocks.is_empty() { "模块".to_owned() } else { format!("模块 · {}", blocks.blocks.len()) };
+        let mut tab_index = match self.tab {
+            PanelTab::List => 0,
+            PanelTab::Selected => 1,
+            PanelTab::Blocks => 2,
+        };
+        let tab_labels = [list_tab.as_str(), combo_tab.as_str(), blocks_tab.as_str()];
         ui.push_id("bom-panel-tabs", |ui| {
             kit::segmented(
                 ui,
@@ -351,14 +395,24 @@ impl Panel {
                     small: true,
                     compact: true,
                     proportional: true,
-                    targets: &["bom-tab:list", "bom-tab:selected"],
+                    targets: &["bom-tab:list", "bom-tab:selected", "bom-tab:blocks"],
                     ..Default::default()
                 },
             );
         });
-        self.tab = if tab_index == 1 { PanelTab::Selected } else { PanelTab::List };
+        self.tab = match tab_index {
+            0 => PanelTab::List,
+            1 => PanelTab::Selected,
+            _ => PanelTab::Blocks,
+        };
         if self.tab == PanelTab::Selected {
             return self.selected_page(ui, rows);
+        }
+        if self.tab == PanelTab::Blocks {
+            return self.blocks_page(ui, blocks);
+        }
+        if let Some(key) = self.card {
+            return self.review_card(ui, rows, key);
         }
         let mut changed = false;
         let mut searched = false;
@@ -455,6 +509,11 @@ impl Panel {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if kit::button(ui, "导出核对表", kit::Button::Small).clicked() {
                         self.review = Some(ReviewAction::ExportCsv);
+                    }
+                    let pending = rows.iter().any(|row| row.state == BomMatchState::NeedsReview);
+                    if kit::button(ui, "逐条核对", kit::Button::Enabled(pending)).clicked() {
+                        self.card_skipped.clear();
+                        self.card = self.next_review_row(rows, None, &self.card_skipped);
                     }
                 });
             });
@@ -1031,6 +1090,186 @@ impl Panel {
         changed
     }
 
+    fn next_review_row(&self, rows: &[ViewerMaterial], after: Option<u32>, skipped: &BTreeSet<u32>) -> Option<u32> {
+        let pending: Vec<u32> =
+            rows.iter().filter(|row| row.state == BomMatchState::NeedsReview && !skipped.contains(&row.bom_row)).map(|row| row.bom_row).collect();
+        let start = after.and_then(|target| pending.iter().position(|&key| key == target).map(|i| i + 1)).unwrap_or(0);
+        pending.get(start).copied().or_else(|| pending.first().copied().filter(|_| after.is_some()))
+    }
+
+    fn advance_card(&mut self, rows: &[ViewerMaterial], key: u32) {
+        self.card = self.next_review_row(rows, Some(key), &self.card_skipped);
+        if self.card.is_none() {
+            self.card_skipped.clear();
+        }
+    }
+
+    /// 逐条核对卡片：把清单与模型的分歧逐项摆出来，确认一条就换下一条。
+    fn review_card(&mut self, ui: &mut Ui, rows: &[ViewerMaterial], key: u32) -> bool {
+        let t = Tokens::get();
+        let Some(row) = rows.iter().find(|row| row.bom_row == key) else {
+            self.card = self.next_review_row(rows, None, &self.card_skipped);
+            ui.ctx().request_repaint();
+            return false;
+        };
+        if row.state != BomMatchState::NeedsReview {
+            self.advance_card(rows, key);
+            ui.ctx().request_repaint();
+            return false;
+        }
+        let total = rows.len();
+        let settled = rows.iter().filter(|row| row.state.is_settled()).count();
+        let pending = rows.iter().filter(|row| row.state == BomMatchState::NeedsReview).count();
+        ui.horizontal(|ui| {
+            kit::text(ui, "逐条核对", kit::Text::Inline);
+            kit::text(ui, &format!("已核对 {settled}/{total} · 待复核 {pending}"), kit::Text::Note("card-progress"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::button(ui, "回到清单", kit::Button::Small).clicked() {
+                    self.card = None;
+                    self.card_skipped.clear();
+                }
+            });
+        });
+        ui.separator();
+        let enter = ui.input(|input| input.key_pressed(Key::Enter)) && ui.memory(|m| m.focused().is_none());
+        let can_confirm = !row.candidates.is_empty();
+        ScrollArea::vertical().id_salt("bom-review-card").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = t.space_6;
+            ui.horizontal(|ui| {
+                kit::settings_state_badge(ui, state_label(row.state), kit::SettingsBadgeTone::Warning);
+                kit::text(ui, title(row), kit::Text::Inline);
+            });
+            let subtitle = subtitle(row);
+            if !subtitle.is_empty() {
+                kit::text(ui, &subtitle, kit::Text::Note("card-sub"));
+            }
+            let chain = chain_rows(rows, row.bom_row);
+            let mut meta = format!("第 {} 行 · {}", row.bom_row, quantity(row.qty_product.as_ref()));
+            if !row.sequence.is_empty() {
+                meta = format!("{} · {meta}", row.sequence);
+            }
+            if chain.len() > 1 {
+                meta = format!("{meta} · 同一零件 {} 行，确认时一起确认", chain.len());
+            }
+            kit::text(ui, &meta, kit::Text::Note("card-meta"));
+            ui.add_space(t.space_6);
+            if row.differences.is_empty() {
+                kit::text(ui, &format!("清单与模型一致：{}", differences(row)), kit::Text::Inline);
+            } else {
+                egui::Grid::new("card-diff-table").num_columns(3).spacing([t.space_12, t.space_4]).striped(true).show(ui, |ui| {
+                    kit::text(ui, "字段", kit::Text::Note("card-field"));
+                    kit::text(ui, "物料清单", kit::Text::Note("card-bom"));
+                    kit::text(ui, "模型", kit::Text::Note("card-model"));
+                    ui.end_row();
+                    for difference in &row.differences {
+                        kit::text(ui, difference_field(difference.field), kit::Text::Inline);
+                        kit::text(ui, difference.bom.as_deref().unwrap_or("—"), kit::Text::Inline);
+                        kit::text(ui, difference.model.as_deref().unwrap_or("—"), kit::Text::Inline);
+                        ui.end_row();
+                    }
+                });
+            }
+            for group in &row.candidates {
+                kit::text(
+                    ui,
+                    &format!("模型候选：{} · {} 处 · {}", group.component, group.count, group.reason),
+                    kit::Text::Note("card-candidate"),
+                );
+            }
+            ui.add_space(t.space_8);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                if kit::button(ui, "是同一件，确认匹配", kit::Button::Enabled(can_confirm)).clicked() || (enter && can_confirm) {
+                    self.review = Some(ReviewAction::ConfirmRow(row.bom_row));
+                    self.advance_card(rows, row.bom_row);
+                }
+                if kit::button(ui, "先放着", kit::Button::Small).clicked() {
+                    self.card_skipped.insert(row.bom_row);
+                    self.advance_card(rows, row.bom_row);
+                }
+                if kit::button(ui, "下一条", kit::Button::Small).clicked() {
+                    self.advance_card(rows, row.bom_row);
+                }
+            });
+        });
+        false
+    }
+
+    /// 模块页：已选组合存成命名模块，按顺序逐步显示或合并进已选。
+    fn blocks_page(&mut self, ui: &mut Ui, blocks: &BlockBook) -> bool {
+        let t = Tokens::get();
+        let changed = false;
+        ui.add_space(t.space_4);
+        if kit::button(ui, "把已选组合存为模块", kit::Button::Enabled(self.has_selection())).clicked() {
+            self.block_action = Some(BlockAction::Save);
+        }
+        ui.separator();
+        if blocks.blocks.is_empty() {
+            ui.add_space(t.space_16);
+            kit::text(ui, "还没有模块", kit::Text::Hint("blocks-empty"));
+            kit::text(ui, "先勾选或框选零件，再存为模块", kit::Text::Note("blocks-tip"));
+            return changed;
+        }
+        ScrollArea::vertical().id_salt("bom-blocks-page").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = t.space_6;
+            for (index, block) in blocks.blocks.iter().enumerate() {
+                ui.push_id(&block.id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = t.space_4;
+                        kit::text(ui, &block.name, kit::Text::Inline);
+                        let positions = position_roots(block.paths.iter().map(String::as_str)).len();
+                        kit::text(ui, &format!("{positions} 处"), kit::Text::Note("block-count"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if kit::icon_action(ui, "删除", "close", true, false).clicked() {
+                                self.block_action = Some(BlockAction::Remove(index));
+                            }
+                            if kit::icon_action(ui, "下移", "arrow_right", index + 1 < blocks.blocks.len(), false).clicked() {
+                                self.block_action = Some(BlockAction::Move(index, 1));
+                            }
+                            if kit::icon_action(ui, "上移", "arrow_left", index > 0, false).clicked() {
+                                self.block_action = Some(BlockAction::Move(index, -1));
+                            }
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = t.space_4;
+                        if kit::button(ui, "只看这个", kit::Button::Small).clicked() {
+                            self.block_action = Some(BlockAction::Show(index));
+                        }
+                        if kit::button(ui, "加入已选", kit::Button::Small).clicked() {
+                            self.block_action = Some(BlockAction::Add(index));
+                        }
+                        if kit::button(ui, "看到这一步", kit::Button::Small).clicked() {
+                            self.block_action = Some(BlockAction::Step(index));
+                        }
+                        if kit::button(ui, "改名", kit::Button::Small).clicked() {
+                            self.block_rename = match self.block_rename.take() {
+                                Some((at, _)) if at == index => None,
+                                _ => Some((index, block.name.clone())),
+                            };
+                        }
+                    });
+                    if self.block_rename.as_ref().is_some_and(|(at, _)| *at == index) {
+                        ui.horizontal(|ui| {
+                            let (_, mut name) = self.block_rename.take().unwrap();
+                            let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
+                            let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                            if kit::button(ui, "保存名称", kit::Button::Small).clicked() || enter {
+                                if !name.trim().is_empty() {
+                                    self.block_action = Some(BlockAction::Rename(index, name));
+                                }
+                            } else {
+                                self.block_rename = Some((index, name));
+                            }
+                        });
+                    }
+                });
+            }
+            ui.add_space(t.space_4);
+        });
+        changed
+    }
+
     fn total(&mut self, row: &ViewerMaterial) -> (usize, usize) {
         *self.totals.entry(row.bom_row).or_insert_with(|| {
             let paths = occurrences(row);
@@ -1121,6 +1360,43 @@ impl Panel {
     /// 去重后的选中实例完整 ID。空集表示整机。
     pub fn paths(&self) -> BTreeSet<String> {
         self.selected_paths.clone()
+    }
+
+    /// 用一组实例替换当前选择（模块的「只看」「加入」「看到这一步」都走这里）。
+    pub(crate) fn set_selection_paths(&mut self, rows: &[ViewerMaterial], paths: &[String]) -> bool {
+        let mut next: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        let mut extra: BTreeMap<String, String> = BTreeMap::new();
+        for path in paths {
+            if rows_of(rows, path).is_empty() {
+                let name = self
+                    .extra_selection
+                    .names
+                    .get(path)
+                    .cloned()
+                    .or_else(|| path.rsplit('/').next()?.parse().ok().and_then(|id| self.name_of(id)).map(str::to_owned))
+                    .or_else(|| path.strip_prefix("body:").map(str::to_owned))
+                    .unwrap_or_else(|| path.clone());
+                extra.insert(path.clone(), name);
+                continue;
+            }
+            for key in rows_of(rows, path) {
+                let Some(row) = rows.iter().find(|row| row.bom_row == key) else { continue };
+                if occurrences(row).contains(&path.as_str()) {
+                    let chosen = next.entry(key).or_default();
+                    if !chosen.contains(path) {
+                        chosen.push(path.clone());
+                    }
+                }
+            }
+        }
+        let changed = next != self.selection || extra != self.extra_selection.names;
+        if changed {
+            self.push_history();
+            self.selection = next;
+            self.extra_selection.names = extra;
+            self.refresh_selection(None);
+        }
+        changed
     }
 
     pub fn selection_shown(&mut self) {
@@ -2012,6 +2288,17 @@ fn short_difference(row: &ViewerMaterial) -> String {
     if row.differences.len() > 1 { format!("{text} +{}", row.differences.len() - 1) } else { text }
 }
 
+fn difference_field(field: BomDifferenceField) -> &'static str {
+    match field {
+        BomDifferenceField::DrawingNo => "图号",
+        BomDifferenceField::Revision => "版次",
+        BomDifferenceField::Name => "名称",
+        BomDifferenceField::Specification => "规格",
+        BomDifferenceField::Count => "件数",
+        BomDifferenceField::Contested => "共用零件",
+    }
+}
+
 pub(crate) fn differences(row: &ViewerMaterial) -> String {
     if row.differences.is_empty() {
         let reasons: BTreeSet<&str> = row.candidates.iter().map(|group| group.reason.as_str()).collect();
@@ -2072,7 +2359,7 @@ pub(crate) mod tests {
         assert!(!panel.begin_count(&[], None));
         assert!(panel.count_search.is_none());
         let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
-            assert!(!panel.show(ui, &[], None, false));
+            assert!(!panel.show(ui, &[], None, false, &BlockBook::default()));
         });
         output.textures_delta.clear();
         let labels: Vec<_> = output
@@ -2578,7 +2865,7 @@ pub(crate) mod tests {
             };
             let mut output = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    panel.show(ui, &rows, None, false);
+                    panel.show(ui, &rows, None, false, &BlockBook::default());
                 });
             });
             output.textures_delta.clear();
@@ -2620,7 +2907,7 @@ pub(crate) mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    panel.show(ui, &rows, None, false);
+                    panel.show(ui, &rows, None, false, &BlockBook::default());
                 });
             });
             output.textures_delta.clear();
@@ -2660,5 +2947,100 @@ pub(crate) mod tests {
         );
         run_frame(&mut panel, Vec::new());
         assert!(!panel.is_selected_tab(), "clicking 物料清单 tab must switch back");
+    }
+
+    #[test]
+    fn blocks_tab_switches_and_emits_module_actions() {
+        let rows = [material(1, "AB-1", "盖板", &["1", "2"]), material(2, "CD-1", "支架", &["3"])];
+        let mut panel = Panel::new(true);
+        panel.toggle_row(&rows[1]);
+        let mut book = BlockBook::default();
+        book.add(vec!["3".into()]);
+        let ctx = egui::Context::default();
+        let run = |panel: &mut Panel, events: Vec<egui::Event>| {
+            solidcraft_ui_egui::scenario::clear_handles();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    panel.show(ui, &rows, None, false, &book);
+                });
+            });
+            output.textures_delta.clear();
+        };
+        let click = |panel: &mut Panel, target: &str| {
+            run(panel, Vec::new());
+            let pos = solidcraft_ui_egui::scenario::handle_at(target).unwrap_or_else(|| panic!("missing target {target}"));
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                run(panel, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            run(panel, Vec::new());
+        };
+        click(&mut panel, "bom-tab:blocks");
+        assert!(panel.is_blocks_tab());
+        click(&mut panel, "dialog:button::把已选组合存为模块");
+        assert_eq!(panel.take_block(), Some(BlockAction::Save));
+        click(&mut panel, "dialog:button::只看这个");
+        assert_eq!(panel.take_block(), Some(BlockAction::Show(0)));
+        click(&mut panel, "dialog:button::加入已选");
+        assert_eq!(panel.take_block(), Some(BlockAction::Add(0)));
+        click(&mut panel, "dialog:button::看到这一步");
+        assert_eq!(panel.take_block(), Some(BlockAction::Step(0)));
+        click(&mut panel, "bom-tab:list");
+        assert!(!panel.is_blocks_tab());
+
+        assert!(panel.set_selection_paths(&rows, &["1".into(), "3".into(), "7/9".into()]));
+        assert_eq!(shown(&panel), ["1", "3", "7/9"]);
+        assert_eq!(panel.extra_selected()["7/9"], "7/9");
+        assert!(!panel.set_selection_paths(&rows, &["1".into(), "3".into(), "7/9".into()]));
+    }
+
+    #[test]
+    fn review_card_confirms_rows_and_steps_over_skipped() {
+        let mut rows = [material(1, "AB-1", "盖板", &["1"]), material(2, "CD-1", "支架", &["2"]), material(3, "EF-1", "销", &["3"])];
+        rows[2].state = BomMatchState::Matched;
+        let mut panel = Panel::new(true);
+        let ctx = egui::Context::default();
+        let run = |panel: &mut Panel, rows: &[ViewerMaterial], events: Vec<egui::Event>| {
+            solidcraft_ui_egui::scenario::clear_handles();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    panel.show(ui, rows, None, false, &BlockBook::default());
+                });
+            });
+            output.textures_delta.clear();
+        };
+        let click = |panel: &mut Panel, rows: &[ViewerMaterial], target: &str| {
+            run(panel, rows, Vec::new());
+            let pos = solidcraft_ui_egui::scenario::handle_at(target).unwrap_or_else(|| panic!("missing target {target}"));
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                run(panel, rows, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            run(panel, rows, Vec::new());
+        };
+        click(&mut panel, &rows, "dialog:button::逐条核对");
+        assert_eq!(panel.card_row(), Some(1));
+        run(
+            &mut panel,
+            &rows,
+            vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        assert_eq!(panel.take_review(), Some(ReviewAction::ConfirmRow(1)));
+        assert_eq!(panel.card_row(), Some(2), "Enter confirms the row and moves on");
+        rows[0].state = BomMatchState::Confirmed;
+        click(&mut panel, &rows, "dialog:button::先放着");
+        assert_eq!(panel.card_row(), None, "the only pending row was set aside");
+        click(&mut panel, &rows, "dialog:button::逐条核对");
+        assert_eq!(panel.card_row(), Some(2), "set-aside rows come back on the next pass");
     }
 }

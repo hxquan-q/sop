@@ -18,7 +18,8 @@ use solidcraft_ui_egui::{SolveApp, dialogs, timeline, viewer};
 use solidcraft_ui_kit::{self as kit, BackingTooltipExt as _, Container, Item, Menu, MenuAnchor};
 use sop_model::{BomCandidateGroup, BomMatchState, ViewerMaterial, ViewerSnapshot};
 
-use crate::panel::{BoxHit, Panel, Picked, ReviewAction, ViewRequest, position_roots, rows_of};
+use crate::blocks::{self, BlockBook};
+use crate::panel::{BlockAction, BoxHit, Panel, Picked, ReviewAction, ViewRequest, position_roots, rows_of};
 use crate::{TITLE, art, import, review, ribbon, start, viewbook};
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 
@@ -185,6 +186,8 @@ pub struct Viewer {
     workspace_dir: PathBuf,
     workspace_saved: Option<(String, Vec<u8>)>,
     workspace_at: f64,
+    blocks: BlockBook,
+    blocks_dir: PathBuf,
 }
 
 /// A picture being saved: the window shows the view alone, is drawn, and is captured.
@@ -269,6 +272,8 @@ impl Viewer {
             workspace_dir: snapshot::workspace_dir(),
             workspace_saved: None,
             workspace_at: f64::NEG_INFINITY,
+            blocks: BlockBook::default(),
+            blocks_dir: blocks::dir(),
         }
     }
 
@@ -512,6 +517,7 @@ impl Viewer {
         // A drawing reopened comes back as it was left: selection, colours, notes, view.
         let step = self.source.as_ref().map(|source| source.assembly.sha256.clone()).unwrap_or_default();
         self.pending_workspace = snapshot::read(&self.workspace_file(&step)).ok().filter(|view| view.step_sha256 == step);
+        self.blocks = BlockBook::load(&self.blocks_dir, &step);
         if let Some(error) = &self.review_error {
             app.set_status(format!("历史核对记录未加载：{error}"), true);
         } else if let Some(error) = &self.viewbook_error {
@@ -536,6 +542,7 @@ impl Viewer {
         self.batch_export = None;
         self.pending_workspace = None;
         self.workspace_saved = None;
+        self.blocks = BlockBook::default();
         self.claim = None;
         self.claimed_rows.clear();
         self.face_ray = None;
@@ -2229,6 +2236,76 @@ impl Viewer {
         app.set_status(error, true);
     }
 
+    fn save_blocks(&mut self, app: &mut SolveApp) {
+        let Some(source) = self.source.as_ref() else { return };
+        let step = source.assembly.sha256.clone();
+        if let Err(error) = self.blocks.save(&self.blocks_dir, &step) {
+            app.set_status(error, true);
+        }
+    }
+
+    fn apply_block(&mut self, app: &mut SolveApp, action: BlockAction) {
+        match action {
+            BlockAction::Save => {
+                let paths: Vec<String> = self.panel.paths().into_iter().collect();
+                if paths.is_empty() {
+                    return;
+                }
+                let index = self.blocks.add(paths);
+                let (name, positions) = {
+                    let block = &self.blocks.blocks[index];
+                    (block.name.clone(), position_roots(block.paths.iter().map(String::as_str)).len())
+                };
+                self.save_blocks(app);
+                app.set_status(format!("已把 {positions} 处存为{name}"), false);
+            }
+            BlockAction::Show(index) => {
+                let Some(block) = self.blocks.blocks.get(index) else { return };
+                let paths = block.paths.clone();
+                self.panel.set_selection_paths(&self.rows, &paths);
+                self.update_selection(app, true);
+            }
+            BlockAction::Add(index) => {
+                let Some(block) = self.blocks.blocks.get(index) else { return };
+                let mut paths: Vec<String> = self.panel.paths().into_iter().collect();
+                for path in &block.paths {
+                    if !paths.contains(path) {
+                        paths.push(path.clone());
+                    }
+                }
+                self.panel.set_selection_paths(&self.rows, &paths);
+                self.update_selection(app, true);
+            }
+            BlockAction::Step(index) => {
+                let mut paths: Vec<String> = Vec::new();
+                for block in self.blocks.blocks.iter().take(index + 1) {
+                    for path in &block.paths {
+                        if !paths.contains(path) {
+                            paths.push(path.clone());
+                        }
+                    }
+                }
+                self.panel.set_selection_paths(&self.rows, &paths);
+                self.update_selection(app, true);
+            }
+            BlockAction::Move(index, delta) => {
+                if self.blocks.shift(index, delta) {
+                    self.save_blocks(app);
+                }
+            }
+            BlockAction::Remove(index) => {
+                if self.blocks.remove(index) {
+                    self.save_blocks(app);
+                }
+            }
+            BlockAction::Rename(index, name) => {
+                if self.blocks.rename(index, &name) {
+                    self.save_blocks(app);
+                }
+            }
+        }
+    }
+
     fn update_selection(&mut self, app: &mut SolveApp, changed: bool) -> bool {
         if let Some(action) = self.panel.take_review() {
             if let Err(error) = self.review_action(app, action) {
@@ -2600,7 +2677,11 @@ impl viewer::Viewer for Viewer {
         }
         let counting = self.panel.counting();
         let picked_part = if self.box_pending.is_some() { None } else { picked(app) };
-        let changed = self.panel.show(ui, &self.rows, picked_part.as_ref(), app.viewport.picking_part());
+        let changed = self.panel.show(ui, &self.rows, picked_part.as_ref(), app.viewport.picking_part(), &self.blocks);
+        if let Some(action) = self.panel.take_block() {
+            self.apply_block(app, action);
+            ui.ctx().request_repaint();
+        }
         if self.update_selection(app, changed) {
             if counting && !self.panel.counting() && self.display_error.is_none() {
                 app.fit_view();
