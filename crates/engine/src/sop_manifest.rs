@@ -112,7 +112,19 @@ pub(crate) fn with_snapshot<R>(s: &mut Session, use_snapshot: impl FnOnce(&Sessi
     let occurrences: HashMap<_, _> = doc.occurrences.iter().map(|o| (o.id, o)).collect();
     let mut warnings = Vec::new();
     for result in &s.model.results {
-        for note in result.error.iter().chain(&result.warning) {
+        if let Some(error) = &result.error {
+            warnings.push(format!("feature {}: {error}", result.id));
+        }
+        if let Some(report) = result.import_report.as_deref() {
+            let current = report.current();
+            if !current.issues.is_empty() {
+                for issue in &current.issues {
+                    warnings.push(format!("feature {}: {}", result.id, issue.detail));
+                }
+            } else if let Some(note) = &result.warning {
+                warnings.push(format!("feature {}: {note}", result.id));
+            }
+        } else if let Some(note) = &result.warning {
             warnings.push(format!("feature {}: {note}", result.id));
         }
     }
@@ -579,5 +591,49 @@ mod tests {
         let before = s.doc.clone();
         assert!(snapshot(&mut s).unwrap_err().to_string().contains("manifest traversal limits"));
         assert!(Arc::ptr_eq(&before, &s.doc));
+    }
+
+    #[test]
+    fn sop_manifest_lists_every_import_report_issue_without_truncating() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 3, "height": 4}));
+        let issues = [
+            (solidcraft_kernel::IssueKind::File, "property `AG` has no text value; skipped (×2)"),
+            (solidcraft_kernel::IssueKind::File, "property `AREA` has no text value; skipped (×20)"),
+            (solidcraft_kernel::IssueKind::File, "property `CAREA` has no text value; skipped (×14)"),
+            (solidcraft_kernel::IssueKind::File, "property `DENSITY` has no text value; skipped"),
+            (solidcraft_kernel::IssueKind::ImportedAsSurfaces, "solid 'Lid': imported as surfaces: the outer shell is not closed"),
+        ]
+        .into_iter()
+        .map(|(kind, detail)| solidcraft_kernel::ImportIssue {
+            kind,
+            item: None,
+            part: String::new(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: detail.into(),
+        })
+        .collect();
+        let feature = &mut s.model.results[0];
+        let fid = feature.id;
+        feature.warning = Some(
+            "property `AG` has no text value; skipped (×2); property `AREA` has no text value; skipped (×20); property `CAREA` has no text value; skipped (×14) (+2 more)".into(),
+        );
+        feature.import_report = Some(Arc::new(solidcraft_kernel::ImportReport {
+            parts: 1,
+            solids: 0,
+            issues,
+            single_root: false,
+            split_edges: 0,
+            checks: Default::default(),
+        }));
+        let manifest = snapshot(&mut s).unwrap();
+        assert_eq!(manifest.warnings.len(), 5);
+        assert!(manifest.warnings.iter().all(|w| !w.contains("(+")));
+        assert_eq!(
+            manifest.warnings[4],
+            format!("feature {fid}: solid 'Lid': imported as surfaces: the outer shell is not closed")
+        );
     }
 }
