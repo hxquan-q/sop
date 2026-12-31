@@ -164,11 +164,24 @@ impl Panel {
             .collect()
     }
 
-    pub(crate) fn restore_label_offsets(&mut self, offsets: &[ViewerLabelOffset], source: &crate::import::Assembly) -> Result<(), String> {
+    /// `rows_map` 把保存时的行号映到重排后当前行号；当前清单已没有该行时跳过它的标注偏移。
+    pub(crate) fn restore_label_offsets(
+        &mut self,
+        offsets: &[ViewerLabelOffset],
+        source: &crate::import::Assembly,
+        rows: &[ViewerMaterial],
+        rows_map: &BTreeMap<u32, u32>,
+    ) -> Result<(), String> {
         let mut restored = BTreeMap::new();
         for entry in offsets {
             let (key, offset) = match entry {
-                ViewerLabelOffset::Row { row, offset } => (OffsetKey::Row(*row), *offset),
+                ViewerLabelOffset::Row { row, offset } => {
+                    let row = rows_map.get(row).copied().unwrap_or(*row);
+                    if !rows.iter().any(|material| material.bom_row == row) {
+                        continue;
+                    }
+                    (OffsetKey::Row(row), *offset)
+                }
                 ViewerLabelOffset::Body { name, offset } => (OffsetKey::Target(Target::Body(name.clone())), *offset),
                 ViewerLabelOffset::Placement { placement, offset } => {
                     source.check_placement(placement)?;

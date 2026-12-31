@@ -273,6 +273,12 @@ impl Panel {
         self.palette.white_model
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_colour(&mut self, path: &str) -> Option<[u8; 3]> {
+        let ids = crate::import::path_ids(path).ok()?;
+        self.colour_table().ok()?.get(&ids).copied()
+    }
+
     pub fn set_white_model(&mut self, on: bool) {
         self.palette.white_model = on;
         self.palette.dirty = true;

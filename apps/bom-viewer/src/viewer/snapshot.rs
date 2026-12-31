@@ -322,13 +322,15 @@ impl Viewer {
             focus = Focus::restore(&source.assembly, display)?;
             panel.restore_styles(&self.rows, display, &resolved.rows)?;
             panel.restore_notes(&display.notes, &source.assembly, app)?;
-            panel.restore_label_offsets(&display.label_offsets, &source.assembly)?;
+            panel.restore_label_offsets(&display.label_offsets, &source.assembly, &self.rows, &resolved.rows)?;
             others = match display.others {
                 ViewerOthers::Hidden => IsolateShow::Hidden,
                 ViewerOthers::Transparent => IsolateShow::Transparent,
                 ViewerOthers::Wireframe => IsolateShow::Wireframe,
             };
         }
+        // The white model must be on before the colours are refreshed so the restored view starts right.
+        panel.set_white_model(view.display.as_ref().is_some_and(|display| display.white_model));
         // Keep the current panel and visibility until all names and kernel updates succeed.
         let paths = focus.paths(&panel);
         let visibility = app.session.visibility.clone();
@@ -386,7 +388,6 @@ impl Viewer {
         if let Some(display) = &view.display {
             app.ui.visual_style = display.style;
         }
-        self.panel.set_white_model(view.display.as_ref().is_some_and(|display| display.white_model));
         self.saved_style = None;
         self.block_step = false;
         self.step_auto = None;

@@ -734,6 +734,7 @@ impl Viewer {
         } else if self.panel.has_selection() && self.focus.transparent() != (app.preferences.isolate_others == IsolateShow::Transparent) {
             self.refresh_background(app);
         } else if !self.focus.transparent() && app.session.visibility.before_isolate.is_none() && !self.shown.is_empty() {
+            self.end_block_step(app);
             self.return_to_group(app);
             self.panel.clear();
             if let Err(error) = self.focus.reset(app) {
@@ -1181,7 +1182,7 @@ impl Viewer {
                     .panel
                     .selected()
                     .iter()
-                    .filter(|(r, _)| **r != key)
+                    .filter(|(r, _)| !affected.contains(r))
                     .flat_map(|(_, paths)| paths)
                     .chain(self.panel.extra_selection())
                     .chain(claimed_paths)
@@ -1262,7 +1263,7 @@ impl Viewer {
                             self.claimed_rows.remove(k);
                             self.rows[index].candidates.clear();
                             self.rows[index].state = BomMatchState::NotFound;
-                        } else {
+                        } else if self.rows[index].state == BomMatchState::Confirmed {
                             self.rows[index].state = BomMatchState::NeedsReview;
                         }
                     }
@@ -2429,7 +2430,13 @@ impl Viewer {
         close_display_dialog(app);
         self.box_pending = None;
         app.session.selection.clear();
-        self.focus.reset_scope();
+        // Clear translucent isolation, whole-assembly references and hidden lists so earlier modules
+        // stay in the view as white instead of being re-isolated or muted by the next frame.
+        if let Err(error) = self.focus.reset(app) {
+            self.display_failed(app, error);
+            return;
+        }
+        self.focus.sync_panel(&mut self.panel);
         app.preferences.isolate_others = IsolateShow::Hidden;
         if let Err(error) = context::isolate(app, &visible) {
             self.display_failed(app, error);
@@ -4341,6 +4348,87 @@ mod tests {
         assert_eq!(v.rows[2].state, BomMatchState::NotFound);
         assert!(v.rows[2].candidates.is_empty());
         assert!(v.panel.selected().is_empty(), "the selection of every chain row is released");
+        assert!(lab.h.app.session.visibility.before_isolate.is_none(), "the view is no longer isolated to the withdrawn parts");
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawing_in_memory_keeps_matched_rows_matched() -> Result<(), String> {
+        let mut h = Harness::new();
+        art::install(&h.ctx);
+        h.app.home.open = false;
+        let first = h.app.run("component.create", json!({"name":"Collar"}))?["occurrence"].as_u64().ok_or("collar")?.to_string();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0]}))?;
+        let mut v = Viewer::new(art::Pictures::load(&h.ctx)?);
+        v.bom = Some(PathBuf::from("example.xlsx"));
+        let mut lost = material(8, "B", "销", &[]);
+        lost.state = BomMatchState::NotFound;
+        lost.candidates.clear();
+        lost.sequence = "2.0".into();
+        lost.part_no = "P-B".into();
+        let mut matched = material(9, "B", "销", &[&first]);
+        matched.state = BomMatchState::Matched;
+        matched.sequence = "2.1".into();
+        matched.parent_sequence = Some("2.0".into());
+        matched.part_no = "P-B".into();
+        v.show(&mut h.app, vec![lost, matched], json!({}));
+        h.app.fit_view();
+        v.review_action(&mut h.app, ReviewAction::ClaimRow { bom_row: 8, occurrences: vec![first.clone()] })?;
+        assert_eq!(v.rows[0].state, BomMatchState::Confirmed);
+        assert_eq!(v.rows[1].state, BomMatchState::Matched);
+        v.review_action(&mut h.app, ReviewAction::WithdrawRow(8))?;
+        assert_eq!(v.rows[0].state, BomMatchState::NotFound);
+        assert_eq!(v.rows[1].state, BomMatchState::Matched, "a matched sibling row keeps its state");
+        Ok(())
+    }
+
+    #[test]
+    fn block_steps_from_transparent_or_assembly_modes_keep_earlier_modules_visible_as_white() -> Result<(), String> {
+        for prior in ["transparent", "assembly"] {
+            let mut lab = Lab::open()?;
+            let first = lab.first.clone();
+            let second = lab.second.clone();
+            lab.adopt(vec![material(1, "D-01", "圆柱", &[&first]), material(2, "D-02", "圆柱", &[&second])], Some(&"ab".repeat(32)));
+            {
+                let mut v = lab.viewer.borrow_mut();
+                v.viewport = [1280, 720];
+                assert!(select_part(&mut v, 0));
+                if prior == "transparent" {
+                    lab.h.app.preferences.isolate_others = IsolateShow::Transparent;
+                    v.update_selection(&mut lab.h.app, true);
+                    assert!(v.focus.transparent(), "a translucent isolate is the starting point");
+                } else {
+                    v.update_selection(&mut lab.h.app, true);
+                    v.context_command(&mut lab.h.app, "assembly");
+                    assert!(v.focus.mode == Mode::Assembly, "whole-assembly reference is the starting point");
+                }
+                let mut book = BlockBook::default();
+                book.add(vec![first.clone()]);
+                book.add(vec![second.clone()]);
+                v.blocks = book;
+                v.apply_block(&mut lab.h.app, BlockAction::Step(1));
+            }
+            // One follow frame must not re-isolate or mute the earlier module.
+            let viewer = lab.viewer.clone();
+            let raw = egui::RawInput { events: Vec::new(), ..Default::default() };
+            lab.h
+                .ctx
+                .run_ui(raw, |ui| viewer.borrow_mut().follow(&mut lab.h.app, ui.ctx()))
+                .textures_delta
+                .clear();
+            let mut v = lab.viewer.borrow_mut();
+            assert!(v.block_step, "{prior}");
+            assert!(v.panel.white_model(), "{prior}");
+            assert_eq!(v.shown, BTreeSet::from([first.clone(), second.clone()]), "{prior}: earlier and current modules stay visible");
+            assert_eq!(v.panel.test_colour(&first), Some([245, 246, 248]), "{prior}: an earlier module is white");
+            let coloured = v.panel.test_colour(&second);
+            assert!(coloured.is_some_and(|rgb| rgb != [245, 246, 248]), "{prior}: the current module is coloured");
+            assert!(lab.h.app.session.visibility.before_isolate.is_some(), "{prior}: the step stays isolated");
+            let visible = lab.h.app.session.body_visibility();
+            let world = lab.h.app.session.world_state().map_err(|e| e.to_string())?;
+            let shown = world.bodies.iter().filter(|body| visible(&body.name)).count();
+            assert!(shown >= 2, "{prior}: earlier and current modules stay visible in the viewport");
+        }
         Ok(())
     }
 
