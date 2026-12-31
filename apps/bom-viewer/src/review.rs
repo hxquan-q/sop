@@ -26,6 +26,21 @@ pub(crate) struct ReviewDecision {
     pub(crate) part_no: String,
     pub(crate) verdict: ReviewVerdict,
     pub(crate) updated_at_ms: u64,
+    /// The row's own content. A decision follows its row to a re-saved list, never to a changed row.
+    pub(crate) row_sha256: Option<String>,
+}
+
+/// Decisions that followed their rows into a changed BOM, and those left for review.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Carried {
+    pub(crate) kept: usize,
+    pub(crate) dropped: usize,
+}
+
+/// What one BOM row says, apart from how it matched the drawing.
+fn row_digest(row: &ViewerMaterial) -> Result<String, String> {
+    let text = serde_json::to_vec(&json!([row.part_no, row.drawing_no, row.name, row.specification, row.qty_product])).map_err(|e| e.to_string())?;
+    Ok(DesignLink::file_digest(&text))
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +127,9 @@ impl ReviewDecision {
         let mut record = json!({
             "bom_row": self.bom_row, "part_no": self.part_no, "updated_at_ms": self.updated_at_ms
         });
+        if let Some(hash) = &self.row_sha256 {
+            record["row_sha256"] = json!(hash);
+        }
         match &self.verdict {
             ReviewVerdict::Confirmed => record["verdict"] = json!("confirmed"),
             ReviewVerdict::Claimed { occurrences, note } => {
@@ -136,7 +154,8 @@ impl ReviewDecision {
             }
             _ => return Err(format!("第 {bom_row} 行核对方式无效")),
         };
-        Ok(Self { bom_row, part_no, verdict, updated_at_ms })
+        let row_sha256 = record.get("row_sha256").and_then(Value::as_str).map(str::to_owned);
+        Ok(Self { bom_row, part_no, verdict, updated_at_ms, row_sha256 })
     }
 }
 
@@ -174,6 +193,78 @@ impl ReviewStore {
         let identity = json!([self.step_sha256, self.bom_sha256]).to_string();
         let digest = DesignLink::file_digest(identity.as_bytes());
         dir.join(format!("{digest}.json"))
+    }
+
+    /// Whether the reviews directory already holds decisions for exactly this drawing and list.
+    pub(crate) fn exists_in_dir(dir: &Path, step_sha256: &str, bom_sha256: Option<&str>) -> bool {
+        Self::empty(step_sha256, bom_sha256).path(dir).is_file()
+    }
+
+    /// Decisions from other saved versions of the same drawing's list. A row whose own content is
+    /// unchanged keeps its decision; a row that changed is left for review. The newest list wins.
+    pub(crate) fn carry_from_dir(dir: &Path, step_sha256: &str, bom_sha256: Option<&str>, rows: &[ViewerMaterial]) -> Result<(Self, Carried), String> {
+        let mut store = Self::empty(step_sha256, bom_sha256);
+        let own = store.path(dir);
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((store, Carried::default())),
+            Err(e) => return Err(format!("读取核对记录目录失败，{}，{e}", dir.display())),
+        };
+        let mut files: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") || path.is_symlink() || path == own {
+                    return None;
+                }
+                Some((entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), path))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let digests: Vec<Option<String>> = rows.iter().map(|row| row_digest(row).ok()).collect();
+        let mut seen = 0usize;
+        for (_, path) in files {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            if bytes.len() as u64 > MAX_BYTES as u64 {
+                continue;
+            }
+            let Ok(data) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            if data["version"].as_u64() != Some(VERSION) || data["step_sha256"].as_str() != Some(step_sha256) {
+                continue;
+            }
+            let Some(records) = data["decisions"].as_array() else { continue };
+            for item in records {
+                seen += 1;
+                let Ok(mut decision) = ReviewDecision::decode(item) else { continue };
+                let found = match &decision.row_sha256 {
+                    Some(hash) => {
+                        let mut hits = rows.iter().enumerate().filter(|(i, _)| digests[*i].as_deref() == Some(hash.as_str()));
+                        match (hits.next(), hits.next()) {
+                            (Some((i, _)), None) => Some(i),
+                            _ => None,
+                        }
+                    }
+                    None => {
+                        let mut hits = rows.iter().enumerate().filter(|(_, row)| row.part_no == decision.part_no);
+                        match (hits.next(), hits.next()) {
+                            (Some((i, _)), None) => Some(i),
+                            _ => None,
+                        }
+                    }
+                };
+                let Some(i) = found else { continue };
+                let row = &rows[i];
+                if store.decisions.contains_key(&row.bom_row) {
+                    continue;
+                }
+                decision.bom_row = row.bom_row;
+                decision.part_no.clone_from(&row.part_no);
+                decision.row_sha256 = digests[i].clone();
+                store.decisions.insert(row.bom_row, decision);
+            }
+        }
+        let kept = store.decisions.len();
+        Ok((store, Carried { kept, dropped: seen.saturating_sub(kept) }))
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -246,7 +337,7 @@ impl ReviewStore {
     fn record(&mut self, row: &ViewerMaterial, verdict: ReviewVerdict) -> Result<(), String> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("系统时间无效，{e}"))?;
         let updated_at_ms = u64::try_from(time.as_millis()).map_err(|_| "核对时间超出范围")?;
-        let decision = ReviewDecision { bom_row: row.bom_row, part_no: row.part_no.clone(), verdict, updated_at_ms };
+        let decision = ReviewDecision { bom_row: row.bom_row, part_no: row.part_no.clone(), verdict, updated_at_ms, row_sha256: Some(row_digest(row)?) };
         self.decisions.insert(row.bom_row, decision);
         Ok(())
     }

@@ -215,6 +215,9 @@ impl Host {
 impl eframe::App for Host {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let requested = ctx.input(|i| i.viewport().close_requested());
+        if requested {
+            self.viewer.borrow_mut().flush_workspace(&mut self.shell);
+        }
         let saving = self.viewer.borrow().saving_picture();
         let saved = self.viewer.borrow_mut().poll_picture_write(&mut self.shell, ctx);
         if self.closing.is_none() && ready_to_close(ctx, &mut self.close_after_picture, requested, saving, saved) {

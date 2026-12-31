@@ -16,7 +16,7 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{SolveApp, dialogs, timeline, viewer};
 use solidcraft_ui_kit::{self as kit, BackingTooltipExt as _, Container, Item, Menu, MenuAnchor};
-use sop_model::{BomCandidateGroup, BomMatchState, ViewerMaterial};
+use sop_model::{BomCandidateGroup, BomMatchState, ViewerMaterial, ViewerSnapshot};
 
 use crate::panel::{BoxHit, Panel, Picked, ReviewAction, ViewRequest, position_roots, rows_of};
 use crate::{TITLE, art, import, review, ribbon, start, viewbook};
@@ -178,6 +178,11 @@ pub struct Viewer {
     writing: Option<Worker<Result<PathBuf, String>>>,
     pub art: art::Pictures,
     pub ribbon: ribbon::State,
+    /// The working state last stored for this drawing; an open one is restored first.
+    pending_workspace: Option<ViewerSnapshot>,
+    workspace_dir: PathBuf,
+    workspace_saved: Option<(String, Vec<u8>)>,
+    workspace_at: f64,
 }
 
 /// A picture being saved: the window shows the view alone, is drawn, and is captured.
@@ -257,6 +262,10 @@ impl Viewer {
             writing: None,
             art,
             ribbon: ribbon::State::default(),
+            pending_workspace: None,
+            workspace_dir: snapshot::workspace_dir(),
+            workspace_saved: None,
+            workspace_at: f64::NEG_INFINITY,
         }
     }
 
@@ -448,14 +457,28 @@ impl Viewer {
     pub fn adopt(&mut self, app: &mut SolveApp, materials: import::Materials, report: Option<serde_json::Value>) {
         let source = materials.source;
         let baseline = materials.rows;
-        let (loaded_store, load_err) = match self.reviews_dir.as_deref() {
-            Some(dir) => match review::ReviewStore::load_from_dir(dir, &source.assembly.sha256, source.bom_sha256.as_deref())
-                .and_then(|store| store.validate_for(&source, &baseline).map(|()| store))
-            {
-                Ok(store) => (Some(store), None),
-                Err(error) => (None, Some(error)),
-            },
-            None => (Some(review::ReviewStore::empty(&source.assembly.sha256, source.bom_sha256.as_deref())), None),
+        let (loaded_store, load_err, carried) = match self.reviews_dir.as_deref() {
+            Some(dir) => {
+                let step = source.assembly.sha256.as_str();
+                let bom = source.bom_sha256.as_deref();
+                let loaded = review::ReviewStore::load_from_dir(dir, step, bom)
+                    .and_then(|store| store.validate_for(&source, &baseline).map(|()| store));
+                match loaded {
+                    Ok(store) if store.decisions().is_empty() && !review::ReviewStore::exists_in_dir(dir, step, bom) => {
+                        // The list was edited: decisions follow the rows that did not change.
+                        match review::ReviewStore::carry_from_dir(dir, step, bom, &baseline) {
+                            Ok((store, carried)) => match store.validate_for(&source, &baseline) {
+                                Ok(()) => (Some(store), None, Some(carried)),
+                                Err(error) => (None, Some(error), None),
+                            },
+                            Err(error) => (None, Some(error), None),
+                        }
+                    }
+                    Ok(store) => (Some(store), None, None),
+                    Err(error) => (None, Some(error), None),
+                }
+            }
+            None => (Some(review::ReviewStore::empty(&source.assembly.sha256, source.bom_sha256.as_deref())), None, None),
         };
         let display_rows = match &loaded_store {
             Some(store) => store.projected_rows(&baseline),
@@ -483,10 +506,16 @@ impl Viewer {
         self.claimed_rows = claimed;
         self.viewbook = loaded_book;
         self.viewbook_error = book_err;
+        // A drawing reopened comes back as it was left: selection, colours, notes, view.
+        let step = self.source.as_ref().map(|source| source.assembly.sha256.clone()).unwrap_or_default();
+        self.pending_workspace = snapshot::read(&self.workspace_file(&step)).ok().filter(|view| view.step_sha256 == step);
         if let Some(error) = &self.review_error {
             app.set_status(format!("历史核对记录未加载：{error}"), true);
         } else if let Some(error) = &self.viewbook_error {
             app.set_status(format!("视图册未加载：{error}"), true);
+        } else if let Some(carried) = carried.filter(|carried| carried.kept > 0 || carried.dropped > 0) {
+            let left = if carried.dropped > 0 { format!("，另有 {} 条所在行已改动，需要重新核对", carried.dropped) } else { String::new() };
+            app.set_status(format!("物料清单已变更：沿用 {} 条核对记录{left}", carried.kept), carried.dropped > 0);
         }
     }
 
@@ -502,6 +531,8 @@ impl Viewer {
         self.viewbook_active = None;
         self.viewbook_error = None;
         self.batch_export = None;
+        self.pending_workspace = None;
+        self.workspace_saved = None;
         self.claim = None;
         self.claimed_rows.clear();
         self.face_ray = None;
@@ -562,6 +593,14 @@ impl Viewer {
             self.panel.cancel_summary_editor();
             return;
         }
+        if let Some(view) = self.pending_workspace.take() {
+            if app.is_loading_parts() || app.home.open || self.editing() || self.picture.is_some() {
+                self.pending_workspace = Some(view);
+            } else if let Err(error) = self.restore_view(app, &view) {
+                app.set_status(format!("上次的选区未能恢复：{error}"), false);
+            }
+        }
+        self.autosave_workspace(app, ctx);
         let no_text_focus = self.editor_focus.is_none();
         let escape = no_text_focus && ctx.input(|input| input.key_pressed(Key::Escape));
         if app.home.open || self.picture.is_some() || escape {
@@ -1951,7 +1990,7 @@ impl Viewer {
                     batch.mark_failed(&error);
                     self.advance_batch_export(app, ctx);
                 } else {
-                    app.set_status(format!("图片保存失败：{error}"), true);
+                    app.set_status_sticky(format!("图片保存失败：{error}"));
                 }
                 false
             }
@@ -1993,7 +2032,7 @@ impl Viewer {
             }
             Err(message) => {
                 let full = format!("图片未保存，标注定位失败：{message}");
-                app.set_status(full.clone(), true);
+                app.set_status_sticky(full.clone());
                 self.end_picture(app);
                 if let Some(batch) = &mut self.batch_export {
                     batch.mark_failed(&full);
@@ -2006,7 +2045,7 @@ impl Viewer {
         if self.focus.local_inset(&self.panel) {
             if let Some(error) = &self.locator.error {
                 let full = format!("图片未保存，整机定位失败：{error}");
-                app.set_status(full.clone(), true);
+                app.set_status_sticky(full.clone());
                 self.end_picture(app);
                 if let Some(batch) = &mut self.batch_export {
                     batch.mark_failed(&full);
@@ -2026,7 +2065,7 @@ impl Viewer {
             }
             Err(error) => {
                 let full = format!("图片未保存，模型显示不完整：{error}");
-                app.set_status(full.clone(), true);
+                app.set_status_sticky(full.clone());
                 self.end_picture(app);
                 if let Some(batch) = &mut self.batch_export {
                     batch.mark_failed(&full);
@@ -2071,7 +2110,7 @@ impl Viewer {
                 app.set_status("正在保存图片", false);
             }
             Err(error) => {
-                app.set_status(format!("图片保存失败：{error}"), true);
+                app.set_status_sticky(format!("图片保存失败：{error}"));
                 if let Some(batch) = &mut self.batch_export {
                     batch.mark_failed(&error);
                 }
@@ -2186,9 +2225,10 @@ impl Viewer {
     fn isolate(&mut self, app: &mut SolveApp) {
         #[cfg(feature = "bench-view")]
         let _isolate = solidcraft_engine::profile::span("desktop", "viewer.isolate");
-        if !self.prepare_display(app) {
-            return;
-        }
+        // A section and an exploded preview describe the assembly, not the selection: ticking
+        // another row keeps them where the engineer put them. Only the floating editor closes.
+        app.viewport.cancel_part_pick();
+        close_display_dialog(app);
         self.box_pending = None;
         app.session.selection.clear();
         if !self.panel.counting() && !self.panel.has_selection() {

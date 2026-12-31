@@ -621,6 +621,12 @@ impl Viewer {
 
 /// Cut what is shown now through its middle.
 fn section(app: &mut SolveApp, normal: [f64; 3]) -> Result<serde_json::Value, String> {
+    let along = app.session.section.iter().any(|plane| [plane.normal.x, plane.normal.y, plane.normal.z].iter().zip(normal).map(|(a, b)| a * b).sum::<f64>().abs() > 0.5);
+    if along {
+        // Already cut along this axis: keep the plane where the engineer put it.
+        solidcraft_ui_egui::dialogs::edit_section(app);
+        return Ok(serde_json::Value::Null);
+    }
     close_display_dialog(app);
     let bounds = solidcraft_ui_egui::viewport::view_bounds(app);
     if bounds.is_empty() {

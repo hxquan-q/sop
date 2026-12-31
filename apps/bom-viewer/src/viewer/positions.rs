@@ -22,8 +22,19 @@ fn frame(app: &mut SolveApp, id: &str) -> Result<(), String> {
     let original = std::mem::replace(&mut app.session.selection, vec![Sel::Occurrence { path }]);
     let bounds = viewport::selection_bounds(app);
     app.session.selection = original;
-    app.fit_bounds(bounds.ok_or("这个位置没有可见零件")?);
+    let bounds = bounds.ok_or("这个位置没有可见零件")?;
+    app.animate_to_bounds(with_context(bounds));
     Ok(())
+}
+
+/// The host around one position, so the view shows where the part sits and not just the part.
+fn with_context(bounds: solidcraft_engine::geom::Aabb3) -> solidcraft_engine::geom::Aabb3 {
+    use solidcraft_engine::kernel::api::Vec3;
+    let c = bounds.center();
+    let (lo, hi) = (bounds.min, bounds.max);
+    let grow = 2.2;
+    let (hx, hy, hz) = ((hi.x - lo.x) * 0.5 * grow, (hi.y - lo.y) * 0.5 * grow, (hi.z - lo.z) * 0.5 * grow);
+    solidcraft_engine::geom::Aabb3 { min: Vec3::new(c.x - hx, c.y - hy, c.z - hz), max: Vec3::new(c.x + hx, c.y + hy, c.z + hz) }
 }
 
 impl Viewer {
@@ -55,7 +66,7 @@ impl Viewer {
 
     pub(super) fn locate(&mut self, app: &mut SolveApp, path: String) {
         app.viewport.cancel_part_pick();
-        let original = self.positions.as_ref().map_or(app.cam, |pos| pos.original);
+        let original = self.positions.as_ref().map_or_else(|| app.settled_cam(), |pos| pos.original);
         if let Err(error) = frame(app, &path) {
             app.set_status(error, true);
             return;

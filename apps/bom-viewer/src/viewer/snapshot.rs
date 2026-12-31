@@ -1,7 +1,7 @@
 //! Local, source-bound views. Studio resolves the names against its own occurrence tree.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use solidcraft_engine::kernel::api::Vec3;
 use solidcraft_engine::schema::view_navigation::IsolateShow;
@@ -84,11 +84,8 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
     if view.version != ViewerSnapshot::VERSION {
         return Err("不支持的视图版本".into());
     }
-    if view.step_sha256 != source.assembly.sha256 || view.bom_sha256 != source.bom_sha256 {
-        return Err("视图与当前图纸或物料清单不一致".into());
-    }
-    if view.engine_revision != REVISION {
-        return Err("视图来自其他内核版本，请在原版本中打开".into());
+    if view.step_sha256 != source.assembly.sha256 {
+        return Err("视图与当前图纸不一致".into());
     }
     if view.placement_index_sha256.as_ref().is_some_and(|hash| hash != &source.assembly.placement_index_sha256) {
         return Err("视图与当前装配的安装位置不一致".into());
@@ -98,9 +95,20 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
     }
     let mut selection = BTreeMap::new();
     for item in &view.focus {
-        let row = rows.iter().find(|r| r.bom_row == item.row).ok_or("视图中的物料不存在")?;
-        if item.part_no != row.part_no || item.state != row.state || item.occurrences.is_empty() {
-            return Err("物料或复核状态已变更".into());
+        // A re-saved list can move rows; the part number still finds the row.
+        let row = match rows.iter().find(|r| r.bom_row == item.row && r.part_no == item.part_no) {
+            Some(row) => row,
+            None => {
+                let mut same = rows.iter().filter(|r| r.part_no == item.part_no);
+                match (same.next(), same.next()) {
+                    (Some(row), None) => row,
+                    _ => return Err("视图中的物料已变更".into()),
+                }
+            }
+        };
+        // A confirmed or withdrawn row keeps the same part; only where it sits can move.
+        if item.occurrences.is_empty() {
+            return Err("视图中的物料已变更".into());
         }
         let wanted: BTreeSet<_> = item.occurrences.iter().map(|o| &o.id).collect();
         let actual: BTreeSet<_> = row.candidates.iter().flat_map(|g| &g.occurrences).collect();
@@ -117,7 +125,58 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
     Ok(selection)
 }
 
+/// The working state kept for each drawing, so closing or changing the list loses nothing.
+pub(super) fn workspace_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join(crate::APP_ID).join("workspace")
+}
+
 impl Viewer {
+    pub(super) fn workspace_file(&self, step: &str) -> PathBuf {
+        self.workspace_dir.join(format!("{step}.json"))
+    }
+
+    /// Write the working state now, as closing the window does.
+    pub fn flush_workspace(&mut self, app: &mut SolveApp) {
+        if let Some((step, view, bytes)) = self.workspace_state(app) {
+            self.store_workspace(&step, &view, &bytes);
+        }
+    }
+
+    fn workspace_state(&mut self, app: &mut SolveApp) -> Option<(String, ViewerSnapshot, Vec<u8>)> {
+        if app.home.open || app.is_loading_parts() || self.editing() || self.picture.is_some() || app.viewport.picking_part() || self.display_error.is_some() {
+            return None;
+        }
+        let step = self.source.as_ref()?.assembly.sha256.clone();
+        let view = self.snapshot(app).ok()?;
+        let bytes = serde_json::to_vec(&view).ok()?;
+        Some((step, view, bytes))
+    }
+
+    fn store_workspace(&mut self, step: &str, view: &ViewerSnapshot, bytes: &[u8]) {
+        let path = self.workspace_file(step);
+        let written = std::fs::create_dir_all(&self.workspace_dir).map_err(|e| e.to_string()).and_then(|()| write(&path, view));
+        match written {
+            Ok(()) => self.workspace_saved = Some((step.to_owned(), bytes.to_vec())),
+            Err(error) => solidcraft_engine::note!("workspace not saved: {error}"),
+        }
+    }
+
+    /// Keep the working state as it changes; a change just made waits for the quiet that follows it.
+    pub(super) fn autosave_workspace(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        let Some((step, view, bytes)) = self.workspace_state(app) else { return };
+        if self.workspace_saved.as_ref().is_some_and(|(saved, old)| saved == &step && old == &bytes) {
+            return;
+        }
+        let now = ctx.input(|input| input.time);
+        if now - self.workspace_at < 0.8 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        self.workspace_at = now;
+        self.store_workspace(&step, &view, &bytes);
+    }
+
     pub(super) fn check_destination(&self, path: &Path) -> Result<(), String> {
         let source = self.source.as_ref().ok_or("请先打开装配")?;
         protect_sources(

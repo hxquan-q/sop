@@ -5454,7 +5454,7 @@ impl SolveApp {
     }
 
     /// Where the camera is going: the end of the running camera animation, else where it is.
-    pub(crate) fn settled_cam(&self) -> Camera {
+    pub fn settled_cam(&self) -> Camera {
         self.cam_anim.map_or(self.cam, |a| a.end())
     }
 
@@ -6401,6 +6401,9 @@ impl SolveApp {
             }
             return;
         }
+        // A fit asked for while a view change is under way frames what that change was heading to;
+        // starting from the frame caught half way left the view at a slant.
+        let from = self.settled_cam();
         self.cam_anim = None;
         self.viewport.orbit_free = None;
         // Fit frames the model afresh, as `animate_to` does: a CATIA middle click's centre goes.
@@ -6409,19 +6412,30 @@ impl SolveApp {
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
         let shared = self.preferences.navigation.navigator_fit;
-        self.pending_fit = Some((self.cam, bounds, false, shared));
+        self.pending_fit = Some((from, bounds, false, shared));
         self.fit_waits = 0;
-        self.cam = self.fit_known_bounds(self.cam, &bounds, shared);
+        self.cam = self.fit_known_bounds(from, &bounds, shared);
     }
 
     /// Frame `bounds` at once, keeping the view direction (programmatic use).
     pub fn fit_bounds(&mut self, bounds: solidcraft_engine::geom::Aabb3) {
+        let from = self.settled_cam();
         self.cancel_view_animation();
         self.viewport.orbit_free = None;
         navigation::set_centred_pivot(self, None);
-        self.pending_fit = Some((self.cam, bounds, false, false));
+        self.pending_fit = Some((from, bounds, false, false));
         self.fit_waits = 0;
-        self.cam = self.fitted_bounds(self.cam, &bounds);
+        self.cam = self.fitted_bounds(from, &bounds);
+    }
+
+    /// Frame `bounds` over the usual view-change time, keeping the view direction. A move under
+    /// way is finished from where it was heading, so repeated steps stay smooth.
+    pub fn animate_to_bounds(&mut self, bounds: solidcraft_engine::geom::Aabb3) {
+        if bounds.is_empty() {
+            return;
+        }
+        let to = self.fitted_bounds(self.settled_cam(), &bounds);
+        self.animate_to(to);
     }
 
     /// `cam` moved to frame the whole model.

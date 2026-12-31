@@ -152,9 +152,9 @@ impl ViewBook {
         true
     }
 
-    fn to_value(&self) -> Result<Value, String> {
+    fn to_value(&self, step: &str, bom: Option<&str>) -> Result<Value, String> {
         let entries: Vec<Value> = self.entries.iter().map(entry_value).collect::<Result<_, _>>()?;
-        Ok(json!({ "version": 1, "entries": entries }))
+        Ok(json!({ "version": 1, "step_sha256": step, "bom_sha256": bom, "entries": entries }))
     }
 
     fn from_value(value: &Value) -> Result<Self, String> {
@@ -175,7 +175,7 @@ impl ViewBook {
     pub(crate) fn save_to_dir(&self, dir: &Path, step: &str, bom: Option<&str>) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("无法建立视图册目录：{e}"))?;
         let path = book_path(dir, step, bom);
-        let bytes = serde_json::to_vec_pretty(&self.to_value()?).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&self.to_value(step, bom)?).map_err(|e| e.to_string())?;
         solidcraft_engine::io::safe_write::write_atomic_no_follow(&path, &bytes).map_err(|e| format!("视图册保存失败：{e}"))?;
         Ok(path)
     }
@@ -184,9 +184,35 @@ impl ViewBook {
         let path = book_path(dir, step, bom);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            // The list was re-saved: the book of the same drawing still stands.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::load_for_step(dir, step),
             Err(error) => return Err(format!("视图册读取失败：{error}")),
         };
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("视图册格式无效：{e}"))?;
+        Self::from_value(&value)
+    }
+
+    /// The newest book of `step` saved under another list version.
+    fn load_for_step(dir: &Path, step: &str) -> Result<Self, String> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Self::default()) };
+        let mut newest: Option<(SystemTime, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") || path.is_symlink() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            if value.get("step_sha256").and_then(Value::as_str) != Some(step) {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+                newest = Some((modified, path));
+            }
+        }
+        let Some((_, path)) = newest else { return Ok(Self::default()) };
+        let bytes = std::fs::read(&path).map_err(|e| format!("视图册读取失败：{e}"))?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("视图册格式无效：{e}"))?;
         Self::from_value(&value)
     }
