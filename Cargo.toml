@@ -607,8 +607,13 @@ opt-level = 3
 opt-level = 3
 [profile.viewer-release.package.bom-viewer]
 opt-level = 3
+codegen-units = 1
 [profile.viewer-release.package.sop-ingest]
 opt-level = 3
+codegen-units = 1
+[profile.viewer-release.package.sop-model]
+opt-level = "s"
+codegen-units = 1
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]

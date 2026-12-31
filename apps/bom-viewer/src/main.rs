@@ -6,6 +6,7 @@ mod blocks;
 mod display;
 mod import;
 mod lucide;
+mod obf;
 mod panel;
 mod review;
 mod ribbon;
@@ -27,7 +28,10 @@ use solidcraft_viewport::StandardView;
 use viewer::Viewer;
 
 const TITLE: &str = "BOM 装配查看器";
-const APP_ID: &str = "BomDesktop";
+
+pub(crate) fn app_id() -> &'static str {
+    obf::obf_str!(0x43, "BomDesktop")
+}
 
 #[cfg(all(windows, feature = "fast-alloc"))]
 #[global_allocator]
@@ -85,10 +89,10 @@ impl Host {
         // doc.open caches the checked model. A second store for STEP features inside designs
         // would also integrate the mass of every placed copy and encode the assembly again.
         if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            let dir = PathBuf::from(dir).join(APP_ID).join("cache");
+            let dir = PathBuf::from(dir).join(app_id()).join(obf::obf_str!(0x17, "cache"));
             solidcraft_engine::io::ImportCache::set_viewer_directory(&dir);
             solidcraft_engine::use_import_cache_dir(dir.clone());
-            if let Err(error) = std::thread::Builder::new().name("viewer-cache".into()).spawn(move || {
+            if let Err(error) = std::thread::Builder::new().name(obf::obf_str!(0x29, "viewer-cache").into()).spawn(move || {
                 let root = solidcraft_engine::io::ImportCache::new(dir);
                 if let Err(error) = root.prune_other_builds_now() {
                     solidcraft_engine::note!("viewer cache: {error}");
@@ -421,7 +425,7 @@ fn main() -> eframe::Result {
 // at exit on Windows records the hidden window as (-32000, -32000, 0x0) and shrinks the next launch.
 fn native_options() -> Result<eframe::NativeOptions, String> {
     Ok(eframe::NativeOptions {
-        viewport: window_chrome::viewport(TITLE, APP_ID, true)
+        viewport: window_chrome::viewport(TITLE, app_id(), true)
             .with_icon(art::window_icon()?)
             .with_inner_size([1440.0, 900.0])
             .with_maximized(true),

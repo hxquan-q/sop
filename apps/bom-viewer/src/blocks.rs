@@ -20,7 +20,7 @@ pub(crate) struct BlockBook {
 
 pub(crate) fn dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(crate::APP_ID).join("modules")
+    base.join(crate::app_id()).join(crate::obf::obf_str!(0x67, "modules"))
 }
 
 fn file(dir: &Path, step: &str) -> PathBuf {

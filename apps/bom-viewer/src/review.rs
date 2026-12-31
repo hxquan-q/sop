@@ -62,7 +62,9 @@ pub(crate) struct ReviewSummary {
 }
 
 pub(crate) fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()).map(|path| PathBuf::from(path).join(crate::APP_ID).join("reviews"))
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).join(crate::app_id()).join(crate::obf::obf_str!(0x3D, "reviews")))
 }
 
 #[cfg(test)]
@@ -569,7 +571,7 @@ mod tests {
     fn isolated(tag: &str) -> Option<PathBuf> {
         if let Some(root) = std::env::var_os("BOM_REVIEW_TEST_ROOT") {
             let root = PathBuf::from(root);
-            assert_eq!(directory().unwrap(), root.join(crate::APP_ID).join("reviews"));
+            assert_eq!(directory().unwrap(), root.join(crate::app_id()).join("reviews"));
             return Some(root);
         }
         let scratch = Scratch::new(tag);
@@ -580,7 +582,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(fs::read_dir(scratch.0.join(crate::APP_ID).join("reviews")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(scratch.0.join(crate::app_id()).join("reviews")).unwrap().count(), 1);
         None
     }
 

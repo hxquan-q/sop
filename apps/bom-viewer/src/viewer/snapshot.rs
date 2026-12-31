@@ -136,7 +136,7 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
 /// The working state kept for each drawing, so closing or changing the list loses nothing.
 pub(super) fn workspace_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(crate::APP_ID).join("workspace")
+    base.join(crate::app_id()).join(crate::obf::obf_str!(0x89, "workspace"))
 }
 
 impl Viewer {

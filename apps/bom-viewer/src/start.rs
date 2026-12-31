@@ -66,7 +66,7 @@ pub(crate) fn drop_highlight(app: &mut SolveApp, ui: &Ui, view: egui::Rect) {
 pub type Pair = (PathBuf, Option<PathBuf>);
 
 fn settings(file: &str) -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("BomDesktop").join(file))
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join(crate::app_id()).join(file))
 }
 
 /// The window is dark while this file is there.

@@ -238,7 +238,7 @@ impl ViewBook {
 /// The station's view books, under the local application data.
 pub(crate) fn books_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("BomDesktop").join("viewbooks")
+    base.join(crate::app_id()).join(crate::obf::obf_str!(0x51, "viewbooks"))
 }
 
 /// What the drawer asks the window to do.
