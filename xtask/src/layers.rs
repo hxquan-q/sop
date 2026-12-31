@@ -1138,7 +1138,10 @@ pub fn window_features_check(manifests: &[(String, String)]) -> Vec<String> {
         if viewer && dep.get("default-features").and_then(toml::Value::as_bool).unwrap_or(!from_workspace) {
             errors.push(format!("{file}: the offline STEP viewer must disable `{UI_CRATE}` default features"));
         }
-        let excluded = |name: &str| viewer && matches!(name, "default" | "usage-stats" | "mesh-convert" | "cadir");
+        let excluded = |name: &str| {
+            (viewer && matches!(name, "default" | "usage-stats" | "mesh-convert" | "cadir" | "plugins"))
+                || (*file == "apps/solidcraft-web/Cargo.toml" && name == "plugins")
+        };
         for feature in on.iter().filter(|f| excluded(f)) {
             errors.push(format!("{file}: the offline STEP viewer must not enable `{UI_CRATE}/{feature}`"));
         }

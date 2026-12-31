@@ -547,6 +547,69 @@ opt-level = 3
 [profile.web-release.package.emath]
 opt-level = 3
 
+[profile.viewer-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+debug = false
+strip = "symbols"
+
+[profile.viewer-release.package.solidcore]
+opt-level = 3
+[profile.viewer-release.package.solidcore-kernel]
+opt-level = 3
+[profile.viewer-release.package.solidcore-ops]
+opt-level = 3
+[profile.viewer-release.package.solidcore-record]
+opt-level = 3
+[profile.viewer-release.package.solidcore-step]
+opt-level = 3
+[profile.viewer-release.package.solidcore-tess]
+opt-level = 3
+[profile.viewer-release.package.solidcore-nurbs]
+opt-level = 3
+[profile.viewer-release.package.solidcore-par]
+opt-level = 3
+[profile.viewer-release.package.solidcore-faceted]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-kernel]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-kernel-solidcore]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-smlib]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-geom]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-math]
+opt-level = 3
+[profile.viewer-release.package.cad-geom]
+opt-level = 3
+[profile.viewer-release.package.cad-values]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-viewport]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-viewport-gpu]
+opt-level = 3
+[profile.viewer-release.package.solidcraft-gpu]
+opt-level = 3
+[profile.viewer-release.package.egui]
+opt-level = 3
+[profile.viewer-release.package.epaint]
+opt-level = 3
+[profile.viewer-release.package.emath]
+opt-level = 3
+[profile.viewer-release.package.flate2]
+opt-level = 3
+[profile.viewer-release.package.miniz_oxide]
+opt-level = 3
+[profile.viewer-release.package.crc32fast]
+opt-level = 3
+[profile.viewer-release.package.bom-viewer]
+opt-level = 3
+[profile.viewer-release.package.sop-ingest]
+opt-level = 3
+
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
 # wgpu 30.0.2 opens an empty Vulkan descriptor pool, which crashes older Intel drivers

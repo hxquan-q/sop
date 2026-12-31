@@ -176,6 +176,8 @@ pub struct Viewer {
     box_pending: Option<PendingBox>,
     picture: Option<Picture>,
     writing: Option<Worker<Result<PathBuf, String>>>,
+    clear_cache_requested: bool,
+    clearing_cache: bool,
     pub art: art::Pictures,
     pub ribbon: ribbon::State,
 }
@@ -255,6 +257,8 @@ impl Viewer {
             box_pending: None,
             picture: None,
             writing: None,
+            clear_cache_requested: false,
+            clearing_cache: false,
             art,
             ribbon: ribbon::State::default(),
         }
@@ -1619,6 +1623,14 @@ impl Viewer {
         self.picture.is_some() || self.writing.is_some() || self.batch_export.is_some()
     }
 
+    pub fn take_clear_cache_request(&mut self) -> bool {
+        std::mem::take(&mut self.clear_cache_requested)
+    }
+
+    pub fn set_clearing_cache(&mut self, clearing: bool) {
+        self.clearing_cache = clearing;
+    }
+
     pub fn save_picture(&mut self, app: &mut SolveApp) {
         if self.saving_picture() || self.loading.is_some() || app.home.open {
             return;
@@ -2319,6 +2331,11 @@ impl Viewer {
                     app.set_status(format!("界面设置保存失败：{error}"), true);
                 }
             }
+            "cache.clear" => {
+                if !self.clearing_cache {
+                    self.clear_cache_requested = true;
+                }
+            }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {
                 if let Some(pair) = id.strip_prefix("recent:").and_then(|index| index.parse().ok()).and_then(|index: usize| self.recent.pair(index)) {
@@ -2408,7 +2425,7 @@ impl viewer::Viewer for Viewer {
     }
 
     fn file_rows(&self, app: &SolveApp) -> Vec<Item> {
-        let idle = self.loading.is_none();
+        let idle = self.loading.is_none() && !self.clearing_cache;
         let ready = idle && !app.home.open && !app.is_loading_parts() && !self.editing() && !self.saving_picture();
         let mut rows = vec![Item::action("open", "打开装配…", "open").key("Ctrl+O").on_if(idle)];
         rows.extend(self.material_actions(idle && !app.home.open && !app.is_loading_parts() && !self.editing()));
@@ -2433,6 +2450,7 @@ impl viewer::Viewer for Viewer {
             Item::action("review.export", "导出核对表…", "sheet").on_if(ready && self.panel.has_bom()),
             Item::action("clean", "只看图形", "maximize").key("F11").on_if(!app.home.open),
             Item::action("dark", if app.ui.dark { "浅色界面" } else { "深色界面" }, "contrast"),
+            Item::action("cache.clear", "清空本地缓存", "trash").on_if(idle && !self.saving_picture()),
             Item::sep(),
             Item::action("quit", "退出", "quit"),
         ]);

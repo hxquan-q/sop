@@ -30,7 +30,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=BOM_VIEWER_SOURCE_COMMIT");
     let commit = match std::env::var("BOM_VIEWER_SOURCE_COMMIT") {
         Ok(commit) => Some(commit),
-        Err(std::env::VarError::NotPresent) if std::env::var("PROFILE").as_deref() == Ok("release") => Some(release_commit()?),
+        Err(std::env::VarError::NotPresent)
+            if matches!(std::env::var("PROFILE").as_deref(), Ok("release" | "viewer-release")) =>
+        {
+            Some(release_commit()?)
+        }
         Err(std::env::VarError::NotPresent) => None,
         Err(err) => return Err(err.into()),
     };
@@ -59,8 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!(
                 r#"1 ICON "{}"
 1 VERSIONINFO
-FILEVERSION 0,4,0,0
-PRODUCTVERSION 0,4,0,0
+FILEVERSION 0,4,1,0
+PRODUCTVERSION 0,4,1,0
 FILETYPE 1
 BEGIN
 BLOCK "StringFileInfo"
@@ -69,8 +73,8 @@ BLOCK "040904B0"
 BEGIN
 VALUE "ProductName", "BOM Assembly Viewer"
 VALUE "FileDescription", "BOM Assembly Viewer"
-VALUE "ProductVersion", "0.4.0"
-VALUE "FileVersion", "0.4.0"
+VALUE "ProductVersion", "0.4.1"
+VALUE "FileVersion", "0.4.1"
 END
 END
 END
