@@ -3,7 +3,7 @@ use ts_rs::TS;
 
 use crate::Quantity;
 
-/// accentModel 多焦点装配图按标签前缀分组：前缀、颜色、中文色名，前缀相同即同色。
+/// accentModel 多焦点装配图共享的标签前缀、颜色和中文色名。同一前缀使用同一种颜色。
 pub const LABEL_GROUP_COLORS: &[(&str, &str, &str)] = &[
     ("1:", "#EAB308", "黄"),
     ("2:", "#DC2626", "红"),
@@ -179,6 +179,7 @@ pub struct BomReviewReport {
 }
 
 /// 独立查看器只读选件，不带项目复核的裁定和写入凭据。
+/// sequence 保留原始层级序号，无层级时为行序号。parent_sequence 是上级行的序号，顶层行为空。
 #[derive(Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -192,9 +193,7 @@ pub struct ViewerMaterial {
     pub state: BomMatchState,
     pub candidates: Vec<BomCandidateGroup>,
     pub differences: Vec<BomDifference>,
-    /// 清单里的层级序号，如 `2.0`、`2.1`；没有层级时为所在行的序号文字。
     pub sequence: String,
-    /// 上级行的序号，顶层行为空。同一顶层下的各行是同一零件的工序或替代件。
     pub parent_sequence: Option<String>,
 }
 
@@ -240,7 +239,9 @@ pub struct ViewerSnapshot {
 }
 
 impl ViewerSnapshot {
+    /// 增加可缺省的显示字段不改变已有快照的格式版本。
     pub const VERSION: u32 = 1;
+    /// 单份快照允许的最大 JSON 字节数。
     pub const MAX_BYTES: u64 = 16 << 20;
 }
 
@@ -286,7 +287,8 @@ pub enum ViewerOthers {
     Wireframe,
 }
 
-/// 一个剖切平面。origin 为世界坐标上的一点，normal 为单位法向，保留法向正侧。
+/// 查看器的剖切平面，使用装配世界坐标。
+/// origin 是平面上的一点，单位为毫米。单位法向 normal 指向被剖去的一侧。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -301,26 +303,24 @@ pub struct ViewerSectionPlane {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub enum ViewerLabelOffset {
-    Row {
-        row: u32,
-        offset: [f32; 2],
-    },
+    /// 生产 BOM 行的汇总标注。
+    Row { row: u32, offset: [f32; 2] },
+    /// 具有完整装配路径的单件标注。
     Placement {
         placement: ViewerPlacement,
         offset: [f32; 2],
     },
-    Body {
-        name: String,
-        offset: [f32; 2],
-    },
+    /// 没有装配层级的单体标注。
+    Body { name: String, offset: [f32; 2] },
 }
 
 /// references 是背景件，hidden 是暂时隐藏的遮挡件，opacity 为背景不透明度百分比。
 /// locator 表示整机定位小窗。style 的 0、1、2、3 分别表示带边着色、着色、线框、含隐藏边着色。
 /// auto_colors 和 summaries 是分色和汇总标注的默认开关。rows 记录逐行覆盖，notes 记录单件标注。
-/// sections 是剖切平面，extra_selection 是清单外的选件，explode_factor 是拆解进度。
-/// label_offsets 记录手工拖动过的标注气泡，inset_offset 记录整机定位小窗的拖动位移。
-/// 后五个字段是 v0.4.0 新增，缺省时序列化与 v0.3.x 完全一致。
+/// sections 记录启用的剖切平面。extra_selection 记录清单外加入组合的装配实例。
+/// explode_factor 从 0（原始装配）到 1（完全拆解）。white_model 将未单独着色的零件显示为无棱边白模。
+/// label_offsets 和 inset_offset 记录标注和定位小窗相对默认位置的手动偏移，单位为逻辑像素。
+/// 旧视图缺省的显示设置按未启用处理，重新保存时省略默认值。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -348,7 +348,6 @@ pub struct ViewerDisplay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub inset_offset: Option<[f32; 2]>,
-    /// 白模显示：没有单独上色的零件显示为白色，且不画棱边。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub white_model: bool,
 }
@@ -386,7 +385,7 @@ pub enum ViewerNote {
 mod tests {
     use super::*;
 
-    /// A v0.3.1 view: no field v0.4.0 added is present.
+    /// v0.3.1 保存的视图，缺少 v0.4.0 新增的全部显示字段。
     const OLD: &str = r#"{
         "version": 1,
         "title": "old",
@@ -412,33 +411,80 @@ mod tests {
     }"#;
 
     #[test]
-    fn a_view_saved_before_v040_still_loads_and_writes_the_same_keys() {
-        let view: crate::ViewerSnapshot = serde_json::from_str(OLD).expect("old view");
-        let display = view.display.as_ref().expect("display");
+    fn a_view_saved_before_v040_still_loads_and_writes_the_same_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let view: ViewerSnapshot = serde_json::from_str(OLD)?;
+        let display = view.display.as_ref().ok_or("缺少显示设置")?;
         assert!(display.sections.is_empty());
+        assert!(display.extra_selection.is_empty());
+        assert_eq!(display.explode_factor, None);
         assert!(display.label_offsets.is_empty());
         assert_eq!(display.inset_offset, None);
-        let again: serde_json::Value = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
-        let old: serde_json::Value = serde_json::from_str(OLD).unwrap();
-        assert_eq!(again, old);
+        assert!(!display.white_model);
+        assert_eq!(
+            serde_json::to_value(view)?,
+            serde_json::from_str::<serde_json::Value>(OLD)?
+        );
+        Ok(())
     }
 
     #[test]
-    fn the_new_fields_round_trip_when_set() {
-        let mut view: crate::ViewerSnapshot = serde_json::from_str(OLD).expect("old view");
-        let display = view.display.as_mut().expect("display");
-        display.sections.push(ViewerSectionPlane { origin: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0] });
-        display.extra_selection.push(ViewerPlacement { id: "1/2".into(), path: vec!["a".into(), "b".into()] });
+    fn missing_display_and_unknown_display_fields_are_distinct() -> serde_json::Result<()> {
+        let mut old = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(OLD)?;
+        old["display"]["section"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<ViewerSnapshot>(old.clone().into()).is_err());
+        old.remove("display");
+        let view = serde_json::from_value::<ViewerSnapshot>(old.clone().into())?;
+        assert_eq!(view.display, None);
+        assert_eq!(serde_json::to_value(view)?, serde_json::Value::Object(old));
+        Ok(())
+    }
+
+    #[test]
+    fn the_new_fields_round_trip_when_set() -> Result<(), Box<dyn std::error::Error>> {
+        let mut view: ViewerSnapshot = serde_json::from_str(OLD)?;
+        view.placement_index_sha256 = Some("a".repeat(64));
+        view.transform_sha256 = Some("b".repeat(64));
+        let display = view.display.as_mut().ok_or("缺少显示设置")?;
+        display.sections.push(ViewerSectionPlane {
+            origin: [1.0, 2.0, 3.0],
+            normal: [0.0, 0.0, 1.0],
+        });
+        display.extra_selection.push(ViewerPlacement {
+            id: "1/2".into(),
+            path: vec!["a".into(), "b".into()],
+        });
         display.explode_factor = Some(0.5);
-        display.label_offsets.push(ViewerLabelOffset::Row { row: 3, offset: [12.0, -4.0] });
-        display.label_offsets.push(ViewerLabelOffset::Body { name: "Lid".into(), offset: [1.0, 2.0] });
+        display.label_offsets.push(ViewerLabelOffset::Row {
+            row: 3,
+            offset: [12.0, -4.0],
+        });
+        display.label_offsets.push(ViewerLabelOffset::Body {
+            name: "Lid".into(),
+            offset: [1.0, 2.0],
+        });
         display.inset_offset = Some([-30.0, 12.0]);
-        let text = serde_json::to_string(&view).unwrap();
-        let back: crate::ViewerSnapshot = serde_json::from_str(&text).expect("round trip");
+        display.white_model = true;
+        display.label_offsets.push(ViewerLabelOffset::Placement {
+            placement: display.extra_selection[0].clone(),
+            offset: [2.5, 4.0],
+        });
+        let value = serde_json::to_value(&view)?;
+        let back: ViewerSnapshot = serde_json::from_value(value.clone())?;
         assert_eq!(back, view);
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["display"]["sections"][0]["origin"], serde_json::json!([1.0, 2.0, 3.0]));
+        assert_eq!(
+            value["display"]["sections"][0]["origin"],
+            serde_json::json!([1.0, 2.0, 3.0])
+        );
         assert_eq!(value["display"]["labelOffsets"][0]["kind"], "row");
-        assert_eq!(value["display"]["insetOffset"], serde_json::json!([-30.0, 12.0]));
+        assert_eq!(value["display"]["labelOffsets"][2]["kind"], "placement");
+        assert_eq!(
+            value["display"]["insetOffset"],
+            serde_json::json!([-30.0, 12.0])
+        );
+        assert_eq!(value["display"]["whiteModel"], true);
+        assert_eq!(value["display"]["extraSelection"][0]["id"], "1/2");
+        assert_eq!(value["display"]["explodeFactor"], 0.5);
+        Ok(())
     }
 }
