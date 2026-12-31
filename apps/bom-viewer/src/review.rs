@@ -199,14 +199,19 @@ impl ReviewStore {
     }
 
     /// Decisions from other saved versions of the same drawing's list. A row whose own content is
-    /// unchanged keeps its decision; a row that changed is left for review. The newest list wins.
+    /// unchanged keeps its decision; a row that changed is left for review. Only the newest list of
+    /// the drawing is the baseline, and anything it cannot place in this list counts as dropped.
     pub(crate) fn carry_from_dir(
         dir: &Path,
         step_sha256: &str,
         bom_sha256: Option<&str>,
         rows: &[ViewerMaterial],
+        known_path: impl Fn(&str) -> bool,
     ) -> Result<(Self, Carried), String> {
         let mut store = Self::empty(step_sha256, bom_sha256);
+        if bom_sha256.is_none() {
+            return Ok((store, Carried::default()));
+        }
         let own = store.path(dir);
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -224,8 +229,7 @@ impl ReviewStore {
             })
             .collect();
         files.sort_by_key(|file| std::cmp::Reverse(file.0));
-        let digests: Vec<Option<String>> = rows.iter().map(|row| row_digest(row).ok()).collect();
-        let mut seen = 0usize;
+        let mut baseline: Option<Vec<Value>> = None;
         for (_, path) in files {
             let Ok(bytes) = std::fs::read(&path) else { continue };
             if bytes.len() as u64 > MAX_BYTES as u64 {
@@ -235,36 +239,52 @@ impl ReviewStore {
             if data["version"].as_u64() != Some(VERSION) || data["step_sha256"].as_str() != Some(step_sha256) {
                 continue;
             }
-            let Some(records) = data["decisions"].as_array() else { continue };
-            for item in records {
-                seen += 1;
-                let Ok(mut decision) = ReviewDecision::decode(item) else { continue };
-                let found = match &decision.row_sha256 {
-                    Some(hash) => {
-                        let mut hits = rows.iter().enumerate().filter(|(i, _)| digests[*i].as_deref() == Some(hash.as_str()));
-                        match (hits.next(), hits.next()) {
-                            (Some((i, _)), None) => Some(i),
-                            _ => None,
-                        }
-                    }
-                    None => {
-                        let mut hits = rows.iter().enumerate().filter(|(_, row)| row.part_no == decision.part_no);
-                        match (hits.next(), hits.next()) {
-                            (Some((i, _)), None) => Some(i),
-                            _ => None,
-                        }
-                    }
-                };
-                let Some(i) = found else { continue };
-                let row = &rows[i];
-                if store.decisions.contains_key(&row.bom_row) {
-                    continue;
-                }
-                decision.bom_row = row.bom_row;
-                decision.part_no.clone_from(&row.part_no);
-                decision.row_sha256 = digests[i].clone();
-                store.decisions.insert(row.bom_row, decision);
+            // A list-less drawing leaves no BOM decisions to carry.
+            if data["bom_sha256"].as_str().is_none_or(|bom| bom.trim().is_empty()) {
+                continue;
             }
+            let Some(records) = data["decisions"].as_array() else { continue };
+            baseline = Some(records.clone());
+            break;
+        }
+        let Some(records) = baseline else { return Ok((store, Carried::default())) };
+        let digests: Vec<Option<String>> = rows.iter().map(|row| row_digest(row).ok()).collect();
+        let mut seen = 0usize;
+        for item in &records {
+            seen += 1;
+            let Ok(mut decision) = ReviewDecision::decode(item) else { continue };
+            let found = match &decision.row_sha256 {
+                Some(hash) => {
+                    let mut hits = rows.iter().enumerate().filter(|(i, _)| digests[*i].as_deref() == Some(hash.as_str()));
+                    match (hits.next(), hits.next()) {
+                        (Some((i, _)), None) => Some(i),
+                        _ => None,
+                    }
+                }
+                None => {
+                    let mut hits = rows.iter().enumerate().filter(|(_, row)| row.part_no == decision.part_no);
+                    match (hits.next(), hits.next()) {
+                        (Some((i, _)), None) => Some(i),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(i) = found else { continue };
+            let row = &rows[i];
+            if store.decisions.contains_key(&row.bom_row) {
+                continue;
+            }
+            let placeable = match &decision.verdict {
+                ReviewVerdict::Confirmed => can_confirm(row),
+                ReviewVerdict::Claimed { occurrences, .. } => occurrences.iter().all(|path| known_path(path)),
+            };
+            if !placeable {
+                continue;
+            }
+            decision.bom_row = row.bom_row;
+            decision.part_no.clone_from(&row.part_no);
+            decision.row_sha256 = digests[i].clone();
+            store.decisions.insert(row.bom_row, decision);
         }
         let kept = store.decisions.len();
         Ok((store, Carried { kept, dropped: seen.saturating_sub(kept) }))
@@ -728,5 +748,54 @@ mod tests {
         std::os::unix::fs::symlink(temp.0.join("gone"), missing).unwrap();
         assert!(ReviewStore::load_from_dir(&temp.0, "unlinked", None).is_err());
         assert_eq!(fs::read(&original).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn carried_decisions_use_one_baseline_and_skip_what_no_longer_fits() {
+        let temp = Scratch::new("carry");
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + secs)).unwrap();
+        };
+        let mut older = ReviewStore::empty("drawing", Some("older"));
+        for row in [material(1, "A", "盖", &["1/1"]), material(2, "B", "板", &["1/2"]), material(3, "C", "销", &["1/3"])] {
+            older.confirm_row(&row).unwrap();
+        }
+        let older_file = older.save_to_dir(&temp.0).unwrap();
+        set_mtime(&older_file, 1);
+        // A list-less file is never a baseline for BOM decisions.
+        let mut no_bom = ReviewStore::empty("drawing", None);
+        no_bom.confirm_row(&material(1, "A", "盖", &["1/1"])).unwrap();
+        let no_bom_file = no_bom.save_to_dir(&temp.0).unwrap();
+        set_mtime(&no_bom_file, 2);
+        let mut newest = ReviewStore::empty("drawing", Some("newest"));
+        newest.confirm_row(&material(2, "B", "板", &["1/2"])).unwrap();
+        newest.claim_row(&not_found(), vec!["1/9".into()], None).unwrap();
+        let newest_file = newest.save_to_dir(&temp.0).unwrap();
+        set_mtime(&newest_file, 3);
+
+        // Only the newest list is the baseline: the older revision's decisions are not counted as dropped.
+        let rows = [material(2, "B", "板", &["1/2"]), not_found()];
+        let (store, carried) = ReviewStore::carry_from_dir(&temp.0, "drawing", Some("current"), &rows, |path| path == "1/9").unwrap();
+        assert_eq!(carried, Carried { kept: 2, dropped: 0 });
+        assert_eq!(store.decisions().len(), 2);
+        assert!(
+            matches!(store.decision(7).map(|decision| &decision.verdict), Some(ReviewVerdict::Claimed { occurrences, .. }) if occurrences == &vec!["1/9".to_owned()])
+        );
+
+        // A confirmed row that no longer offers a candidate and a claim whose path is gone are both dropped.
+        let mut gone = material(2, "B", "板", &["1/2"]);
+        gone.state = BomMatchState::NotFound;
+        gone.candidates.clear();
+        let rows = [gone, not_found()];
+        let (store, carried) = ReviewStore::carry_from_dir(&temp.0, "drawing", Some("current"), &rows, |_| false).unwrap();
+        assert_eq!(carried, Carried { kept: 0, dropped: 2 });
+        assert!(store.decisions().is_empty());
+
+        // Without a BOM there is nothing to carry over.
+        let rows = [material(2, "B", "板", &["1/2"]), not_found()];
+        let (store, carried) = ReviewStore::carry_from_dir(&temp.0, "drawing", None, &rows, |_| true).unwrap();
+        assert_eq!(carried, Carried::default());
+        assert!(store.decisions().is_empty());
     }
 }

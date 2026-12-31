@@ -15,7 +15,7 @@ use crate::starting::{Poll, Worker};
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
-    Select { add: bool, toggle: bool, pen: bool },
+    Select { add: bool, toggle: bool, pen: bool, switch: bool },
     Double,
     Menu,
 }
@@ -407,10 +407,11 @@ fn commit(app: &mut SolveApp, click: &Click, parts: Vec<Sel>, faces: Vec<Option<
             }
             crate::select_other::note_click(app, click.at, None);
         }
-        Action::Select { add, toggle, pen } => {
+        Action::Select { add, toggle, pen, switch } => {
             let (add, toggle) = if pen { (sel.is_some(), true) } else { (add, toggle) };
             super::select(app, sel.clone(), add, toggle);
-            if app.viewer.is_some() && toggle && !pen {
+            // Only the toggle binding (Ctrl by default) adds or removes a part in the viewer's combo.
+            if app.viewer.is_some() && switch && !pen {
                 app.viewer_toggle = sel.clone();
             }
             crate::select_other::note_click(app, click.at, if add || pen { None } else { sel });

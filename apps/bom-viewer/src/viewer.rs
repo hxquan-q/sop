@@ -188,8 +188,14 @@ pub struct Viewer {
     workspace_dir: PathBuf,
     workspace_saved: Option<(String, Vec<u8>)>,
     workspace_at: f64,
+    /// 上次工作区没能恢复时的现场摘要；现场没变就不写盘，保住磁盘上的原存档。
+    workspace_hold: Option<(String, Vec<u8>)>,
     blocks: BlockBook,
     blocks_dir: PathBuf,
+    /// 搭积木「看到这一步」：前序模块白模、当前模块上色、后续隐藏。
+    block_step: bool,
+    /// 进入逐步显示前的自动配色开关。
+    step_auto: Option<bool>,
 }
 
 /// A picture being saved: the window shows the view alone, is drawn, and is captured.
@@ -276,8 +282,11 @@ impl Viewer {
             workspace_dir: snapshot::workspace_dir(),
             workspace_saved: None,
             workspace_at: f64::NEG_INFINITY,
+            workspace_hold: None,
             blocks: BlockBook::default(),
             blocks_dir: blocks::dir(),
+            block_step: false,
+            step_auto: None,
         }
     }
 
@@ -339,6 +348,7 @@ impl Viewer {
             }
         }
         if !app.home.open {
+            self.flush_workspace(app);
             self.step = None;
             self.bom = None;
         }
@@ -378,6 +388,7 @@ impl Viewer {
         let assembly = source.assembly.clone();
         self.step = Some(assembly.step.clone());
         self.bom = bom;
+        self.flush_workspace(app);
         app.home.open = true;
         self.start_load(ctx, Some(assembly));
     }
@@ -469,6 +480,7 @@ impl Viewer {
     pub fn adopt(&mut self, app: &mut SolveApp, materials: import::Materials, report: Option<serde_json::Value>) {
         let source = materials.source;
         let baseline = materials.rows;
+        let query_started = self.query.is_some();
         let (loaded_store, load_err, carried) = match self.reviews_dir.as_deref() {
             Some(dir) => {
                 let step = source.assembly.sha256.as_str();
@@ -478,12 +490,16 @@ impl Viewer {
                 match loaded {
                     Ok(store) if store.decisions().is_empty() && !review::ReviewStore::exists_in_dir(dir, step, bom) => {
                         // The list was edited: decisions follow the rows that did not change.
-                        match review::ReviewStore::carry_from_dir(dir, step, bom, &baseline) {
-                            Ok((store, carried)) => match store.validate_for(&source, &baseline) {
-                                Ok(()) => (Some(store), None, Some(carried)),
+                        if bom.is_none() {
+                            (Some(store), None, None)
+                        } else {
+                            match review::ReviewStore::carry_from_dir(dir, step, bom, &baseline, |path| source.assembly.names(path).is_some()) {
+                                Ok((store, carried)) => match store.validate_for(&source, &baseline) {
+                                    Ok(()) => (Some(store), None, Some(carried)),
+                                    Err(error) => (None, Some(error), None),
+                                },
                                 Err(error) => (None, Some(error), None),
-                            },
-                            Err(error) => (None, Some(error), None),
+                            }
                         }
                     }
                     Ok(store) => (Some(store), None, None),
@@ -520,7 +536,9 @@ impl Viewer {
         self.viewbook_error = book_err;
         // A drawing reopened comes back as it was left: selection, colours, notes, view.
         let step = self.source.as_ref().map(|source| source.assembly.sha256.clone()).unwrap_or_default();
-        self.pending_workspace = snapshot::read(&self.workspace_file(&step)).ok().filter(|view| view.step_sha256 == step);
+        // A part asked for on the command line starts in its own selection, not the old working state.
+        let pending = if query_started { None } else { snapshot::read(&self.workspace_file(&step)).ok().filter(|view| view.step_sha256 == step) };
+        self.pending_workspace = pending;
         self.blocks = BlockBook::load(&self.blocks_dir, &step);
         if let Some(error) = &self.review_error {
             app.set_status(format!("历史核对记录未加载：{error}"), true);
@@ -546,6 +564,9 @@ impl Viewer {
         self.batch_export = None;
         self.pending_workspace = None;
         self.workspace_saved = None;
+        self.workspace_hold = None;
+        self.block_step = false;
+        self.step_auto = None;
         self.blocks = BlockBook::default();
         self.claim = None;
         self.claimed_rows.clear();
@@ -592,6 +613,23 @@ impl Viewer {
         }
     }
 
+    /// Restore the working state kept for this drawing once the shell is ready for it. A failed
+    /// restore holds the archive on disk until the engineer changes the working state.
+    fn restore_pending_workspace(&mut self, app: &mut SolveApp) {
+        match self.pending_workspace.take() {
+            Some(view) if app.is_loading_parts() || app.home.open || self.editing() || self.picture.is_some() => {
+                self.pending_workspace = Some(view);
+            }
+            Some(view) => {
+                if let Err(error) = self.restore_view(app, &view) {
+                    app.set_status(format!("上次的选区未能恢复：{error}"), false);
+                    self.workspace_hold = self.workspace_state(app).map(|(step, _, bytes)| (step, bytes));
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Before each frame: the viewer's keys, and what the shell changed in the last one.
     pub fn follow(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         // egui clears the editor's focus at the start of an Escape pass, before
@@ -608,20 +646,12 @@ impl Viewer {
             self.panel.cancel_summary_editor();
             return;
         }
-        match self.pending_workspace.take() {
-            Some(view) if app.is_loading_parts() || app.home.open || self.editing() || self.picture.is_some() => {
-                self.pending_workspace = Some(view);
-            }
-            Some(view) => {
-                if let Err(error) = self.restore_view(app, &view) {
-                    app.set_status(format!("上次的选区未能恢复：{error}"), false);
-                }
-            }
-            None => {}
-        }
+        self.restore_pending_workspace(app);
         self.autosave_workspace(app, ctx);
-        if let Some(Sel::Occurrence { path }) = app.viewer_toggle.take() {
-            self.combo_toggle_part(app, &path_text(&path));
+        match app.viewer_toggle.take() {
+            Some(Sel::Occurrence { path }) => self.combo_toggle_part(app, &path_text(&path)),
+            Some(Sel::Body { name }) => self.combo_toggle_part(app, &format!("body:{name}")),
+            _ => {}
         }
         let no_text_focus = self.editor_focus.is_none();
         let escape = no_text_focus && ctx.input(|input| input.key_pressed(Key::Escape));
@@ -1098,17 +1128,20 @@ impl Viewer {
             let mut next_store = self.review_store.as_ref().ok_or("核对记录不可用")?.clone();
             let mut claimed_now = None;
             let mut pending_mapping: Option<BTreeSet<String>> = None;
+            let mut affected: Vec<u32> = vec![key];
             let message = match action {
                 ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
                     // One confirmation covers the whole part: its top-level row and process rows.
+                    let chain = crate::panel::chain_rows(&self.baseline_rows, key);
                     let mut confirmed = 0;
-                    for k in crate::panel::chain_rows(&self.baseline_rows, key) {
-                        let Some(other) = self.baseline_rows.iter().find(|r| r.bom_row == k) else { continue };
+                    for k in &chain {
+                        let Some(other) = self.baseline_rows.iter().find(|r| r.bom_row == *k) else { continue };
                         if other.state == BomMatchState::NeedsReview && other.candidates.iter().any(|c| !c.occurrences.is_empty()) {
                             next_store.confirm_row(other)?;
                             confirmed += 1;
                         }
                     }
+                    affected = chain;
                     if confirmed > 1 { format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认") } else { "已确认匹配".to_owned() }
                 }
                 ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
@@ -1117,9 +1150,10 @@ impl Viewer {
                     if was_claimed {
                         pending_mapping = Some(BTreeSet::new());
                     }
-                    for k in chain {
-                        next_store.withdraw_row(k)?;
+                    for k in &chain {
+                        next_store.withdraw_row(*k)?;
                     }
+                    affected = chain;
                     claimed_now = Some(false);
                     "已退回复核".to_owned()
                 }
@@ -1181,7 +1215,9 @@ impl Viewer {
                 }
                 if let Some(claimed_paths) = pending_mapping.as_ref() {
                     self.focus = next_focus;
-                    self.panel.mapping_changed(key, claimed_paths);
+                    for k in &affected {
+                        self.panel.mapping_changed(*k, claimed_paths);
+                    }
                     mapping = true;
                 }
             }
@@ -1191,17 +1227,21 @@ impl Viewer {
                     self.claimed_rows.insert(key);
                     self.panel.select_all_row(&self.rows[index]);
                 } else {
-                    self.claimed_rows.remove(&key);
+                    for k in &affected {
+                        self.claimed_rows.remove(k);
+                    }
                 }
             }
             self.review_store = Some(next_store);
-            message
+            (message, affected)
         } else {
-            match action {
+            let mut affected: Vec<u32> = vec![key];
+            let message = match action {
                 ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
+                    let chain = crate::panel::chain_rows(&self.rows, key);
                     let mut confirmed = 0;
-                    for k in crate::panel::chain_rows(&self.rows, key) {
-                        if let Some(other) = self.rows.iter_mut().find(|r| r.bom_row == k)
+                    for k in &chain {
+                        if let Some(other) = self.rows.iter_mut().find(|r| r.bom_row == *k)
                             && other.state == BomMatchState::NeedsReview
                             && other.candidates.iter().any(|c| !c.occurrences.is_empty())
                         {
@@ -1209,18 +1249,24 @@ impl Viewer {
                             confirmed += 1;
                         }
                     }
+                    affected = chain;
                     if confirmed > 1 { format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认") } else { "已确认匹配".to_owned() }
                 }
                 ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
-                    if self.claimed_rows.contains(&key) {
-                        self.preview_mapping(app, key, &BTreeSet::new())?;
-                        mapping = true;
-                        self.claimed_rows.remove(&key);
-                        self.rows[index].candidates.clear();
-                        self.rows[index].state = BomMatchState::NotFound;
-                    } else {
-                        self.rows[index].state = BomMatchState::NeedsReview;
+                    let chain = crate::panel::chain_rows(&self.rows, key);
+                    for k in &chain {
+                        let Some(index) = self.rows.iter().position(|r| r.bom_row == *k) else { continue };
+                        if self.claimed_rows.contains(k) {
+                            self.preview_mapping(app, *k, &BTreeSet::new())?;
+                            mapping = true;
+                            self.claimed_rows.remove(k);
+                            self.rows[index].candidates.clear();
+                            self.rows[index].state = BomMatchState::NotFound;
+                        } else {
+                            self.rows[index].state = BomMatchState::NeedsReview;
+                        }
                     }
+                    affected = chain;
                     "已退回复核".to_owned()
                 }
                 ReviewAction::ClaimRow { occurrences, .. } if row.state == BomMatchState::NotFound && !occurrences.is_empty() => {
@@ -1252,9 +1298,13 @@ impl Viewer {
                     format!("已认领 {} 件", paths.len())
                 }
                 _ => return Err("当前行的核对状态已变更".into()),
-            }
+            };
+            (message, affected)
         };
-        self.panel.review_changed(&self.rows, key);
+        let (message, affected) = message;
+        for k in &affected {
+            self.panel.review_changed(&self.rows, *k);
+        }
         if mapping {
             self.box_pending = None;
             app.session.selection.clear();
@@ -1666,6 +1716,11 @@ impl Viewer {
         if self.editing() {
             return;
         }
+        if self.block_step {
+            // 逐步显示先复位成普通选择，再按白模开关继续。
+            self.end_block_step(app);
+            self.isolate(app);
+        }
         let on = !self.panel.white_model();
         self.panel.set_white_model(on);
         if on {
@@ -1674,7 +1729,34 @@ impl Viewer {
                 app.set_status(error, true);
             }
         } else if let Some(style) = self.saved_style.take() {
-            app.ui.visual_style = style;
+            self.set_visual_style(app, style);
+        }
+        app.session.selection.clear();
+        self.panel.refresh_colours(app, false);
+    }
+
+    fn set_visual_style(&mut self, app: &mut SolveApp, style: u8) {
+        if let Some(name) = ribbon::style_name(style)
+            && let Err(error) = app.run("view.visual_style", serde_json::json!({ "style": name }))
+        {
+            app.set_status(error, true);
+        }
+    }
+
+    /// 结束搭积木逐步显示：自动配色和视觉样式回到进入前的设置，白模关闭。
+    fn end_block_step(&mut self, app: &mut SolveApp) {
+        if !self.block_step {
+            return;
+        }
+        self.block_step = false;
+        if let Some(auto) = self.step_auto.take() {
+            self.panel.auto_colours(auto);
+        }
+        if self.panel.white_model() {
+            self.panel.set_white_model(false);
+            if let Some(style) = self.saved_style.take() {
+                self.set_visual_style(app, style);
+            }
         }
         app.session.selection.clear();
         self.panel.refresh_colours(app, false);
@@ -2250,15 +2332,23 @@ impl Viewer {
         app.set_status(error, true);
     }
 
-    fn save_blocks(&mut self, app: &mut SolveApp) {
-        let Some(source) = self.source.as_ref() else { return };
+    /// 写盘成功返回 true；失败时错误留在状态栏，调用方不能再报成功。
+    fn save_blocks(&mut self, app: &mut SolveApp) -> bool {
+        let Some(source) = self.source.as_ref() else { return false };
         let step = source.assembly.sha256.clone();
-        if let Err(error) = self.blocks.save(&self.blocks_dir, &step) {
-            app.set_status(error, true);
+        match self.blocks.save(&self.blocks_dir, &step) {
+            Ok(()) => true,
+            Err(error) => {
+                app.set_status(error, true);
+                false
+            }
         }
     }
 
     fn apply_block(&mut self, app: &mut SolveApp, action: BlockAction) {
+        if self.editing() || app.is_loading_parts() || app.home.open {
+            return;
+        }
         match action {
             BlockAction::Save => {
                 let paths: Vec<String> = self.panel.paths().into_iter().collect();
@@ -2270,8 +2360,9 @@ impl Viewer {
                     let block = &self.blocks.blocks[index];
                     (block.name.clone(), position_roots(block.paths.iter().map(String::as_str)).len())
                 };
-                self.save_blocks(app);
-                app.set_status(format!("已把 {positions} 处存为{name}"), false);
+                if self.save_blocks(app) {
+                    app.set_status(format!("已把 {positions} 处存为{name}"), false);
+                }
             }
             BlockAction::Show(index) => {
                 let Some(block) = self.blocks.blocks.get(index) else { return };
@@ -2290,34 +2381,61 @@ impl Viewer {
                 self.panel.set_selection_paths(&self.rows, &paths);
                 self.update_selection(app, true);
             }
-            BlockAction::Step(index) => {
-                let mut paths: Vec<String> = Vec::new();
-                for block in self.blocks.blocks.iter().take(index + 1) {
-                    for path in &block.paths {
-                        if !paths.contains(path) {
-                            paths.push(path.clone());
-                        }
-                    }
-                }
-                self.panel.set_selection_paths(&self.rows, &paths);
-                self.update_selection(app, true);
-            }
+            BlockAction::Step(index) => self.show_block_step(app, index),
             BlockAction::Move(index, delta) => {
+                self.panel.clear_block_rename();
                 if self.blocks.shift(index, delta) {
                     self.save_blocks(app);
                 }
             }
             BlockAction::Remove(index) => {
+                self.panel.clear_block_rename();
                 if self.blocks.remove(index) {
                     self.save_blocks(app);
                 }
             }
             BlockAction::Rename(index, name) => {
-                if self.blocks.rename(index, &name) {
-                    self.save_blocks(app);
+                let Some(previous) = self.blocks.blocks.get(index).map(|block| block.name.clone()) else { return };
+                if self.blocks.rename(index, &name) && !self.save_blocks(app) {
+                    // 盘上还是旧名字：界面也保留旧名，避免两边不一致。
+                    if let Some(block) = self.blocks.blocks.get_mut(index) {
+                        block.name = previous;
+                    }
                 }
             }
         }
+    }
+
+    /// 搭积木逐步显示：前面模块白模，当前模块上色选中，后面的模块和整机其余零件隐藏。
+    fn show_block_step(&mut self, app: &mut SolveApp, index: usize) {
+        let Some(block) = self.blocks.blocks.get(index) else { return };
+        let current = block.paths.clone();
+        let mut visible: BTreeSet<String> = BTreeSet::new();
+        for block in self.blocks.blocks.iter().take(index + 1) {
+            visible.extend(block.paths.iter().cloned());
+        }
+        if !self.panel.white_model() {
+            self.toggle_sop_look(app);
+        }
+        self.block_step = true;
+        if self.step_auto.is_none() {
+            self.step_auto = Some(self.panel.automatic());
+            if !self.panel.automatic() {
+                self.panel.auto_colours(true);
+            }
+        }
+        self.panel.set_selection_paths(&self.rows, &current);
+        app.viewport.cancel_part_pick();
+        close_display_dialog(app);
+        self.box_pending = None;
+        app.session.selection.clear();
+        self.focus.reset_scope();
+        app.preferences.isolate_others = IsolateShow::Hidden;
+        if let Err(error) = context::isolate(app, &visible) {
+            self.display_failed(app, error);
+            return;
+        }
+        self.finish_display(app, visible, false);
     }
 
     fn update_selection(&mut self, app: &mut SolveApp, changed: bool) -> bool {
@@ -2375,6 +2493,8 @@ impl Viewer {
     fn isolate(&mut self, app: &mut SolveApp) {
         #[cfg(feature = "bench-view")]
         let _isolate = solidcraft_engine::profile::span("desktop", "viewer.isolate");
+        // 普通选件、显示整机和 3D 指定都会把搭积木逐步显示复位。
+        self.end_block_step(app);
         // A section and an exploded preview describe the assembly, not the selection: ticking
         // another row keeps them where the engineer put them. Only the floating editor closes.
         app.viewport.cancel_part_pick();
@@ -2512,6 +2632,7 @@ impl Viewer {
             "view.locate" => self.locate_group(app),
             "view.return" => self.return_to_group(app),
             "open" => {
+                self.flush_workspace(app);
                 app.home.open = true;
             }
             "find" => self.panel.find(),
@@ -2531,6 +2652,7 @@ impl Viewer {
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {
                 if let Some(pair) = id.strip_prefix("recent:").and_then(|index| index.parse().ok()).and_then(|index: usize| self.recent.pair(index)) {
+                    self.flush_workspace(app);
                     app.home.open = true;
                     self.open_pair(pair, None, ctx);
                 }
@@ -4001,6 +4123,304 @@ mod tests {
         assert!(fresh.review_error.is_some());
         assert!(fresh.review_action(&mut h.app, ReviewAction::ConfirmRow(1)).is_err());
         assert_eq!(std::fs::read(&saved_path).map_err(|e| e.to_string())?, corrupt);
+        Ok(())
+    }
+
+    struct Lab {
+        h: Harness,
+        viewer: std::rc::Rc<std::cell::RefCell<Viewer>>,
+        assembly: Arc<import::Assembly>,
+        first: String,
+        second: String,
+    }
+
+    impl Lab {
+        fn open() -> Result<Self, String> {
+            let mut h = Harness::new();
+            art::install(&h.ctx);
+            h.app.home.open = false;
+            let step = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step");
+            let import::Loaded::Assembly { session, materials, .. } = import::load(&step, None, None)? else {
+                return Err("expected STEP".into());
+            };
+            let assembly = Arc::clone(&materials.source.assembly);
+            let placed: Vec<_> = materials.rows[0].candidates[0].occurrences.iter().filter(|id| id.contains('/')).cloned().collect();
+            let [first, second] = placed.as_slice() else { return Err("expected two placed cylinders".into()) };
+            let viewer = std::rc::Rc::new(std::cell::RefCell::new(Viewer::new(art::Pictures::load(&h.ctx)?)));
+            {
+                let mut v = viewer.borrow_mut();
+                v.reviews_dir = Some(h.dir.join("reviews"));
+                v.viewbooks_dir = h.dir.join("viewbooks");
+                v.workspace_dir = h.dir.join("workspace");
+                v.blocks_dir = h.dir.join("modules");
+            }
+            h.app.set_viewer(viewer.clone());
+            assert!(h.app.take_viewer_session(*session));
+            h.app.open_in_steps();
+            Ok(Self { h, viewer, assembly, first: first.clone(), second: second.clone() })
+        }
+
+        fn adopt(&mut self, rows: Vec<ViewerMaterial>, bom_sha: Option<&str>) {
+            {
+                let mut v = self.viewer.borrow_mut();
+                v.bom = bom_sha.map(|_| self.h.dir.join("bom.xlsx"));
+                v.adopt(
+                    &mut self.h.app,
+                    import::Materials {
+                        source: import::Source {
+                            assembly: Arc::clone(&self.assembly),
+                            bom_sha256: bom_sha.map(str::to_owned),
+                            bom: None,
+                            bom_target: None,
+                        },
+                        rows,
+                    },
+                    None,
+                );
+            }
+            for _ in 0..120 {
+                self.h.frame();
+                if !self.h.app.is_loading_parts() {
+                    break;
+                }
+            }
+            assert!(!self.h.app.is_loading_parts());
+        }
+    }
+
+    fn select_part(v: &mut Viewer, index: usize) -> bool {
+        v.panel.select_all_row(&v.rows[index])
+    }
+
+    fn toggle_part(v: &mut Viewer, index: usize) -> bool {
+        v.panel.toggle_row(&v.rows[index])
+    }
+
+    fn fresh_viewer(lab: &Lab) -> Result<Viewer, String> {
+        let mut v = Viewer::new(art::Pictures::load(&lab.h.ctx)?);
+        v.reviews_dir = Some(lab.h.dir.join("reviews"));
+        v.viewbooks_dir = lab.h.dir.join("viewbooks");
+        v.workspace_dir = lab.h.dir.join("workspace");
+        v.blocks_dir = lab.h.dir.join("modules");
+        Ok(v)
+    }
+
+    #[test]
+    fn restoring_a_view_after_rows_move_in_a_re_saved_list_keeps_selection_and_styles() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let first = lab.first.clone();
+        let second = lab.second.clone();
+        lab.adopt(vec![material(1, "D-01", "圆柱", &[&first]), material(2, "D-02", "圆柱", &[&second])], Some(&"dd".repeat(32)));
+        let snap = {
+            let mut v = lab.viewer.borrow_mut();
+            v.viewport = [1280, 720];
+            assert!(select_part(&mut v, 0));
+            v.panel.auto_colours(true);
+            v.panel.refresh_colours(&mut lab.h.app, true);
+            v.snapshot(&lab.h.app)?
+        };
+        // The list was re-saved with a row inserted above the part: both rows move down by ten.
+        let shifted = || {
+            let mut inserted = material(1, "D-99", "垫片", &[]);
+            inserted.part_no = "P-NEW".into();
+            inserted.state = BomMatchState::NotFound;
+            inserted.candidates.clear();
+            let mut moved = material(11, "D-01", "圆柱", &[&first]);
+            moved.part_no = "P-1".into();
+            let mut other = material(12, "D-02", "圆柱", &[&second]);
+            other.part_no = "P-2".into();
+            vec![inserted, moved, other]
+        };
+        let mut v = lab.viewer.borrow_mut();
+        v.rows = shifted();
+        v.baseline_rows = shifted();
+        v.restore_view(&mut lab.h.app, &snap)?;
+        assert_eq!(v.panel.selected().keys().copied().collect::<Vec<_>>(), vec![11]);
+        assert_eq!(v.panel.selected()[&11], vec![first]);
+        assert!(v.panel.selected().get(&1).is_none());
+        assert!(v.panel.save_styles(&v.rows).iter().any(|style| style.row == 11 && style.color.is_some()), "the colour follows the moved row");
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_line_query_wins_over_the_old_workspace_and_a_failed_restore_keeps_the_archive() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let first = lab.first.clone();
+        let second = lab.second.clone();
+        let bom_sha = "ee".repeat(32);
+        let rows = || vec![material(1, "D-01", "圆柱", &[&first]), material(2, "D-02", "圆柱", &[&second])];
+        lab.adopt(rows(), Some(&bom_sha));
+        let step = lab.assembly.sha256.clone();
+        let file = {
+            let mut v = lab.viewer.borrow_mut();
+            v.viewport = [1280, 720];
+            assert!(select_part(&mut v, 1));
+            let view = v.snapshot(&lab.h.app)?;
+            let path = v.workspace_file(&step);
+            std::fs::create_dir_all(path.parent().ok_or("workspace parent")?).map_err(|e| e.to_string())?;
+            snapshot::write(&path, &view)?;
+            path
+        };
+        // A query on the command line starts in its own selection, not the old working state.
+        let mut queried = fresh_viewer(&lab)?;
+        queried.bom = Some(lab.h.dir.join("bom.xlsx"));
+        queried.query = Some("D-01".to_owned());
+        queried.adopt(
+            &mut lab.h.app,
+            import::Materials {
+                source: import::Source { assembly: Arc::clone(&lab.assembly), bom_sha256: Some(bom_sha.clone()), bom: None, bom_target: None },
+                rows: rows(),
+            },
+            None,
+        );
+        assert!(queried.pending_workspace.is_none(), "the query selection must not be replaced by the old workspace");
+        assert_eq!(queried.panel.selected().get(&1), Some(&vec![first.clone()]));
+        assert!(!queried.panel.selected().contains_key(&2));
+        // Without a query the workspace is read. A view that no longer matches the list must not overwrite it.
+        let mut doomed = snapshot::read(&file)?;
+        doomed.focus[0].part_no = "GONE".into();
+        std::fs::write(&file, serde_json::to_vec(&doomed).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let archive = std::fs::read(&file).map_err(|e| e.to_string())?;
+        let mut reopened = fresh_viewer(&lab)?;
+        reopened.bom = Some(lab.h.dir.join("bom.xlsx"));
+        reopened.adopt(
+            &mut lab.h.app,
+            import::Materials {
+                source: import::Source { assembly: Arc::clone(&lab.assembly), bom_sha256: Some(bom_sha.clone()), bom: None, bom_target: None },
+                rows: rows(),
+            },
+            None,
+        );
+        assert!(reopened.pending_workspace.is_some());
+        reopened.viewport = [1280, 720];
+        reopened.restore_pending_workspace(&mut lab.h.app);
+        assert!(reopened.pending_workspace.is_none());
+        reopened.autosave_workspace(&mut lab.h.app, &lab.h.ctx);
+        assert_eq!(std::fs::read(&file).map_err(|e| e.to_string())?, archive, "a failed restore keeps the archive on disk");
+        // Once the engineer changes the working state the archive is written again.
+        assert!(select_part(&mut reopened, 0));
+        reopened.autosave_workspace(&mut lab.h.app, &lab.h.ctx);
+        assert_ne!(std::fs::read(&file).map_err(|e| e.to_string())?, archive);
+        Ok(())
+    }
+
+    #[test]
+    fn reviewing_a_process_chain_clears_claims_and_selection_for_every_row() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let first = lab.first.clone();
+        let second = lab.second.clone();
+        let rows = || {
+            let mut lost = material(3, "D-01", "圆柱", &[]);
+            lost.state = BomMatchState::NotFound;
+            lost.candidates.clear();
+            let mut chain = vec![material(1, "D-01", "圆柱", &[&first]), material(2, "D-01", "圆柱", &[&first]), lost];
+            chain[0].sequence = "1.0".into();
+            chain[1].sequence = "1.1".into();
+            chain[1].parent_sequence = Some("1.0".into());
+            chain[2].sequence = "1.2".into();
+            chain[2].parent_sequence = Some("1.0".into());
+            chain
+        };
+        lab.adopt(rows(), Some(&"cc".repeat(32)));
+        let mut v = lab.viewer.borrow_mut();
+        v.viewport = [1280, 720];
+        v.review_action(&mut lab.h.app, ReviewAction::ConfirmRow(1))?;
+        assert_eq!(v.rows[0].state, BomMatchState::Confirmed);
+        assert_eq!(v.rows[1].state, BomMatchState::Confirmed);
+        assert_eq!(v.rows[2].state, BomMatchState::NotFound);
+        v.review_action(&mut lab.h.app, ReviewAction::ClaimRow { bom_row: 3, occurrences: vec![second.clone()] })?;
+        assert!(v.claimed_rows.contains(&3));
+        assert!(select_part(&mut v, 0));
+        assert!(select_part(&mut v, 1));
+        assert_eq!(v.panel.selected().len(), 3);
+        v.review_action(&mut lab.h.app, ReviewAction::WithdrawRow(1))?;
+        assert!(v.review_store.as_ref().is_some_and(|store| store.decisions().is_empty()), "every chain row is withdrawn");
+        assert!(v.claimed_rows.is_empty(), "claims are dropped for the whole chain");
+        assert_eq!(v.rows[0].state, BomMatchState::NeedsReview);
+        assert_eq!(v.rows[1].state, BomMatchState::NeedsReview);
+        assert_eq!(v.rows[2].state, BomMatchState::NotFound);
+        assert!(v.rows[2].candidates.is_empty());
+        assert!(v.panel.selected().is_empty(), "the selection of every chain row is released");
+        Ok(())
+    }
+
+    #[test]
+    fn block_steps_show_earlier_modules_white_the_current_coloured_and_hide_the_rest() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let first = lab.first.clone();
+        let second = lab.second.clone();
+        lab.adopt(vec![material(1, "D-01", "圆柱", &[&first]), material(2, "D-02", "圆柱", &[&second])], Some(&"ff".repeat(32)));
+        {
+            let mut v = lab.viewer.borrow_mut();
+            v.viewport = [1280, 720];
+            let mut book = BlockBook::default();
+            book.add(vec![first.clone()]);
+            book.add(vec![second.clone()]);
+            v.blocks = book;
+            v.apply_block(&mut lab.h.app, BlockAction::Step(1));
+            assert!(v.block_step);
+            assert!(v.panel.white_model());
+            assert!(v.panel.automatic());
+            assert_eq!(v.panel.selected().len(), 1);
+            assert_eq!(v.panel.selected().get(&2), Some(&vec![second.clone()]), "only the current module is selected");
+            assert_eq!(v.shown, BTreeSet::from([first.clone(), second.clone()]), "earlier modules stay visible as white");
+            assert_eq!(lab.h.app.preferences.isolate_others, IsolateShow::Hidden);
+        }
+        {
+            let mut v = lab.viewer.borrow_mut();
+            // A normal selection change leaves the step: white model and auto colour return to how they were.
+            assert!(toggle_part(&mut v, 0));
+            v.update_selection(&mut lab.h.app, true);
+            assert!(!v.block_step);
+            assert!(!v.panel.white_model());
+            assert!(!v.panel.automatic());
+            assert_eq!(v.shown, BTreeSet::from([first.clone(), second.clone()]), "the normal selection shows only what is selected");
+            assert_eq!(v.panel.selected().len(), 2);
+            // Stepping again and pressing the white model button leaves the step as a plain white model.
+            v.apply_block(&mut lab.h.app, BlockAction::Step(1));
+            assert!(v.block_step);
+            v.toggle_sop_look(&mut lab.h.app);
+            assert!(!v.block_step);
+            assert!(v.panel.white_model());
+            assert!(!v.panel.automatic());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_module_save_never_reports_success() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let first = lab.first.clone();
+        lab.adopt(vec![material(1, "D-01", "圆柱", &[&first])], Some(&"aa".repeat(32)));
+        let blocker = lab.h.dir.join("blocked");
+        std::fs::write(&blocker, b"x").map_err(|e| e.to_string())?;
+        let mut v = lab.viewer.borrow_mut();
+        v.blocks_dir = blocker.join("modules");
+        assert!(select_part(&mut v, 0));
+        v.apply_block(&mut lab.h.app, BlockAction::Save);
+        let (text, _, error) = lab.h.app.status.clone().ok_or("missing status")?;
+        assert!(error, "a failed module save reports an error");
+        assert!(text.contains("模块"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_plain_step_does_not_carry_bom_review_decisions() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let first = lab.first.clone();
+        let step = lab.assembly.sha256.clone();
+        let mut old = review::ReviewStore::empty(&step, Some(&"12".repeat(32)));
+        old.confirm_row(&material(1, "D-01", "圆柱", &[&first])).map_err(|e| e.to_string())?;
+        let dir = lab.h.dir.join("reviews");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        old.save_to_dir(&dir).map_err(|e| e.to_string())?;
+        lab.adopt(vec![material(1, "D-01", "圆柱", &[&first])], None);
+        let v = lab.viewer.borrow();
+        assert!(v.review_store.as_ref().is_some_and(|store| store.decisions().is_empty()));
+        assert!(
+            lab.h.app.status.as_ref().is_none_or(|(text, _, _)| !text.contains("物料清单已变更")),
+            "a drawing without a list must not claim its list changed"
+        );
         Ok(())
     }
 }

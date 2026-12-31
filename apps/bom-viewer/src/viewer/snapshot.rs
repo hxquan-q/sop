@@ -80,7 +80,13 @@ fn restore_span(
     camera.is_valid().then_some(camera).ok_or_else(|| "视图的相机参数无效".to_owned())
 }
 
-fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMaterial]) -> Result<BTreeMap<u32, Vec<String>>, String> {
+/// 视图解析结果：选中项按当前行号存放，`rows` 记下保存时行号到当前行号的对应。
+struct Resolved {
+    selection: BTreeMap<u32, Vec<String>>,
+    rows: BTreeMap<u32, u32>,
+}
+
+fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMaterial]) -> Result<Resolved, String> {
     if view.version != ViewerSnapshot::VERSION {
         return Err("不支持的视图版本".into());
     }
@@ -94,6 +100,7 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
         return Err("视图与当前装配的安装变换不一致".into());
     }
     let mut selection = BTreeMap::new();
+    let mut moved = BTreeMap::new();
     for item in &view.focus {
         // A re-saved list can move rows; the part number still finds the row.
         let row = match rows.iter().find(|r| r.bom_row == item.row && r.part_no == item.part_no) {
@@ -118,11 +125,12 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
         {
             return Err("视图中的安装位置与当前装配不一致".into());
         }
-        if selection.insert(item.row, item.occurrences.iter().map(|o| o.id.clone()).collect()).is_some() {
+        if selection.insert(row.bom_row, item.occurrences.iter().map(|o| o.id.clone()).collect()).is_some() {
             return Err("视图中的物料行重复".into());
         }
+        moved.insert(item.row, row.bom_row);
     }
-    Ok(selection)
+    Ok(Resolved { selection, rows: moved })
 }
 
 /// The working state kept for each drawing, so closing or changing the list loses nothing.
@@ -143,7 +151,7 @@ impl Viewer {
         }
     }
 
-    fn workspace_state(&mut self, app: &mut SolveApp) -> Option<(String, ViewerSnapshot, Vec<u8>)> {
+    pub(super) fn workspace_state(&mut self, app: &mut SolveApp) -> Option<(String, ViewerSnapshot, Vec<u8>)> {
         if app.home.open
             || app.is_loading_parts()
             || self.editing()
@@ -171,6 +179,13 @@ impl Viewer {
     /// Keep the working state as it changes; a change just made waits for the quiet that follows it.
     pub(super) fn autosave_workspace(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         let Some((step, view, bytes)) = self.workspace_state(app) else { return };
+        // A failed restore keeps the archive on disk until the engineer changes the working state.
+        if let Some((held_step, held_bytes)) = &self.workspace_hold {
+            if held_step == &step && held_bytes == &bytes {
+                return;
+            }
+            self.workspace_hold = None;
+        }
         if self.workspace_saved.as_ref().is_some_and(|(saved, old)| saved == &step && old == &bytes) {
             return;
         }
@@ -257,6 +272,7 @@ impl Viewer {
             explode_factor: (explode > 1e-6).then_some(explode),
             label_offsets: self.panel.save_label_offsets(&source.assembly)?,
             inset_offset: self.locator.saved_offset(),
+            white_model: self.panel.white_model(),
         };
         self.focus.save_context(&source.assembly, &mut display)?;
         Ok(ViewerSnapshot {
@@ -282,7 +298,8 @@ impl Viewer {
             return Err("装配或视图尺寸尚未就绪".into());
         }
         let source = self.source.as_ref().ok_or("请先打开装配")?;
-        let selection = resolve(view, source, &self.rows)?;
+        let resolved = resolve(view, source, &self.rows)?;
+        let selection = resolved.selection;
         self.check_extras(view, &source.assembly)?;
         if let Some(display) = &view.display {
             validate_sections(&display.sections)?;
@@ -303,7 +320,7 @@ impl Viewer {
             }
             saved_explode = display.explode_factor.unwrap_or(0.0);
             focus = Focus::restore(&source.assembly, display)?;
-            panel.restore_styles(&self.rows, display)?;
+            panel.restore_styles(&self.rows, display, &resolved.rows)?;
             panel.restore_notes(&display.notes, &source.assembly, app)?;
             panel.restore_label_offsets(&display.label_offsets, &source.assembly)?;
             others = match display.others {
@@ -369,6 +386,10 @@ impl Viewer {
         if let Some(display) = &view.display {
             app.ui.visual_style = display.style;
         }
+        self.panel.set_white_model(view.display.as_ref().is_some_and(|display| display.white_model));
+        self.saved_style = None;
+        self.block_step = false;
+        self.step_auto = None;
         self.positions = None;
         self.box_pending = None;
         self.shown = paths;
@@ -430,7 +451,10 @@ impl Viewer {
 
     pub(super) fn read_view(&mut self, app: &mut SolveApp, path: &Path) {
         match read(path).and_then(|view| self.restore_view(app, &view)) {
-            Ok(()) => app.set_status("已载入视图".to_owned(), false),
+            Ok(()) => {
+                self.pending_workspace = None;
+                app.set_status("已载入视图".to_owned(), false);
+            }
             Err(error) => app.set_status(error, true),
         }
     }

@@ -348,6 +348,9 @@ pub struct ViewerDisplay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub inset_offset: Option<[f32; 2]>,
+    /// 白模显示：没有单独上色的零件显示为白色，且不画棱边。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub white_model: bool,
 }
 
 /// row 为清单行号，label 为汇总标注开关，title 为空时按物料名称和图号生成。

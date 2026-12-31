@@ -538,6 +538,11 @@ impl ActionSet {
 /// Selection click flags from held modifiers and the shift-add-only preference.
 ///
 /// Returns `(add, allow_toggle)`. When `shift_add_only`, Shift is pure-add and Primary toggles.
+/// The click holds the toggle binding (Ctrl by default), not Shift adding to the selection.
+pub fn selection_toggle(held: Held) -> bool {
+    resolve(&[Scope::Selection], None, held, Trigger::Press).contains(ModAction::SelectToggle)
+}
+
 pub fn selection_click(held: Held, shift_add_only: bool) -> (bool, bool) {
     let actions = resolve(&[Scope::Selection], None, held, Trigger::Press);
     let toggle = actions.contains(ModAction::SelectToggle);
@@ -807,6 +812,15 @@ mod tests {
         assert_eq!(selection_click(shift, false), (true, true));
         assert_eq!(selection_click(primary, true), (true, true));
         assert_eq!(selection_click(Held::default(), true), (false, false));
+    }
+
+    #[test]
+    fn selection_toggle_is_only_the_toggle_binding() {
+        let shift = Held { shift: true, ..Default::default() };
+        let primary = Held { primary: true, ..Default::default() };
+        assert!(selection_toggle(primary));
+        assert!(!selection_toggle(shift), "Shift only adds to the selection");
+        assert!(!selection_toggle(Held::default()));
     }
 
     #[test]

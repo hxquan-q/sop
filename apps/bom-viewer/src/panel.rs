@@ -226,6 +226,11 @@ impl Panel {
         self.block_action.take()
     }
 
+    /// 删改模块后不再保留指向旧下标的改名草稿。
+    pub(crate) fn clear_block_rename(&mut self) {
+        self.block_rename = None;
+    }
+
     pub(crate) fn review_changed(&mut self, rows: &[ViewerMaterial], key: u32) {
         self.totals.remove(&key);
         self.index.clear();
@@ -1241,9 +1246,10 @@ impl Panel {
                             };
                         }
                     });
-                    if self.block_rename.as_ref().is_some_and(|(at, _)| *at == index) {
+                    if self.block_rename.as_ref().is_some_and(|(at, _)| *at == index)
+                        && let Some((_, mut name)) = self.block_rename.take()
+                    {
                         ui.horizontal(|ui| {
-                            let (_, mut name) = self.block_rename.take().unwrap();
                             let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
                             let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                             if kit::button(ui, "保存名称", kit::Button::Small).clicked() || enter {
@@ -1742,6 +1748,22 @@ impl Panel {
                     BomMatchState::Matched => ("已匹配", kit::SettingsBadgeTone::Neutral),
                 };
                 kit::settings_state_badge(ui, badge, tone);
+                let action = match row.state {
+                    BomMatchState::NeedsReview if available => Some("确认匹配"),
+                    BomMatchState::Confirmed => Some("退回复核"),
+                    BomMatchState::NotFound => Some("3D 指定零件"),
+                    _ => None,
+                };
+                if let Some(action) = action
+                    && kit::button(ui, action, kit::Button::Small).clicked()
+                {
+                    match row.state {
+                        BomMatchState::NeedsReview => self.review = Some(ReviewAction::ConfirmRow(row.bom_row)),
+                        BomMatchState::Confirmed => self.review = Some(ReviewAction::WithdrawRow(row.bom_row)),
+                        BomMatchState::NotFound => self.request = Some(ViewRequest::Claim(row.bom_row)),
+                        BomMatchState::Matched => {}
+                    }
+                }
             });
             let _ = &mut mixed;
         }
@@ -1824,7 +1846,7 @@ impl Panel {
         changed
     }
 
-    fn toggle_row(&mut self, row: &ViewerMaterial) -> bool {
+    pub(crate) fn toggle_row(&mut self, row: &ViewerMaterial) -> bool {
         if !selectable(row) {
             return false;
         }
@@ -1946,6 +1968,19 @@ struct Fold {
     head: Vec<usize>,
 }
 
+/// 同一零件的两行：共享候选安装位置，或料号、图号一致。子装配下不同子零件的行不合并。
+fn same_part(a: &ViewerMaterial, b: &ViewerMaterial) -> bool {
+    fn paths(row: &ViewerMaterial) -> BTreeSet<&str> {
+        row.candidates.iter().flat_map(|group| &group.occurrences).map(String::as_str).collect()
+    }
+    fn drawing(row: &ViewerMaterial) -> Option<&str> {
+        row.drawing_no.as_deref().map(str::trim).filter(|drawing| !drawing.is_empty())
+    }
+    !paths(a).is_disjoint(&paths(b))
+        || (!a.part_no.trim().is_empty() && a.part_no == b.part_no)
+        || (drawing(a).is_some() && drawing(a) == drawing(b))
+}
+
 impl Fold {
     fn of(rows: &[ViewerMaterial]) -> Self {
         let by_seq: BTreeMap<&str, usize> =
@@ -1955,7 +1990,8 @@ impl Fold {
             let mut cur = i;
             for _ in 0..64 {
                 let Some(parent) = rows[cur].parent_sequence.as_deref().and_then(|seq| by_seq.get(seq)) else { break };
-                if *parent == cur {
+                // A parent row may also be an assembly: only the same part hangs under it.
+                if *parent == cur || !same_part(&rows[cur], &rows[*parent]) {
                     break;
                 }
                 cur = *parent;
@@ -3034,5 +3070,80 @@ pub(crate) mod tests {
         assert_eq!(panel.card, None, "the only pending row was set aside");
         click(&mut panel, &rows, "dialog:button::逐条核对");
         assert_eq!(panel.card, Some(2), "set-aside rows come back on the next pass");
+    }
+
+    #[test]
+    fn folding_and_chain_confirmation_keep_different_child_parts_apart() {
+        let mut parent = material(1, "ASM-1", "总成", &["10"]);
+        parent.sequence = "1.0".into();
+        parent.part_no = "P-1".into();
+        let mut process = material(2, "ASM-1", "总成", &["10"]);
+        process.sequence = "1.1".into();
+        process.parent_sequence = Some("1.0".into());
+        process.part_no = "P-1".into();
+        let mut child = material(3, "PART-9", "垫片", &["11"]);
+        child.sequence = "1.2".into();
+        child.parent_sequence = Some("1.0".into());
+        child.part_no = "P-9".into();
+        let rows = [parent, process, child];
+        assert_eq!(chain_rows(&rows, 1), vec![1, 2]);
+        assert_eq!(chain_rows(&rows, 2), vec![1, 2]);
+        assert_eq!(chain_rows(&rows, 3), vec![3], "another child part never shares the chain");
+        assert_eq!(Fold::of(&rows).head, vec![0, 0, 2]);
+        let mut panel = Panel::new(true);
+        panel.update_search(&rows);
+        assert_eq!(panel.listed_heads(), vec![0, 2], "the other child part stays listed on its own");
+    }
+
+    #[test]
+    fn chain_details_offer_the_same_review_actions_for_child_rows() {
+        let mut parent = material(1, "D-1", "总成", &["10"]);
+        parent.state = BomMatchState::Matched;
+        parent.sequence = "1.0".into();
+        parent.part_no = "P-1".into();
+        let mut kid = material(2, "D-1", "总成", &["10"]);
+        kid.sequence = "1.1".into();
+        kid.parent_sequence = Some("1.0".into());
+        kid.part_no = "P-1".into();
+        let mut lost = material(3, "D-1", "总成", &[]);
+        lost.state = BomMatchState::NotFound;
+        lost.candidates.clear();
+        lost.sequence = "1.2".into();
+        lost.parent_sequence = Some("1.0".into());
+        lost.part_no = "P-1".into();
+        let mut rows = [parent, kid, lost];
+        let mut panel = Panel::new(true);
+        panel.expanded.insert(1);
+        let ctx = egui::Context::default();
+        let run = |panel: &mut Panel, rows: &[ViewerMaterial], events: Vec<egui::Event>| {
+            solidcraft_ui_egui::scenario::clear_handles();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    panel.show(ui, rows, None, false, &BlockBook::default());
+                });
+            });
+            output.textures_delta.clear();
+        };
+        let click = |panel: &mut Panel, rows: &[ViewerMaterial], target: &str| {
+            run(panel, rows, Vec::new());
+            let pos = solidcraft_ui_egui::scenario::handle_at(target).unwrap_or_else(|| panic!("missing target {target}"));
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                run(panel, rows, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            run(panel, rows, Vec::new());
+        };
+        click(&mut panel, &rows, "dialog:button::确认匹配");
+        assert_eq!(panel.take_review(), Some(ReviewAction::ConfirmRow(2)));
+        click(&mut panel, &rows, "dialog:button::3D 指定零件");
+        assert_eq!(panel.request(), Some(ViewRequest::Claim(3)));
+        rows[1].state = BomMatchState::Confirmed;
+        click(&mut panel, &rows, "dialog:button::退回复核");
+        assert_eq!(panel.take_review(), Some(ReviewAction::WithdrawRow(2)));
     }
 }

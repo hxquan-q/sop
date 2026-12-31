@@ -54,6 +54,11 @@ const MORE_VIEWS: [(&str, &str); 3] = [("view.back", "后视"), ("view.left", "�
 /// `view.visual_style`'s names, in `ui.visual_style`'s order.
 const STYLES: [&str; 4] = ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges"];
 
+/// 视觉样式下标对应的 `view.visual_style` 名称。
+pub(crate) fn style_name(index: u8) -> Option<&'static str> {
+    STYLES.get(usize::from(index)).copied()
+}
+
 const TAB_HANDLES: ribbon::TabHandles<'static> =
     ribbon::TabHandles { tab: "tab:", tab_rect: "toolbar_tab:", add: "ribbon:add_tab", action: "ribbon:" };
 const HANDLES: ribbon::Handles<'static> = ribbon::Handles {

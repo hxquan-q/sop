@@ -15455,7 +15455,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if resp.double_clicked() && !pen_select && !add && mods.is_none() && app.dialog.is_none() && !app.viewport.viewer_box_mode {
                             viewer_pick::Action::Double
                         } else {
-                            viewer_pick::Action::Select { add, toggle: allow_toggle, pen: pen_select }
+                            viewer_pick::Action::Select {
+                                add,
+                                toggle: allow_toggle,
+                                pen: pen_select,
+                                switch: crate::tool_modifiers::selection_toggle(held_mods),
+                            }
                         };
                     viewer_pick::request(app, ui.ctx(), &proj, p, action);
                 }
@@ -23055,7 +23060,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_viewer_at(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, at: Pos2) {
-        viewer_pick::request(app, ctx, proj, at, viewer_pick::Action::Select { add: false, toggle: false, pen: false });
+        viewer_pick::request(app, ctx, proj, at, viewer_pick::Action::Select { add: false, toggle: false, pen: false, switch: false });
         while app.viewport.picking_part() {
             std::thread::yield_now();
             viewer_pick::poll(app, ctx, proj, true);
@@ -23549,9 +23554,9 @@ mod tests {
         hover_frame(&mut app, &ctx, vec![]);
         let proj = projection(&app, app.viewport.rect.unwrap());
         let [a, b, c] = [4.0, 16.0, 28.0].map(|x| proj.to_screen(Vec3::new(x, 4.0, 2.0)).unwrap());
-        let plain = Select { add: false, toggle: false, pen: false };
-        let shift = Select { add: true, toggle: false, pen: false };
-        let ctrl = Select { add: true, toggle: true, pen: false };
+        let plain = Select { add: false, toggle: false, pen: false, switch: false };
+        let shift = Select { add: true, toggle: false, pen: false, switch: false };
+        let ctrl = Select { add: true, toggle: true, pen: false, switch: true };
         viewer_pick::request(&mut app, &ctx, &proj, a, Menu);
         viewer_pick::request(&mut app, &ctx, &proj, b, plain);
         finish_viewer_picks(&mut app, &ctx);

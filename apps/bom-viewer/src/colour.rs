@@ -133,21 +133,25 @@ impl Panel {
             .collect()
     }
 
-    pub(crate) fn restore_styles(&mut self, rows: &[ViewerMaterial], display: &ViewerDisplay) -> Result<(), String> {
+    /// `rows_map` 把保存时的行号映到重排后当前行号；映射里没有的行按原行号查，当前清单已没有该行就跳过。
+    pub(crate) fn restore_styles(&mut self, rows: &[ViewerMaterial], display: &ViewerDisplay, rows_map: &BTreeMap<u32, u32>) -> Result<(), String> {
         let mut remaining: BTreeSet<_> = rows.iter().map(|r| r.bom_row).collect();
         self.auto_colours(display.auto_colors);
         if display.summaries {
             self.toggle_summaries();
         }
         for style in &display.rows {
-            if !remaining.remove(&style.row) {
-                return Err("视图中的配色或标注行无效".into());
+            let row = rows_map.get(&style.row).copied().unwrap_or(style.row);
+            if !remaining.remove(&row) {
+                continue;
             }
-            self.restore_label(style)?;
+            let mut style = style.clone();
+            style.row = row;
+            self.restore_label(&style)?;
             if style.fixed {
-                self.palette.set(style.row, style.color);
+                self.palette.set(row, style.color);
             } else if let Some(color) = style.color {
-                self.palette.automatic.insert(style.row, color);
+                self.palette.automatic.insert(row, color);
             }
         }
         Ok(())
@@ -467,6 +471,24 @@ mod tests {
         assert!(!muted.contains_key(&vec![2, 3, 4, 1]));
         assert_eq!(panel.palette.swatch(1), None);
         assert_eq!(panel.palette.swatch(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn white_model_paints_earlier_modules_white_and_keeps_the_selected_colour() -> Result<(), String> {
+        let mut panel = Panel::new(true);
+        panel.palette.bodies = BTreeSet::from([vec![2, 3, 1], vec![2, 3, 2]]);
+        let earlier = material(1, "P-1", "螺钉", &["2/3/1"]);
+        let current = material(2, "P-2", "螺母", &["2/3/2"]);
+        panel.auto_colours(true);
+        panel.toggle_row(&current);
+        panel.palette.distinguish(panel.selection.keys().copied());
+        panel.set_white_model(true);
+        let table = panel.colour_table()?;
+        assert_eq!(table.get(&vec![2, 3, 1]), Some(&[245, 246, 248]), "an earlier module is white");
+        let coloured = panel.palette.get(current.bom_row).ok_or("the selected row needs a colour")?;
+        assert_eq!(table.get(&vec![2, 3, 2]), Some(&coloured), "the current module keeps its colour");
+        let _ = earlier;
         Ok(())
     }
 }
