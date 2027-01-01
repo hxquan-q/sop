@@ -4,8 +4,7 @@ use std::ops::Range;
 
 use egui::{Align, Key, Layout, ScrollArea, Ui};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit as kit;
-use solidcraft_ui_kit::{BackingTooltipExt as _, checkbox_indeterminate, search_field};
+use solidcraft_ui_kit::{self as kit, BackingTooltipExt as _, Button::Enabled, checkbox_indeterminate, search_field};
 use sop_model::{BomDifferenceField, BomMatchState, Quantity, ViewerMaterial};
 
 use crate::blocks::BlockBook;
@@ -552,7 +551,7 @@ impl Panel {
                         self.review = Some(ReviewAction::ExportCsv);
                     }
                     let pending = rows.iter().any(|row| row.state == BomMatchState::NeedsReview);
-                    if kit::button(ui, "逐条核对", kit::Button::Enabled(pending)).clicked() {
+                    if kit::button(ui, "逐条核对", Enabled(pending)).clicked() {
                         self.card_skipped.clear();
                         self.card = self.next_review_row(rows, None, &self.card_skipped);
                     }
@@ -1088,11 +1087,10 @@ impl Panel {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = t.space_4;
                                 ui.add_space(t.space_16);
-                                if kit::button(ui, format!("全选此行 ({total_paths})"), kit::Button::Enabled(chosen < total_paths)).clicked() {
+                                if kit::button(ui, format!("全选此行 ({total_paths})"), Enabled(chosen < total_paths)).clicked() {
                                     changed |= self.select_all_row(row);
                                 }
-                                if kit::button(ui, "仅留当前位置", kit::Button::Enabled(chosen > 1 && self.current_in_row(row).is_some())).clicked()
-                                {
+                                if kit::button(ui, "仅留当前位置", Enabled(chosen > 1 && self.current_in_row(row).is_some())).clicked() {
                                     changed |= self.keep_current_instance(row);
                                 }
                             });
@@ -1231,7 +1229,7 @@ impl Panel {
             ui.add_space(t.space_8);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = t.space_6;
-                if kit::button(ui, "是同一件，确认匹配", kit::Button::Enabled(can_confirm)).clicked() || (enter && can_confirm) {
+                if kit::button(ui, "是同一件，确认匹配", Enabled(can_confirm)).clicked() || (enter && can_confirm) {
                     self.review = Some(ReviewAction::ConfirmRow(row.bom_row));
                 }
                 if kit::button(ui, "先放着", kit::Button::Small).clicked() {
@@ -1251,7 +1249,7 @@ impl Panel {
         let t = Tokens::get();
         let changed = false;
         ui.add_space(t.space_4);
-        if kit::button(ui, "把已选组合存为模块", kit::Button::Enabled(self.has_selection())).clicked() {
+        if kit::button(ui, "把已选组合存为模块", Enabled(self.has_selection())).clicked() {
             self.block_action = Some(BlockAction::Save);
         }
         ui.separator();
@@ -1303,9 +1301,9 @@ impl Panel {
                     if self.block_rename.as_ref().is_some_and(|(at, _)| *at == index)
                         && let Some((_, mut name)) = self.block_rename.take()
                     {
-                        ui.horizontal(|ui| {
-                            let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
-                            let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                        ui.horizontal_wrapped(|ui| {
+                            let size = egui::vec2(ui.available_width().min(140.0), kit::row_height());
+                            let (enter, _) = ui.allocate_ui(size, |ui| kit::text_field(ui, &mut name, "")).inner;
                             if kit::button(ui, "保存名称", kit::Button::Small).clicked() || enter {
                                 if !name.trim().is_empty() {
                                     self.block_action = Some(BlockAction::Rename(index, name));

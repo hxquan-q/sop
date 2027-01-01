@@ -5,7 +5,7 @@ use serde_json::json;
 use solidcraft_engine::schema::view_navigation::IsolateShow;
 use solidcraft_theme::{AccentRamp, TabAccent, Tokens};
 use solidcraft_ui_egui::SolveApp;
-use solidcraft_ui_kit::{BackingTooltipExt as _, Container, Item, Menu, MenuAnchor, Surface, app_bar, ribbon};
+use solidcraft_ui_kit::{BackingTooltipExt as _, Button::Enabled, Container, Item, Menu, MenuAnchor, Surface, app_bar, ribbon};
 
 use crate::viewer::{Mode, Viewer, close_display_dialog, one_part};
 
@@ -343,7 +343,7 @@ impl Viewer {
         }
         for (action, width) in actions.iter().zip(widths).take(count).rev() {
             let at = place(width);
-            let button = solidcraft_ui_kit::button_at(ui, action.id, at, action.label, solidcraft_ui_kit::Button::Enabled(action.ready.is_ok()));
+            let button = solidcraft_ui_kit::button_at(ui, action.id, at, action.label, Enabled(action.ready.is_ok()));
             solidcraft_ui_egui::scenario::publish_target(&format!("ribbon:{}", action.id), button.rect);
             if button.clicked() {
                 button.surrender_focus();

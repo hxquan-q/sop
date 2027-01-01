@@ -4,7 +4,7 @@ use crate::viewbook::ViewBookAction;
 use egui::{Align, Layout, Ui};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_egui::{SolveApp, tr};
-use solidcraft_ui_kit as kit;
+use solidcraft_ui_kit::{self as kit, Button::Enabled};
 
 impl Viewer {
     pub(crate) fn focus_work(&mut self, app: &mut SolveApp) {
@@ -126,7 +126,7 @@ impl Viewer {
                 };
                 kit::tree_row(&mut upper, egui::Id::unique("station-title"), &header);
                 upper.horizontal_wrapped(|ui| {
-                    if kit::button(ui, tr!("viewer.place.previous"), kit::Button::Enabled(index > 0)).clicked() {
+                    if kit::button(ui, tr!("viewer.place.previous"), Enabled(index > 0)).clicked() {
                         self.previous(app, index)
                     }
                     if self.focus.mode == Mode::Detail && kit::button(ui, tr!("viewer.book.drop"), kit::Button::Small).clicked() {

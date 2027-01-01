@@ -7,7 +7,7 @@ use solidcraft_engine::doc::{
     component_color::{PALETTE, automatic_color},
 };
 use solidcraft_ui_egui::SolveApp;
-use solidcraft_ui_kit as kit;
+use solidcraft_ui_kit::{self as kit, Button::Enabled};
 use sop_model::{LABEL_GROUP_COLORS, ViewerDisplay, ViewerMaterial, ViewerRowStyle};
 
 use super::{Panel, title};
@@ -359,7 +359,7 @@ impl Panel {
                         if kit::color_field(ui, &mut rgb).changed() {
                             self.palette.set(key, Some(rgb));
                         }
-                        if kit::button(ui, "原色", kit::Button::Enabled(enabled)).clicked() {
+                        if kit::button(ui, "原色", Enabled(enabled)).clicked() {
                             self.palette.set(key, None);
                         }
                     });

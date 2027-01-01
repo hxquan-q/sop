@@ -9,7 +9,7 @@ use egui::{Align, Layout, Ui};
 use serde_json::{Value, json};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_egui::tr;
-use solidcraft_ui_kit as kit;
+use solidcraft_ui_kit::{self as kit, Button::Enabled};
 use sop_model::ViewerSnapshot;
 
 /// The index a batch export writes beside its pictures.
@@ -545,7 +545,7 @@ impl ViewBook {
                 if kit::button(ui, tr!("viewer.book.cancel"), kit::Button::Small).clicked() {
                     self.confirm = None
                 }
-                if kit::button(ui, tr!("viewer.book.ok"), kit::Button::Enabled(deleting || ready)).clicked() {
+                if kit::button(ui, tr!("viewer.book.ok"), Enabled(deleting || ready)).clicked() {
                     action = Some(ask)
                 }
             });
@@ -559,7 +559,7 @@ impl ViewBook {
         } else {
             kit::text(ui, tr!("viewer.book.prompt"), kit::Text::Inline);
             ui.horizontal_wrapped(|ui| {
-                if kit::button(ui, tr!("viewer.book.batch"), kit::Button::Enabled(ready)).clicked() {
+                if kit::button(ui, tr!("viewer.book.batch"), Enabled(ready)).clicked() {
                     action = Some(Action::ExportAllPng)
                 }
                 if kit::primary_button(ui, tr!("viewer.book.check")).clicked() {

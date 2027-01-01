@@ -6,7 +6,7 @@ use egui::{Color32, Id, Pos2, Rect, Ui, pos2, vec2};
 use solidcraft_engine::{Sel, geom::Aabb3, point_cloud_pick};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_egui::{SolveApp, viewport};
-use solidcraft_ui_kit as kit;
+use solidcraft_ui_kit::{self as kit, Button::Enabled};
 use sop_model::{ViewerLabelOffset, ViewerMaterial, ViewerNote, ViewerRowStyle};
 
 use super::{Panel, position_roots, title};
@@ -283,7 +283,7 @@ impl Panel {
             if kit::checkbox(ui, &format!("物料标注 × {count}"), &mut enabled).changed() {
                 self.labels.set_enabled(key, enabled);
             }
-            if kit::button(ui, "恢复名称", kit::Button::Enabled(self.labels.titles.contains_key(&key))).clicked() {
+            if kit::button(ui, "恢复名称", Enabled(self.labels.titles.contains_key(&key))).clicked() {
                 self.labels.titles.remove(&key);
             }
         });
@@ -546,7 +546,7 @@ impl Panel {
                     }
                     let valid = check_text(&self.labels.summary_text).is_ok();
                     ui.horizontal(|ui| {
-                        if kit::button(ui, "确定", kit::Button::Enabled(valid)).clicked() || (submitted && valid) {
+                        if kit::button(ui, "确定", Enabled(valid)).clicked() || (submitted && valid) {
                             let text = self.labels.summary_text.trim().to_owned();
                             if text.is_empty() {
                                 self.labels.titles.remove(&row);
@@ -555,7 +555,7 @@ impl Panel {
                             }
                             close = true;
                         }
-                        if kit::button(ui, "取消", kit::Button::Enabled(true)).clicked() {
+                        if kit::button(ui, "取消", Enabled(true)).clicked() {
                             close = true;
                         }
                     });
