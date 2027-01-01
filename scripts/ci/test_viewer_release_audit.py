@@ -44,6 +44,8 @@ class ViewerReleaseAudit(unittest.TestCase):
             viewer, "DIALECTS_SHA256", hashlib.sha256(doc).hexdigest()
         ):
             self.assertEqual(self.failures(b"PE" + doc + self.attribution), {})
+            self.assertEqual(self.failures(viewer.DIALECTS_START + b"truncated\0" + doc), {})
+            self.assertEqual(self.failures(doc + doc), {"crates_rs": 1})
             self.assertEqual(self.failures(doc[:-1] + b"!"), {"crates_rs": 1})
             self.assertEqual(self.failures(doc + b"crates/cadmpeg-asm/src/sat.rs"), {"crates_rs": 1})
 

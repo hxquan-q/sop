@@ -20,8 +20,11 @@ def documented_ranges(data, attribution):
     if attribution and start >= 0:
         yield start, start + len(attribution), "ATTRIBUTION.md"
     start = data.find(DIALECTS_START)
-    if start >= 0 and hashlib.sha256(data[start:start + DIALECTS_SIZE]).hexdigest() == DIALECTS_SHA256:
-        yield start, start + DIALECTS_SIZE, "cadmpeg-registry/docs/dialects.toml"
+    while start >= 0:
+        if hashlib.sha256(data[start:start + DIALECTS_SIZE]).hexdigest() == DIALECTS_SHA256:
+            yield start, start + DIALECTS_SIZE, "cadmpeg-registry/docs/dialects.toml"
+            break
+        start = data.find(DIALECTS_START, start + len(DIALECTS_START))
 
 
 def audit(data, src_dir, home_dir, target_dir):
