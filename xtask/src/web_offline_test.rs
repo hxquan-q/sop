@@ -67,7 +67,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1069,7 +1069,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     let name2_ = cache_name(PREFIX, &kept.get(1).map(|(v, _)| v.clone()).unwrap_or_default());
     let asked = server.slow.load(Ordering::SeqCst);
-    server.set(Mode::FailFast(v2.clone()));
+    let failure = Arc::new(FailedUpdate::default());
+    server.set(Mode::FailFast(v2.clone(), failure.clone()));
     let t = launch(&mut cdp, "v1")?;
     // The other files of v2 are asked for (and held) around the page's failure; let them go.
     // Only as many as the browser sends at once (less the page's connection) are sure to be
@@ -1077,6 +1078,9 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // for a connection (a real build has more files than that). And only the files v1 doesn't
     // have with the same bytes: the worker takes the others from the browser's HTTP cache, as a
     // real build's copies share most files. All of them but `index.html`, which fails at once.
+    if !failure.page_failed.load(Ordering::SeqCst) {
+        return Err("the previous build started without the update request for index.html failing".into());
+    }
     let others = changed_by(&v2, &v1)?.saturating_sub(1);
     server.wait_asked_slowly(asked + others.min(CONNECTIONS_PER_SERVER - 1))?;
     server.release();
@@ -1638,12 +1642,26 @@ enum Mode {
     /// wait for the held one, and the launch of the second build must not depend on the first.
     SlowFiles(PathBuf, PathBuf),
     /// Like SlowFiles, but `index.html` fails at once (and isn't counted as asked for).
-    FailFast(PathBuf),
+    FailFast(PathBuf, Arc<FailedUpdate>),
     /// Online, serving this build, but the connection drops halfway through a wasm this many times.
     Breaks(PathBuf, Arc<AtomicUsize>),
     /// A sign-in in front of the app (an expired session): every request is redirected to
     /// SIGN_IN on another origin.
     SignIn,
+}
+
+#[derive(Default)]
+struct FailedUpdate {
+    page_failed: AtomicBool,
+    held: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl FailedUpdate {
+    /// Leave a connection for index.html even if the browser asks for every other file first.
+    fn hold(&self, file: &str) -> bool {
+        let mut held = self.held.lock().expect("held update files");
+        held.len() < CONNECTIONS_PER_SERVER - 1 && held.insert(file.to_owned())
+    }
 }
 
 struct Server {
@@ -1727,7 +1745,7 @@ impl Server {
     }
 
     fn set(&self, mode: Mode) {
-        if matches!(mode, Mode::SlowFiles(..) | Mode::FailFast(_) | Mode::SlowCheck(_)) {
+        if matches!(mode, Mode::SlowFiles(..) | Mode::FailFast(..) | Mode::SlowCheck(_)) {
             self.gate.set(false);
         }
         if let Ok(mut m) = self.mode.lock() {
@@ -1821,11 +1839,15 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
             }
             (dir, false, false)
         }
-        Mode::FailFast(dir) => {
+        Mode::FailFast(dir, failure) => {
             if file == Some("index.html") {
+                // A navigation to the scope root also resolves to index.html. Only the manifest URL proves the update failed.
+                if path.strip_prefix(PREFIX) == Some("index.html") {
+                    failure.page_failed.store(true, Ordering::SeqCst);
+                }
                 return;
             }
-            if !small {
+            if !small && file.is_some_and(|f| dir.join(f).is_file() && failure.hold(f)) {
                 seen.slow.fetch_add(1, Ordering::SeqCst);
                 seen.gate.pass();
             }
@@ -2121,6 +2143,17 @@ impl Cdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_update_reserves_a_connection_for_the_page() {
+        let failure = FailedUpdate::default();
+        for i in 0..CONNECTIONS_PER_SERVER - 1 {
+            let file = format!("icons/{i}.txt");
+            assert!(failure.hold(&file));
+            assert!(!failure.hold(&file));
+        }
+        assert!(!failure.hold("shared.js"));
+    }
 
     #[test]
     fn startup_failure_reports_the_loading_error() {
