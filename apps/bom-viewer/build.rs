@@ -59,13 +59,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing build directory")?);
         let path = std::path::absolute("assets/bom.ico")?;
         let rc = out.join("bom.rc");
+        let version = env!("CARGO_PKG_VERSION");
+        let numbers = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ",", env!("CARGO_PKG_VERSION_MINOR"), ",", env!("CARGO_PKG_VERSION_PATCH"), ",0");
         std::fs::write(
             &rc,
             format!(
                 r#"1 ICON "{}"
 1 VERSIONINFO
-FILEVERSION 0,5,1,0
-PRODUCTVERSION 0,5,1,0
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
 FILETYPE 1
 BEGIN
 BLOCK "StringFileInfo"
@@ -74,8 +76,8 @@ BLOCK "040904B0"
 BEGIN
 VALUE "ProductName", "BOM Assembly Viewer"
 VALUE "FileDescription", "BOM Assembly Viewer"
-VALUE "ProductVersion", "0.5.1"
-VALUE "FileVersion", "0.5.1"
+VALUE "ProductVersion", "{version}"
+VALUE "FileVersion", "{version}"
 END
 END
 END
