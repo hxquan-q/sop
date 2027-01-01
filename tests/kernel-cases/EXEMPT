@@ -821,6 +821,9 @@ solid.tab_slot                    kernel cases in solidcore's corpus (booleans/1
 solid.transform_face              crates/engine/src/cmd/face_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/shell/transform-face-tilt.json (tilted top, exact corner positions and volume)
 solid.vertex_chamfer              crates/kernel-solidcore/tests/vertex_chamfer.rs (closed-form volumes and areas) and crates/engine/tests/unit/cmd/vertex_chamfer_tests.rs
 solid.wedge                       crates/engine/src/tests/primitive_points.rs: wedge_measures_its_prismatoid_and_follows_parameters (prismatoid volume, counts) and solidcore-ops tests/wedge.rs
+sop.export_preview                assembly preview export and node identity, tested in crates/engine/src/cmd/sop_export_preview.rs
+sop.manifest                      persistent definition keys and occurrence paths, tested in crates/engine/src/sop_manifest.rs
+sop.render_bundle                 camera framing and render identifiers, tested in crates/engine/src/cmd/sop_render_bundle.rs
 storage.delete_blob               plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.get                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.list                      plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
