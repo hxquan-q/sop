@@ -121,6 +121,12 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
     ),
+    ("crates/engine/src/mesh_wire.rs:LocalReference::entry", "checks triangle counts before caching a completed desktop display mesh"),
+    ("crates/engine/src/mesh_wire.rs:Reader::mesh", "rebuilds display triangle buffers from a web worker reply or its cached bytes"),
+    ("crates/engine/src/mesh_wire.rs:Reader::mesh_compact", "restores delta-coded display triangles from the desktop cache"),
+    ("crates/engine/src/mesh_wire.rs:decode", "reads a web display batch with Reader::mesh(limit), where the argument bounds buffer counts"),
+    ("crates/engine/src/mesh_wire.rs:encode", "writes display triangle and face indices into a web worker reply"),
+    ("crates/engine/src/mesh_wire.rs:encode_compact", "delta-encodes display triangle and face indices for the desktop cache"),
     (
         "crates/engine/src/version_compare.rs:display_triangles",
         "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
@@ -663,6 +669,34 @@ mod tests {
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.mesh(&t); }\nfn picks(b: &Body) { b.mesh(&t); }").unwrap();
         assert!(check(&root, skips, &[]).unwrap_err().contains("NEW: crates/doc/src/eval/nested.rs:picks"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mesh_wire_skips_only_the_display_codecs() {
+        let wire = "crates/engine/src/mesh_wire.rs";
+        let modules: Vec<_> = SKIPPED_MODULES.iter().copied().filter(|(path, _)| Path::new(wire).starts_with(path)).collect();
+        let prefix = format!("{wire}:");
+        let codecs: Vec<_> = SKIPPED_FUNCTIONS.iter().copied().filter(|(site, _)| site.starts_with(&prefix)).collect();
+        assert_eq!(codecs.len(), 6);
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("solidcraft-mesh-wire-{}-{unique}", std::process::id()));
+        for krate in CRATES {
+            let src = root.join(krate).join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("lib.rs"), if *krate == "crates/engine" { "mod mesh_wire;" } else { "" }).unwrap();
+        }
+        let source = concat!(
+            include_str!("../../crates/engine/src/mesh_wire.rs"),
+            "\nfn choose_body(b: &ModelBody) -> bool { !b.mesh().triangles.is_empty() }",
+        );
+        std::fs::write(root.join(wire), source).unwrap();
+        let result = scan_skipping(&root, &modules, &codecs);
+        std::fs::remove_dir_all(root).unwrap();
+        let found = result.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let err = grade("", &found).unwrap_err();
+        assert!(err.contains("NEW: crates/engine/src/mesh_wire.rs:choose_body"), "{err}");
     }
 
     #[test]
