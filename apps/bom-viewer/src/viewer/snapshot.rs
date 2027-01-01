@@ -25,7 +25,7 @@ fn view_camera(camera: Camera) -> sop_model::Camera {
     }
 }
 
-fn camera_from(view: &sop_model::Camera, mut camera: Camera) -> Result<Camera, String> {
+pub(super) fn camera_from(view: &sop_model::Camera, mut camera: Camera) -> Result<Camera, String> {
     let invalid = "视图的相机参数无效";
     camera.target = view.target.into();
     let offset = Vec3::from(view.eye) - camera.target;
@@ -78,6 +78,14 @@ fn restore_span(
         camera.distance += depth * (ratio - 1.0);
     }
     camera.is_valid().then_some(camera).ok_or_else(|| "视图的相机参数无效".to_owned())
+}
+
+pub(super) struct Prepared {
+    panel: Panel,
+    focus: Focus,
+    camera: Camera,
+    others: IsolateShow,
+    saved_explode: f64,
 }
 
 /// 视图解析结果：选中项按当前行号存放，`rows` 记下保存时行号到当前行号的对应。
@@ -133,13 +141,70 @@ fn resolve(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMateria
     Ok(Resolved { selection, rows: moved })
 }
 
+pub(super) fn check_source(view: &ViewerSnapshot, source: &import::Source, rows: &[ViewerMaterial]) -> Result<(), String> {
+    resolve(view, source, rows)?;
+    if let Some(display) = &view.display {
+        Focus::restore(&source.assembly, display)?;
+    }
+    Ok(())
+}
+
 /// The working state kept for each drawing, so closing or changing the list loses nothing.
 pub(super) fn workspace_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join(crate::app_id()).join(crate::obf::obf_str!(0x89, "workspace"))
 }
 
+/// The batch temporarily owns the canvas. Keep search, undo and the uncommitted work alongside its camera.
+pub(super) struct Workbench {
+    snapshot: ViewerSnapshot,
+    panel: Panel,
+    selection: Vec<solidcraft_engine::Sel>,
+    camera: Camera,
+    auto_ortho: bool,
+    positions: Option<super::positions::Positions>,
+    block_step: bool,
+    step_auto: Option<bool>,
+    saved_style: Option<u8>,
+}
+
 impl Viewer {
+    pub(super) fn keep_batch_workbench(&mut self, app: &SolveApp) -> Result<(), String> {
+        let snapshot = self.snapshot(app)?;
+        self.prepare_view(app, &snapshot)?;
+        self.batch_workbench = Some(Box::new(Workbench {
+            snapshot,
+            panel: std::mem::take(&mut self.panel),
+            selection: app.session.selection.clone(),
+            camera: app.cam,
+            auto_ortho: app.ui.auto_ortho_faces,
+            positions: self.positions.take(),
+            block_step: self.block_step,
+            step_auto: self.step_auto,
+            saved_style: self.saved_style,
+        }));
+        Ok(())
+    }
+
+    pub(super) fn restore_batch_workbench(&mut self, app: &mut SolveApp) {
+        let Some(saved) = self.batch_workbench.take() else { return };
+        let result = self.restore_view(app, &saved.snapshot);
+        self.panel = saved.panel;
+        self.positions = saved.positions;
+        self.block_step = saved.block_step;
+        self.step_auto = saved.step_auto;
+        self.saved_style = saved.saved_style;
+        app.session.selection = saved.selection;
+        app.ui.auto_ortho_faces = saved.auto_ortho;
+        if self.viewport == saved.snapshot.viewport {
+            app.cam = saved.camera
+        }
+        if let Err(error) = result {
+            app.set_status_sticky(error.clone());
+            self.display_error = Some(error);
+        }
+    }
+
     pub(super) fn workspace_file(&self, step: &str) -> PathBuf {
         self.workspace_dir.join(format!("{step}.json"))
     }
@@ -156,6 +221,7 @@ impl Viewer {
             || app.is_loading_parts()
             || self.editing()
             || self.picture.is_some()
+            || self.batch_export.is_some()
             || app.viewport.picking_part()
             || self.display_error.is_some()
         {
@@ -290,13 +356,8 @@ impl Viewer {
         })
     }
 
-    pub(super) fn restore_view(&mut self, app: &mut SolveApp, view: &ViewerSnapshot) -> Result<(), String> {
-        if self.editing() || self.picture.is_some() {
-            return Err("请先完成点选、标注或存图".into());
-        }
-        if app.is_loading_parts() {
-            return Err("装配或视图尺寸尚未就绪".into());
-        }
+    /// Read the same placement, section, annotation and camera data for an import and a live switch.
+    pub(super) fn prepare_view(&self, app: &SolveApp, view: &ViewerSnapshot) -> Result<Prepared, String> {
         let source = self.source.as_ref().ok_or("请先打开装配")?;
         let resolved = resolve(view, source, &self.rows)?;
         let selection = resolved.selection;
@@ -304,20 +365,20 @@ impl Viewer {
         if let Some(display) = &view.display {
             validate_sections(&display.sections)?;
         }
-        let mut camera = camera_from(&view.camera, app.cam)?;
+        let camera = camera_from(&view.camera, app.cam)?;
         if camera.fov > 0.0 && (camera.fov - solidcraft_ui_egui::prefs::perspective_fov(&app.preferences)).abs() > 1e-8 {
             return Err("透视视场角与当前设置不一致".into());
         }
+        if view.viewport.contains(&0) {
+            return Err("装配或视图尺寸尚未就绪".into());
+        }
         let mut panel = Panel::new(source.bom_sha256.is_some());
-        panel.assembly(app);
+        panel.split = self.panel.split;
         panel.restore_selection(selection);
         let mut focus = Focus::default();
         let mut others = IsolateShow::Hidden;
         let mut saved_explode = 0.0;
         if let Some(display) = &view.display {
-            if !display.extra_selection.is_empty() {
-                panel.set_extra_selection(display.extra_selection.iter().map(|p| p.id.clone()).collect());
-            }
             saved_explode = display.explode_factor.unwrap_or(0.0);
             focus = Focus::restore(&source.assembly, display)?;
             panel.restore_styles(&self.rows, display, &resolved.rows)?;
@@ -331,6 +392,23 @@ impl Viewer {
         }
         // The white model must be on before the colours are refreshed so the restored view starts right.
         panel.set_white_model(view.display.as_ref().is_some_and(|display| display.white_model));
+        Ok(Prepared { panel, focus, camera, others, saved_explode })
+    }
+
+    pub(super) fn restore_view(&mut self, app: &mut SolveApp, view: &ViewerSnapshot) -> Result<(), String> {
+        if self.editing() || self.picture.is_some() {
+            return Err("请先完成点选、标注或存图".into());
+        }
+        if app.is_loading_parts() {
+            return Err("装配或视图尺寸尚未就绪".into());
+        }
+        let Prepared { mut panel, mut focus, mut camera, others, saved_explode } = self.prepare_view(app, view)?;
+        panel.assembly(app);
+        if let Some(display) = &view.display
+            && !display.extra_selection.is_empty()
+        {
+            panel.set_extra_selection(display.extra_selection.iter().map(|p| p.id.clone()).collect());
+        }
         // Keep the current panel and visibility until all names and kernel updates succeed.
         let paths = focus.paths(&panel);
         let visibility = app.session.visibility.clone();
@@ -451,9 +529,18 @@ impl Viewer {
     }
 
     pub(super) fn read_view(&mut self, app: &mut SolveApp, path: &Path) {
+        if self.has_station_edits(app) {
+            self.ask_transition(crate::viewbook::ViewBookAction::LoadExternal(path.to_owned()));
+            return;
+        }
+        self.load_external(app, path);
+    }
+
+    pub(super) fn load_external(&mut self, app: &mut SolveApp, path: &Path) {
         match read(path).and_then(|view| self.restore_view(app, &view)) {
             Ok(()) => {
                 self.pending_workspace = None;
+                self.detach_station();
                 app.set_status("已载入视图".to_owned(), false);
             }
             Err(error) => app.set_status(error, true),
@@ -467,7 +554,7 @@ fn validate_sections(sections: &[ViewerSectionPlane]) -> Result<(), String> {
             return Err("视图中的剖切平面无效".into());
         }
         let length = plane.normal.iter().map(|value| value * value).sum::<f64>().sqrt();
-        if length <= 1e-9 {
+        if !length.is_finite() || length <= 1e-9 {
             return Err("视图中的剖切平面无效".into());
         }
     }

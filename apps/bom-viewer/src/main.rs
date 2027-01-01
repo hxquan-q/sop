@@ -11,8 +11,8 @@ mod panel;
 mod review;
 mod ribbon;
 mod start;
-mod viewer;
 mod viewbook;
+mod viewer;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -27,10 +27,12 @@ use solidcraft_viewport::StandardView;
 
 use viewer::Viewer;
 
-const TITLE: &str = "BOM 装配查看器";
+// A side-by-side trial must not update a production workbench, view book, or review record.
+const PREVIEW: bool = option_env!("BOM_VIEWER_WORKBENCH_PREVIEW").is_some();
+const TITLE: &str = if PREVIEW { "BOM 装配查看器 · 工作台预览" } else { "BOM 装配查看器" };
 
 pub(crate) fn app_id() -> &'static str {
-    obf::obf_str!(0x43, "BomDesktop")
+    if PREVIEW { obf::obf_str!(0x52, "BomWorkbenchPreview") } else { obf::obf_str!(0x43, "BomDesktop") }
 }
 
 #[cfg(all(windows, feature = "fast-alloc"))]
@@ -260,12 +262,11 @@ impl Host {
 impl eframe::App for Host {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let requested = ctx.input(|i| i.viewport().close_requested());
-        if requested {
-            self.viewer.borrow_mut().flush_workspace(&mut self.shell);
-        }
         let saving = self.viewer.borrow().saving_picture();
         let saved = self.viewer.borrow_mut().poll_picture_write(&mut self.shell, ctx);
         if self.closing.is_none() && ready_to_close(ctx, &mut self.close_after_picture, requested, saving, saved) {
+            // A batch has now restored the working view, even if Close was requested during the first image.
+            self.viewer.borrow_mut().flush_workspace(&mut self.shell);
             #[cfg(feature = "bench-view")]
             viewer::bench::shutdown("close-requested");
             self.shell.viewport.stop_viewer_work();
@@ -407,8 +408,18 @@ fn main() -> eframe::Result {
             if let Some(step) = args.next() {
                 let step = std::path::absolute(step)?;
                 let bom = args.next().map(std::path::absolute).transpose()?;
-                let query = args.next().and_then(|query| query.into_string().ok());
-                host.viewer.borrow_mut().open_pair((step, bom), query, &cc.egui_ctx);
+                let mut query = args.next().and_then(|query| query.into_string().ok());
+                let book = if query.as_deref() == Some("--viewbook") {
+                    query = None;
+                    Some(std::path::absolute(args.next().ok_or("缺少视图册文件")?)?)
+                } else {
+                    None
+                };
+                let mut viewer = host.viewer.borrow_mut();
+                viewer.open_pair((step, bom), query, &cc.egui_ctx);
+                if let Some(book) = book {
+                    viewer.queue_book(book)
+                }
             }
             Ok(Box::new(host))
         }),
@@ -425,10 +436,7 @@ fn main() -> eframe::Result {
 // at exit on Windows records the hidden window as (-32000, -32000, 0x0) and shrinks the next launch.
 fn native_options() -> Result<eframe::NativeOptions, String> {
     Ok(eframe::NativeOptions {
-        viewport: window_chrome::viewport(TITLE, app_id(), true)
-            .with_icon(art::window_icon()?)
-            .with_inner_size([1440.0, 900.0])
-            .with_maximized(true),
+        viewport: window_chrome::viewport(TITLE, app_id(), true).with_icon(art::window_icon()?).with_inner_size([1440.0, 900.0]).with_maximized(true),
         persist_window: false,
         ..Default::default()
     })

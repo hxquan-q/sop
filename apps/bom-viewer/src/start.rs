@@ -9,7 +9,7 @@ use solidcraft_ui_kit::{self as kit, start_page as page};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-mod previews;
+pub(crate) mod previews;
 
 const RECENT_LIMIT: usize = 6;
 
@@ -18,6 +18,7 @@ pub(crate) enum Input {
     Step,
     Bom,
     View,
+    Book,
 }
 
 impl Input {
@@ -27,8 +28,9 @@ impl Input {
             "stp" | "step" => Ok(Self::Step),
             "xls" | "xlsx" => Ok(Self::Bom),
             "json" if path.file_stem().map(Path::new).and_then(Path::extension).is_some_and(|s| s.eq_ignore_ascii_case("view")) => Ok(Self::View),
+            "json" if path.file_stem().map(Path::new).and_then(Path::extension).is_some_and(|s| s.eq_ignore_ascii_case("viewbook")) => Ok(Self::Book),
             "csv" => Err("当前物料清单仅支持 .xlsx/.xls"),
-            _ => Err("请选择 STEP 图纸、Excel 清单或 .view.json 视图"),
+            _ => Err(solidcraft_ui_egui::tr!("viewer.book.invalid_input")),
         }
     }
 }
@@ -39,6 +41,8 @@ pub(crate) fn drop_highlight(app: &mut SolveApp, ui: &Ui, view: egui::Rect) {
         [file] => Some(match file.path.as_deref().map(Input::of) {
             Some(Ok(Input::Step)) => "松开以打开图纸",
             Some(Ok(Input::Bom)) => "松开以关联物料清单",
+            Some(Ok(Input::Book)) if app.home.open => "请先打开对应的 STEP 图纸",
+            Some(Ok(Input::Book)) => solidcraft_ui_egui::tr!("viewer.book.import"),
             Some(Ok(Input::View)) if app.home.open => "请先打开对应的 STEP 图纸",
             Some(Ok(Input::View)) => "松开以载入视图",
             Some(Err(message)) => message,

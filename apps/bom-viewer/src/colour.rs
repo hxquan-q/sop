@@ -168,6 +168,7 @@ impl Panel {
     pub fn assembly(&mut self, app: &SolveApp) {
         let doc = &app.session.doc;
         let names: BTreeMap<_, _> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+        self.components = doc.occurrences.iter().map(|item| (item.id, item.component)).collect();
         self.names = doc
             .occurrences
             .iter()
@@ -259,7 +260,7 @@ impl Panel {
                 roots.entry(crate::import::path_ids(path)?).or_default();
             }
         }
-        let muted = self.palette.muted_background && !self.counting();
+        let muted = self.palette.muted_background && !self.counting() && !self.palette.white_model;
         let mut out = self.palette.expand(&roots, muted);
         if self.palette.white_model {
             for path in &self.palette.bodies {

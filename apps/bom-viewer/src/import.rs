@@ -38,7 +38,6 @@ pub struct Assembly {
 }
 
 impl Assembly {
-    #[cfg(feature = "bench-view")]
     pub(crate) fn placements(&self) -> &[Occurrence] {
         &self.parts
     }
@@ -117,10 +116,7 @@ pub fn load(step: &Path, bom: Option<&Path>, current: Option<Arc<Assembly>>) -> 
         #[cfg(feature = "bench-view")]
         crate::viewer::bench::opened(started.elapsed());
         let bom_res = bom_handle.map(|handle| {
-            handle
-                .join()
-                .map_err(|_| "生产物料清单读取线程异常".to_owned())
-                .and_then(|res| res.map_err(|err| format!("生产物料清单读取失败：{err}")))
+            handle.join().map_err(|_| "生产物料清单读取线程异常".to_owned()).and_then(|res| res.map_err(|err| format!("生产物料清单读取失败：{err}")))
         });
         (opened, bom_res)
     });
@@ -340,13 +336,7 @@ fn extract_assembly(session: &Session) -> Result<(Vec<Occurrence>, String), Stri
             }
         }
         let bodies = bodies_of.get(&definition.id).cloned().unwrap_or_default();
-        occurrences.push(Occurrence {
-            occurrence_id,
-            path: parent_names,
-            component_name: definition.name.to_owned(),
-            bodies,
-            subtree_body_count: 0,
-        });
+        occurrences.push(Occurrence { occurrence_id, path: parent_names, component_name: definition.name.to_owned(), bodies, subtree_body_count: 0 });
     }
 
     let mut subtree_counts = HashMap::<String, usize>::with_capacity(occurrences.len());

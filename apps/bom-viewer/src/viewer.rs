@@ -26,8 +26,12 @@ use solidcraft_engine::schema::view_navigation::IsolateShow;
 #[cfg(feature = "bench-view")]
 pub(crate) mod bench;
 mod compare;
+#[path = "handover.rs"]
+mod handover;
 mod positions;
 mod snapshot;
+#[path = "station.rs"]
+mod station;
 
 #[path = "context.rs"]
 mod context;
@@ -37,6 +41,12 @@ pub(crate) use context::Mode;
 
 const NOTICE_WIDTH: f32 = 520.0;
 const STATUS_HEIGHT: f32 = 44.0;
+
+/// The axis navigator and its roll controls share the upper right of the work area.
+pub(crate) fn below_compass(view: Rect) -> f32 {
+    let t = Tokens::get();
+    view.top() + 4.5 * t.control_height + (t.control_height + t.space_4).max(26.) + t.space_6
+}
 
 /// Keep room for a legible count of the rows omitted from a clean picture.
 fn review_lines(ui: &mut Ui, warnings: &[String], height: f32) {
@@ -87,9 +97,25 @@ pub fn apply_orbit_style(app: &mut SolveApp, free: bool) {
     app.preferences.navigation.mark_orbit_point = false;
 }
 
+enum PickAction {
+    Box { crossing: bool },
+    Toggle,
+    Add,
+    Show,
+    Step(usize),
+}
+
 struct PendingBox {
     hits: Vec<BoxHit>,
-    crossing: bool,
+    action: PickAction,
+}
+
+impl PendingBox {
+    fn assign(&mut self, path: &str, row: u32) {
+        for hit in self.hits.iter_mut().filter(|h| h.path == path && h.rows.contains(&row)) {
+            hit.rows = vec![row]
+        }
+    }
 }
 
 struct Claim {
@@ -140,6 +166,7 @@ pub struct Viewer {
     /// Whether an assembly is open behind the start page.
     pub opened: bool,
     query: Option<String>,
+    launch_book: Option<PathBuf>,
     rows: Vec<ViewerMaterial>,
     baseline_rows: Vec<ViewerMaterial>,
     review_store: Option<review::ReviewStore>,
@@ -154,10 +181,15 @@ pub struct Viewer {
     saved_style: Option<u8>,
     pub(crate) viewbook_open: bool,
     viewbook: viewbook::ViewBook,
+    book_report: Option<handover::Report>,
+    confirm_shared: Option<Vec<String>>,
+    captured: Option<ViewerSnapshot>,
+    station_previews: start::previews::Stations,
     viewbook_active: Option<usize>,
     viewbook_error: Option<String>,
     viewbooks_dir: PathBuf,
     batch_export: Option<viewbook::BatchExport>,
+    batch_workbench: Option<Box<snapshot::Workbench>>,
     source: Option<import::Source>,
     viewport: [u32; 2],
     comparison: Option<compare::Comparison>,
@@ -177,6 +209,7 @@ pub struct Viewer {
     quick_pending: bool,
     editor_focus: Option<Id>,
     box_pending: Option<PendingBox>,
+    queued_toggles: Vec<String>,
     picture: Option<Picture>,
     writing: Option<Worker<Result<PathBuf, String>>>,
     clear_cache_requested: bool,
@@ -238,6 +271,7 @@ impl Viewer {
             recent: start::Recent::read(),
             opened: false,
             query: None,
+            launch_book: None,
             rows: Vec::new(),
             baseline_rows: Vec::new(),
             review_store: None,
@@ -251,10 +285,15 @@ impl Viewer {
             saved_style: None,
             viewbook_open: false,
             viewbook: viewbook::ViewBook::default(),
+            book_report: None,
+            confirm_shared: None,
+            captured: None,
+            station_previews: Default::default(),
             viewbook_active: None,
             viewbook_error: None,
             viewbooks_dir: viewbook::books_dir(),
             batch_export: None,
+            batch_workbench: None,
             source: None,
             viewport: [0; 2],
             comparison: None,
@@ -272,6 +311,7 @@ impl Viewer {
             quick_pending: false,
             editor_focus: None,
             box_pending: None,
+            queued_toggles: Vec::new(),
             picture: None,
             writing: None,
             clear_cache_requested: false,
@@ -297,7 +337,7 @@ impl Viewer {
             match start::Input::of(&path) {
                 Ok(start::Input::Step) if step.is_none() => step = Some(path),
                 Ok(start::Input::Bom) if bom.is_none() => bom = Some(path),
-                Ok(start::Input::View) => {
+                Ok(start::Input::View | start::Input::Book) => {
                     self.error = "请先打开对应的 STEP 图纸，再载入视图".into();
                     return;
                 }
@@ -318,7 +358,7 @@ impl Viewer {
 
     pub fn drop_files(&mut self, app: &mut SolveApp, ctx: &egui::Context, files: impl IntoIterator<Item = PathBuf>) {
         self.cancel_picture(app);
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.batch_export.is_some() {
             return;
         }
         if self.editing() {
@@ -344,6 +384,7 @@ impl Viewer {
             match start::Input::of(file) {
                 Ok(start::Input::Bom) => return self.change_bom(app, ctx, Some(file.clone())),
                 Ok(start::Input::View) => return self.read_view(app, file),
+                Ok(start::Input::Book) => return self.open_stations(app, file),
                 _ => {}
             }
         }
@@ -367,6 +408,12 @@ impl Viewer {
             if self.loading.is_some() {
                 self.query = query;
             }
+        }
+    }
+
+    pub(crate) fn queue_book(&mut self, path: PathBuf) {
+        if self.loading.is_some() {
+            self.launch_book = Some(path)
         }
     }
 
@@ -408,6 +455,7 @@ impl Viewer {
         self.cancel();
         self.error.clear();
         self.query = None;
+        self.launch_book = None;
         let (send, receive) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         let (paint, worker) = (ctx.clone(), progress.clone());
@@ -433,6 +481,7 @@ impl Viewer {
         self.step = None;
         self.bom = None;
         self.query = None;
+        self.launch_book = None;
     }
 
     pub fn load_failed(&mut self, error: String) {
@@ -485,8 +534,8 @@ impl Viewer {
             Some(dir) => {
                 let step = source.assembly.sha256.as_str();
                 let bom = source.bom_sha256.as_deref();
-                let loaded = review::ReviewStore::load_from_dir(dir, step, bom)
-                    .and_then(|store| store.validate_for(&source, &baseline).map(|()| store));
+                let loaded =
+                    review::ReviewStore::load_from_dir(dir, step, bom).and_then(|store| store.validate_for(&source, &baseline).map(|()| store));
                 match loaded {
                     Ok(store) if store.decisions().is_empty() && !review::ReviewStore::exists_in_dir(dir, step, bom) => {
                         // The list was edited: decisions follow the rows that did not change.
@@ -522,10 +571,11 @@ impl Viewer {
                     .collect()
             })
             .unwrap_or_default();
-        let (loaded_book, book_err) = match viewbook::ViewBook::load_from_dir(&self.viewbooks_dir, &source.assembly.sha256, source.bom_sha256.as_deref()) {
-            Ok(book) => (book, None),
-            Err(error) => (viewbook::ViewBook::default(), Some(error)),
-        };
+        let (loaded_book, book_err) =
+            match viewbook::ViewBook::load_from_dir(&self.viewbooks_dir, &source.assembly.sha256, source.bom_sha256.as_deref()) {
+                Ok(book) => (book, None),
+                Err(error) => (viewbook::ViewBook::default(), Some(error)),
+            };
         self.source = Some(source);
         self.show(app, display_rows, report.unwrap_or_default());
         self.baseline_rows = baseline;
@@ -545,7 +595,8 @@ impl Viewer {
         } else if let Some(error) = &self.viewbook_error {
             app.set_status(format!("视图册未加载：{error}"), true);
         } else if let Some(carried) = carried.filter(|carried| carried.kept > 0 || carried.dropped > 0) {
-            let left = if carried.dropped > 0 { format!("，另有 {} 条所在行已改动，需要重新核对", carried.dropped) } else { String::new() };
+            let left =
+                if carried.dropped > 0 { format!("，另有 {} 条所在行已改动，需要重新核对", carried.dropped) } else { String::new() };
             app.set_status(format!("物料清单已变更：沿用 {} 条核对记录{left}", carried.kept), carried.dropped > 0);
         }
     }
@@ -562,6 +613,7 @@ impl Viewer {
         self.viewbook_active = None;
         self.viewbook_error = None;
         self.batch_export = None;
+        self.batch_workbench = None;
         self.pending_workspace = None;
         self.workspace_saved = None;
         self.workspace_hold = None;
@@ -575,6 +627,11 @@ impl Viewer {
         self.editor_focus = None;
         self.hidden_open = false;
         self.viewbook_open = false;
+        self.book_report = None;
+        self.station_previews = Default::default();
+        self.confirm_shared = None;
+        self.captured = None;
+        self.queued_toggles.clear();
         self.explode_open = false;
         self.saved_style = None;
         self.apply_explode_factor(app, 0.0);
@@ -632,6 +689,11 @@ impl Viewer {
 
     /// Before each frame: the viewer's keys, and what the shell changed in the last one.
     pub fn follow(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        if !self.viewbook_open {
+            self.confirm_shared = None;
+        }
+        let width = ctx.input(|i| i.viewport_rect().width());
+        self.panel.split = !self.rows.is_empty() && width >= if self.panel.split { 1088.0 } else { 1136.0 };
         // egui clears the editor's focus at the start of an Escape pass, before
         // either the viewer or the shell runs its shortcuts.
         let left_editor = self.editor_focus.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)));
@@ -647,14 +709,33 @@ impl Viewer {
             return;
         }
         self.restore_pending_workspace(app);
-        self.autosave_workspace(app, ctx);
-        match app.viewer_toggle.take() {
-            Some(Sel::Occurrence { path }) => self.combo_toggle_part(app, &path_text(&path)),
-            Some(Sel::Body { name }) => self.combo_toggle_part(app, &format!("body:{name}")),
-            _ => {}
+        if self.opened
+            && !app.home.open
+            && self.loading.is_none()
+            && !app.is_loading_parts()
+            && let Some(path) = self.launch_book.take()
+        {
+            self.open_stations(app, &path);
         }
+        self.autosave_workspace(app, ctx);
         let no_text_focus = self.editor_focus.is_none();
         let escape = no_text_focus && ctx.input(|input| input.key_pressed(Key::Escape));
+        let toggle = app.viewer_toggle.take();
+        if escape || self.editing() || app.home.open || app.is_loading_parts() || self.saving_picture() || self.box_pending.is_some() {
+            self.queued_toggles.clear();
+        } else {
+            match toggle {
+                Some(Sel::Occurrence { path }) if !path.is_empty() => self.queued_toggles.push(path_text(&path)),
+                Some(Sel::Body { name }) => self.queued_toggles.push(format!("body:{name}")),
+                _ => {}
+            }
+            // Isolating an early hit would cancel the rest of the picker queue.
+            if !app.viewport.picking_part() && !self.queued_toggles.is_empty() {
+                let paths = std::mem::take(&mut self.queued_toggles);
+                self.resolve_paths(app, &paths, PickAction::Toggle);
+                ctx.request_repaint();
+            }
+        }
         if app.home.open || self.picture.is_some() || escape {
             app.viewport.cancel_part_pick();
         }
@@ -665,7 +746,7 @@ impl Viewer {
             && (!self.editing() || self.claim.is_some())
             && self.picture.is_none();
         app.set_viewer_box_enabled(box_ready);
-        if self.claim.is_some() {
+        if self.claim.is_some() || self.panel.counting() || self.focus.choosing() {
             // Shield only the context click before the viewport queues it. Cancelling
             // the picker here would also discard earlier primary clicks in flight.
             if ctx.input(|i| i.pointer.secondary_clicked())
@@ -673,6 +754,8 @@ impl Viewer {
             {
                 app.register_viewer_overlay(rect);
             }
+        }
+        if self.claim.is_some() {
             if escape && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.finish_claim(app, false);
             } else {
@@ -709,7 +792,7 @@ impl Viewer {
             ctx.request_repaint();
             return;
         }
-        let _ = app.take_viewer_double_click();
+        let repeated = app.take_viewer_double_click().is_some();
         if app.viewer.is_some() {
             let live_explode = app.viewer_explode_factor();
             if (live_explode - self.explode_factor).abs() > 1e-6 {
@@ -727,7 +810,9 @@ impl Viewer {
                 self.isolate(app);
                 ctx.request_repaint();
             } else if let Some(part) = picked(app) {
-                self.panel.count_pick(&part.path);
+                if !repeated {
+                    self.panel.count_pick(&part.path);
+                }
                 app.session.selection.clear();
                 ctx.request_repaint();
             }
@@ -752,13 +837,19 @@ impl Viewer {
         if !no_text_focus || Menu::any_open(ctx) || egui::Popup::is_any_open(ctx) {
             return;
         }
-        if !app.home.open && shortcut(ctx, Modifiers::COMMAND, Key::F) {
+        if !app.home.open && !self.editing() && shortcut(ctx, Modifiers::COMMAND, Key::F) {
             self.cancel_picture(app);
             app.show_clean(false);
+            self.viewbook_open = false;
+            self.book_report = None;
+            self.viewbook.end_edit();
             self.panel.find();
         }
         if !app.home.open && !self.saving_picture() && !app.is_loading_parts() && !self.editing() {
             self.position_keys(app, ctx);
+            if self.panel.has_selection() && shortcut(ctx, Modifiers::NONE, Key::G) {
+                self.focus_work(app)
+            }
             if self.panel.can_undo_selection() && shortcut(ctx, Modifiers::COMMAND, Key::Z) && self.panel.undo_selection() {
                 self.box_pending = None;
                 self.isolate(app);
@@ -815,7 +906,8 @@ impl Viewer {
             self.clear_box_pending(app);
             app.set_viewer_box_mode(false);
         } else if self.viewbook_open {
-            self.viewbook.cancel_rename();
+            self.viewbook.end_edit();
+            self.book_report = None;
             self.viewbook_open = false;
         } else if !self.editing()
             && self.positions.is_none()
@@ -870,7 +962,7 @@ impl Viewer {
     }
 
     pub(crate) fn editing(&self) -> bool {
-        self.claim.is_some() || self.panel.counting() || self.panel.editing() || self.focus.choosing()
+        self.claim.is_some() || self.panel.counting() || self.panel.editing() || self.focus.choosing() || self.viewbook.is_renaming()
     }
 
     // Whole-part picking is asynchronous. Retain the actual ray, not the pointer
@@ -1100,10 +1192,7 @@ impl Viewer {
                     .and_then(Path::file_stem)
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "物料清单".to_owned());
-                let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CSV 核对表", &["csv"])
-                    .set_file_name(format!("{stem}-核对表.csv"))
-                    .save_file()
+                let Some(path) = rfd::FileDialog::new().add_filter("CSV 核对表", &["csv"]).set_file_name(format!("{stem}-核对表.csv")).save_file()
                 else {
                     return Ok(());
                 };
@@ -1131,7 +1220,9 @@ impl Viewer {
             let mut pending_mapping: Option<BTreeSet<String>> = None;
             let mut affected: Vec<u32> = vec![key];
             let message = match action {
-                ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
+                ReviewAction::ConfirmRow(_)
+                    if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) =>
+                {
                     // One confirmation covers the whole part: its top-level row and process rows.
                     let chain = crate::panel::chain_rows(&self.baseline_rows, key);
                     let mut confirmed = 0;
@@ -1143,7 +1234,11 @@ impl Viewer {
                         }
                     }
                     affected = chain;
-                    if confirmed > 1 { format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认") } else { "已确认匹配".to_owned() }
+                    if confirmed > 1 {
+                        format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认")
+                    } else {
+                        "已确认匹配".to_owned()
+                    }
                 }
                 ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
                     let chain = crate::panel::chain_rows(&self.baseline_rows, key);
@@ -1238,7 +1333,9 @@ impl Viewer {
         } else {
             let mut affected: Vec<u32> = vec![key];
             let message = match action {
-                ReviewAction::ConfirmRow(_) if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) => {
+                ReviewAction::ConfirmRow(_)
+                    if row.state == BomMatchState::NeedsReview && row.candidates.iter().any(|c| !c.occurrences.is_empty()) =>
+                {
                     let chain = crate::panel::chain_rows(&self.rows, key);
                     let mut confirmed = 0;
                     for k in &chain {
@@ -1251,7 +1348,11 @@ impl Viewer {
                         }
                     }
                     affected = chain;
-                    if confirmed > 1 { format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认") } else { "已确认匹配".to_owned() }
+                    if confirmed > 1 {
+                        format!("已确认匹配 · 同一零件的 {confirmed} 行一起确认")
+                    } else {
+                        "已确认匹配".to_owned()
+                    }
                 }
                 ReviewAction::WithdrawRow(_) if row.state == BomMatchState::Confirmed => {
                     let chain = crate::panel::chain_rows(&self.rows, key);
@@ -1363,14 +1464,14 @@ impl Viewer {
             let matched_rows = rows_of(&self.rows, &path);
             hits.push(BoxHit { path, rows: matched_rows, name });
         }
-        PendingBox { hits, crossing }
+        PendingBox { hits, action: PickAction::Box { crossing } }
     }
 
-    fn viewport_controls_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+    fn controls_rect(app: &SolveApp, view: Rect) -> Rect {
         let t = Tokens::get();
         let bar_w = 254.0_f32.min((view.width() - t.space_16).max(1.0));
         let bar_h = (t.control_height + t.space_8).max(32.0);
-        let rect = if let Some(nav) = app.viewer_navigation_rect().filter(|r| r.intersects(view)) {
+        if let Some(nav) = app.viewer_navigation_rect().filter(|r| r.intersects(view)) {
             if nav.right() + t.space_8 + bar_w <= view.right() - t.space_8 {
                 let top = (nav.center().y - bar_h * 0.5).clamp(view.top() + t.space_4, (view.bottom() - bar_h - t.space_4).max(view.top()));
                 Rect::from_min_size(egui::pos2(nav.right() + t.space_8, top), egui::vec2(bar_w, bar_h))
@@ -1383,7 +1484,13 @@ impl Viewer {
             let left = (view.center().x - bar_w * 0.5).max(view.left() + t.space_8);
             let top = (view.bottom() - bar_h - t.space_12).max(view.top() + t.space_8);
             Rect::from_min_size(egui::pos2(left, top), egui::vec2(bar_w, bar_h))
-        };
+        }
+    }
+
+    fn viewport_controls_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
+        let t = Tokens::get();
+        let rect = Self::controls_rect(app, view);
+        let bar_w = rect.width();
         let mut bar = ui.new_child(UiBuilder::new().id_salt("viewer-quick-bar").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
         let shown = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8)).show(
             &mut bar,
@@ -1616,6 +1723,49 @@ impl Viewer {
     fn box_pick_bar(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
         let Some(pending) = self.box_pending.as_ref() else { return };
         let t = Tokens::get();
+        if let Some(hit) = pending.hits.iter().find(|h| h.rows.len() > 1) {
+            let candidates = hit.rows.clone();
+            let first = hit.path.clone();
+            let count = pending.hits.iter().filter(|h| h.rows.len() > 1).count();
+            let mut picked = None;
+            let close =
+                kit::Window::new(Id::unique("viewer-box-row"), "list", solidcraft_ui_egui::tr!("viewer.place.resolve")).show_body(ui.ctx(), |ui| {
+                    let label = solidcraft_ui_egui::tr!("viewer.place.resolve_count", path = &first, count = &count.to_string());
+                    kit::text(ui, &label, kit::Text::Inline);
+                    egui::ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                        for key in &candidates {
+                            if let Some(row) = self.rows.iter().find(|r| r.bom_row == *key) {
+                                let number = solidcraft_ui_egui::tr!("viewer.place.rows_title", row = &key.to_string());
+                                let entry = kit::Row {
+                                    label: &format!("{number} · {}", row.name),
+                                    subtitle: &row.part_no,
+                                    count: &row.sequence,
+                                    ..Default::default()
+                                };
+                                if kit::tree_row(ui, ui.make_persistent_id(key), &entry).clicked {
+                                    picked = Some(*key)
+                                }
+                            }
+                        }
+                    });
+                });
+            if close {
+                self.clear_box_pending(app);
+            } else if let Some(key) = picked
+                && let Some(pending) = &mut self.box_pending
+            {
+                pending.assign(&first, key);
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let PickAction::Box { crossing } = pending.action else {
+            if let Some(resolved) = self.box_pending.take() {
+                self.commit_hits(app, resolved);
+            }
+            ui.ctx().request_repaint();
+            return;
+        };
         let total = pending.hits.len();
         let extra_count = pending.hits.iter().filter(|hit| hit.rows.is_empty()).count();
         let bom_hit_count = total - extra_count;
@@ -1627,7 +1777,6 @@ impl Viewer {
             .map(|row| row.candidates.iter().flat_map(|group| &group.occurrences).collect::<BTreeSet<_>>().len())
             .sum();
         let any_selected = pending.hits.iter().any(|hit| self.panel.box_hit_selected(&self.rows, hit));
-        let crossing = pending.crossing;
 
         let nav_top = app.viewer_navigation_rect().filter(|r| r.intersects(view)).map_or(view.bottom() - t.space_12, |nav| nav.top());
         let width = 470.0_f32.min((view.width() - t.space_24).max(1.0));
@@ -1701,13 +1850,33 @@ impl Viewer {
         ui.ctx().request_repaint();
     }
 
-    /// Ctrl+click in the view: add the part to the combination, or take it out again.
-    fn combo_toggle_part(&mut self, app: &mut SolveApp, path: &str) {
-        if self.editing() || app.is_loading_parts() || app.home.open {
-            return;
+    fn resolve_paths(&mut self, app: &mut SolveApp, paths: &[String], action: PickAction) {
+        let hits = self.panel.path_hits(&self.rows, paths);
+        let request = PendingBox { hits, action };
+        if request.hits.iter().any(|h| h.rows.len() > 1) {
+            app.show_clean(false);
+            self.box_pending = Some(request);
+        } else {
+            self.commit_hits(app, request)
         }
-        let changed = self.panel.combo_toggle(&self.rows, path);
-        if changed {
+    }
+
+    fn commit_hits(&mut self, app: &mut SolveApp, pending: PendingBox) {
+        let hits = &pending.hits;
+        let changed = match pending.action {
+            PickAction::Toggle => {
+                let mut changed = false;
+                for hit in hits {
+                    changed |= self.panel.combo_toggle(&self.rows, hit);
+                }
+                changed
+            }
+            PickAction::Add => self.panel.apply_box_local(&self.rows, hits, false, false),
+            PickAction::Show => self.panel.apply_box_local(&self.rows, hits, true, false),
+            PickAction::Step(index) => return self.show_block_step(app, index, hits),
+            PickAction::Box { .. } => return,
+        };
+        if changed || matches!(pending.action, PickAction::Show) {
             self.update_selection(app, true);
         }
     }
@@ -1718,9 +1887,7 @@ impl Viewer {
             return;
         }
         if self.block_step {
-            // 逐步显示先复位成普通选择，再按白模开关继续。
-            self.end_block_step(app);
-            self.isolate(app);
+            self.leave_step_colours(app);
         }
         let on = !self.panel.white_model();
         self.panel.set_white_model(on);
@@ -1749,6 +1916,13 @@ impl Viewer {
         if !self.block_step {
             return;
         }
+        if !self.focus.choosing() {
+            self.focus.use_references(BTreeMap::new());
+        }
+        self.leave_step_colours(app);
+    }
+
+    fn leave_step_colours(&mut self, app: &mut SolveApp) {
         self.block_step = false;
         if let Some(auto) = self.step_auto.take() {
             self.panel.auto_colours(auto);
@@ -1779,6 +1953,12 @@ impl Viewer {
             "appearance" => self.panel.edit_appearance(),
             "auto" | "original" => {
                 if id == "original" {
+                    if self.block_step {
+                        self.leave_step_colours(app)
+                    }
+                    if self.panel.white_model() {
+                        self.toggle_sop_look(app)
+                    }
                     self.panel.original_colours();
                 } else {
                     self.panel.auto_colours(!self.panel.automatic());
@@ -1791,7 +1971,15 @@ impl Viewer {
     }
 
     fn picture_overlays(&mut self, app: &mut SolveApp, ui: &Ui, view: Rect, top: f32) {
-        let inset = if self.focus.local_inset(&self.panel) { self.locator.draw(app, &self.panel, ui, view, top) } else { None };
+        let inset = if self.focus.local_inset(&self.panel) {
+            let mut room = view;
+            if !app.is_clean() {
+                room.max.y = Self::controls_rect(app, view).top().max(view.top());
+            }
+            self.locator.draw(app, &self.panel, ui, room, top)
+        } else {
+            None
+        };
         self.panel.draw_labels(app, ui, view, top, &self.rows, inset);
     }
 
@@ -1876,6 +2064,7 @@ impl Viewer {
             let _ = batch.finish_manifest();
         }
         self.end_picture(app);
+        self.restore_batch_workbench(app);
         app.viewport.cancel_part_pick();
         self.error = format!("模型显示失败：{}", viewer::plain(&error));
         app.home.open = true;
@@ -1899,6 +2088,7 @@ impl Viewer {
                     Ok(_) => app.set_status(format!("已取消批量出图（已存 {saved} 张，失败 {failed} 张）"), false),
                     Err(error) => app.set_status(format!("已取消批量出图（已存 {saved} 张，失败 {failed} 张），但索引保存失败：{error}"), true),
                 }
+                self.restore_batch_workbench(app);
             } else {
                 app.set_status("已取消保存图片", false);
             }
@@ -1911,6 +2101,13 @@ impl Viewer {
     }
 
     fn advance_batch_export(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        if self.batch_export.is_some()
+            && self.batch_workbench.is_none()
+            && let Err(e) = self.keep_batch_workbench(app)
+        {
+            self.batch_export = None;
+            return app.set_status(e, true);
+        }
         while self.picture.is_none() && self.writing.is_none() {
             let done = self.batch_export.as_ref().is_some_and(|batch| batch.cancelled() || batch.finished());
             if done {
@@ -1927,6 +2124,8 @@ impl Viewer {
                         ),
                         Err(error) => app.set_status(error, true),
                     }
+                    self.restore_batch_workbench(app);
+                    ctx.request_repaint();
                 }
                 return;
             }
@@ -1958,11 +2157,14 @@ impl Viewer {
         if self.saving_picture() && !matches!(action, viewbook::ViewBookAction::CancelExport | viewbook::ViewBookAction::Close) {
             return;
         }
+        if self.viewbook.is_renaming() && !matches!(action, viewbook::ViewBookAction::Edit { .. }) {
+            return app.set_status(solidcraft_ui_egui::tr!("viewer.book.locked").to_owned(), true);
+        }
         let mutating = matches!(
             action,
             viewbook::ViewBookAction::CaptureCurrent
                 | viewbook::ViewBookAction::Replace(_)
-                | viewbook::ViewBookAction::Rename { .. }
+                | viewbook::ViewBookAction::Edit { .. }
                 | viewbook::ViewBookAction::Move { .. }
                 | viewbook::ViewBookAction::Delete(_)
         );
@@ -1970,51 +2172,78 @@ impl Viewer {
             app.set_status(format!("视图册原文件存在错误，为防覆盖已拒绝写入：{error}"), true);
             return;
         }
+        self.confirm_shared = None;
+        let mut preview = None;
+        let mut forget = None;
+        let rollback = mutating.then(|| (self.viewbook.clone(), self.viewbook_active));
         match action {
+            viewbook::ViewBookAction::Check => self.inspect_book(),
+            viewbook::ViewBookAction::ImportBook => {
+                if let Some(path) = rfd::FileDialog::new().add_filter(solidcraft_ui_egui::tr!("viewer.book.title"), &["json"]).pick_file() {
+                    self.open_stations(app, &path);
+                }
+            }
+            viewbook::ViewBookAction::ExportBook => self.export_book(app),
             viewbook::ViewBookAction::CaptureCurrent => match self.snapshot(app) {
                 Ok(snap) => {
                     let title = (!snap.title.trim().is_empty()).then(|| snap.title.clone());
                     let index = self.viewbook.add_entry(title.as_deref(), "", snap);
                     self.viewbook_active = Some(index);
-                    match self.persist_viewbook() {
-                        Ok(()) => app.set_status("已收入视图册", false),
-                        Err(error) => app.set_status(error, true),
-                    }
+                    preview = Some((index, true));
+                    app.set_status("已收入视图册", false);
                 }
-                Err(error) => app.set_status(error, true),
+                Err(error) => return app.set_status(error, true),
             },
-            viewbook::ViewBookAction::Activate(index) => {
+            viewbook::ViewBookAction::Activate(index) if self.has_station_edits(app) => {
+                self.ask_transition(viewbook::ViewBookAction::Switch(index));
+            }
+            viewbook::ViewBookAction::LoadExternal(path) => self.load_external(app, &path),
+            viewbook::ViewBookAction::ShowStep(index) => {
+                if let Some(block) = self.blocks.blocks.get(index) {
+                    let paths = block.paths.clone();
+                    self.resolve_paths(app, &paths, PickAction::Step(index));
+                }
+            }
+            viewbook::ViewBookAction::Activate(index) | viewbook::ViewBookAction::Switch(index) => {
                 if let Some(snap) = self.viewbook.entries().get(index).map(|entry| entry.snapshot.clone()) {
                     match self.restore_view(app, &snap) {
                         Ok(()) => {
+                            self.book_report = None;
                             self.viewbook_active = Some(index);
+                            preview = Some((index, false));
                             app.set_status("已切换视图", false);
                         }
-                        Err(error) => app.set_status(error, true),
+                        Err(error) => return app.set_status(error, true),
                     }
                 }
             }
             viewbook::ViewBookAction::Replace(index) => match self.snapshot(app) {
                 Ok(snap) => {
-                    if self.viewbook.replace_entry(index, snap) {
+                    if !self.viewbook.replace_entry(index, snap) {
+                        return;
+                    }
+                    {
                         self.viewbook_active = Some(index);
-                        match self.persist_viewbook() {
-                            Ok(()) => app.set_status("已更新视图条目", false),
-                            Err(error) => app.set_status(error, true),
-                        }
+                        preview = Some((index, true));
+                        app.set_status("已更新视图条目", false);
                     }
                 }
-                Err(error) => app.set_status(error, true),
+                Err(error) => return app.set_status(error, true),
             },
-            viewbook::ViewBookAction::Rename { index, name } => {
-                if self.viewbook.rename_entry(index, &name)
-                    && let Err(error) = self.persist_viewbook()
-                {
-                    app.set_status(error, true);
+            viewbook::ViewBookAction::Edit { index, name, note } => {
+                if self.viewbook.entries().get(index).is_some_and(|old| old.name == name && old.note == note) {
+                    return self.viewbook.end_edit();
                 }
+                if !self.viewbook.edit_entry(index, &name, note) {
+                    return app.set_status(solidcraft_ui_egui::tr!("viewer.book.name").to_owned(), true);
+                }
+                self.viewbook.end_edit();
             }
             viewbook::ViewBookAction::Move { from, to } => {
-                if self.viewbook.move_entry(from, to) {
+                if !self.viewbook.move_entry(from, to) {
+                    return;
+                }
+                {
                     self.viewbook_active = self.viewbook_active.map(|active| {
                         if active == from {
                             to
@@ -2026,13 +2255,14 @@ impl Viewer {
                             active
                         }
                     });
-                    if let Err(error) = self.persist_viewbook() {
-                        app.set_status(error, true);
-                    }
                 }
             }
             viewbook::ViewBookAction::Delete(index) => {
-                if self.viewbook.delete_entry(index) {
+                forget = self.viewbook.entries().get(index).map(|v| v.id.clone());
+                if !self.viewbook.delete_entry(index) {
+                    return;
+                }
+                {
                     self.viewbook_active = self.viewbook_active.and_then(|active| {
                         if active == index {
                             None
@@ -2042,9 +2272,6 @@ impl Viewer {
                             Some(active)
                         }
                     });
-                    if let Err(error) = self.persist_viewbook() {
-                        app.set_status(error, true);
-                    }
                 }
             }
             viewbook::ViewBookAction::ExportAllPng => {
@@ -2071,16 +2298,40 @@ impl Viewer {
                 }
             }
             viewbook::ViewBookAction::Close => {
-                self.viewbook.cancel_rename();
-                self.viewbook_open = false;
+                self.viewbook.end_edit();
+                if self.book_report.take().is_none() {
+                    self.viewbook_open = false
+                }
             }
+        }
+        if let Some((book, active)) = rollback {
+            self.book_report = None;
+            if let Err(error) = self.persist_viewbook() {
+                self.viewbook = book;
+                self.viewbook_active = active;
+                app.set_status(format!("{} · {error}", solidcraft_ui_egui::tr!("viewer.book.store_error")), true);
+                return;
+            }
+        }
+        if let Some(id) = forget {
+            self.station_previews.forget(&id)
+        }
+        if preview.is_some() || self.viewbook_active.is_none() {
+            self.captured = None
+        }
+        if let Some((index, replace)) = preview
+            && let Some(entry) = self.viewbook.entries().get(index)
+            && let Ok(snap) = self.snapshot(app)
+        {
+            self.captured = Some(snap.clone());
+            self.station_previews.request(&entry.id, snap, replace);
         }
         ctx.request_repaint();
     }
 
     fn viewport_readout(&self, app: &mut SolveApp, ui: &mut Ui, view: Rect) {
-        let whole_part_only = !app.session.selection.is_empty()
-            && app.session.selection.iter().all(|sel| matches!(sel, Sel::Occurrence { .. } | Sel::Body { .. }));
+        let whole_part_only =
+            !app.session.selection.is_empty() && app.session.selection.iter().all(|sel| matches!(sel, Sel::Occurrence { .. } | Sel::Body { .. }));
         let text = if app.preferences.quick_measure
             && whole_part_only
             && let Some(summary) = app.viewer_quick_measure_summary()
@@ -2108,11 +2359,12 @@ impl Viewer {
         let at = egui::pos2(view.left() + t.space_12, (view.bottom() - height - t.space_12).max(view.top() + t.space_8));
         let area = Rect::from_min_size(at, egui::vec2(width, height));
         let mut chip = ui.new_child(UiBuilder::new().id_salt("viewer-live-readout").max_rect(area).layout(Layout::left_to_right(Align::Center)));
-        let shown = Container::completion_notice_frame(ui.ctx())
-            .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8))
-            .show(&mut chip, |ui| {
+        let shown = Container::completion_notice_frame(ui.ctx()).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(
+            &mut chip,
+            |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_small).color(t.text)).truncate());
-            });
+            },
+        );
         app.register_viewer_overlay(shown.response.rect);
     }
 
@@ -2365,24 +2617,17 @@ impl Viewer {
                     app.set_status(format!("已把 {positions} 处存为{name}"), false);
                 }
             }
-            BlockAction::Show(index) => {
+            BlockAction::Show(index) | BlockAction::Add(index) | BlockAction::Step(index) => {
                 let Some(block) = self.blocks.blocks.get(index) else { return };
                 let paths = block.paths.clone();
-                self.panel.set_selection_paths(&self.rows, &paths);
-                self.update_selection(app, true);
+                let intent = match action {
+                    BlockAction::Add(_) => PickAction::Add,
+                    BlockAction::Step(_) if self.has_station_edits(app) => return self.ask_transition(viewbook::ViewBookAction::ShowStep(index)),
+                    BlockAction::Step(_) => PickAction::Step(index),
+                    _ => PickAction::Show,
+                };
+                self.resolve_paths(app, &paths, intent);
             }
-            BlockAction::Add(index) => {
-                let Some(block) = self.blocks.blocks.get(index) else { return };
-                let mut paths: Vec<String> = self.panel.paths().into_iter().collect();
-                for path in &block.paths {
-                    if !paths.contains(path) {
-                        paths.push(path.clone());
-                    }
-                }
-                self.panel.set_selection_paths(&self.rows, &paths);
-                self.update_selection(app, true);
-            }
-            BlockAction::Step(index) => self.show_block_step(app, index),
             BlockAction::Move(index, delta) => {
                 self.panel.clear_block_rename();
                 if self.blocks.shift(index, delta) {
@@ -2408,13 +2653,21 @@ impl Viewer {
     }
 
     /// 搭积木逐步显示：前面模块白模，当前模块上色选中，后面的模块和整机其余零件隐藏。
-    fn show_block_step(&mut self, app: &mut SolveApp, index: usize) {
+    fn show_block_step(&mut self, app: &mut SolveApp, index: usize, hits: &[BoxHit]) {
         let Some(block) = self.blocks.blocks.get(index) else { return };
-        let current = block.paths.clone();
+        if !block.paths.iter().eq(hits.iter().map(|hit| &hit.path)) {
+            return;
+        }
         let mut visible: BTreeSet<String> = BTreeSet::new();
         for block in self.blocks.blocks.iter().take(index + 1) {
             visible.extend(block.paths.iter().cloned());
         }
+        if let Some(source) = &self.source
+            && visible.iter().any(|id| source.assembly.names(id).is_none())
+        {
+            return app.set_status(solidcraft_ui_egui::tr!("viewer.book.unsupported").to_owned(), true);
+        }
+        self.detach_station();
         if !self.panel.white_model() {
             self.toggle_sop_look(app);
         }
@@ -2425,7 +2678,7 @@ impl Viewer {
                 self.panel.auto_colours(true);
             }
         }
-        self.panel.set_selection_paths(&self.rows, &current);
+        self.panel.apply_box_local(&self.rows, hits, true, false);
         app.viewport.cancel_part_pick();
         close_display_dialog(app);
         self.box_pending = None;
@@ -2436,6 +2689,17 @@ impl Viewer {
             self.display_failed(app, error);
             return;
         }
+        let primary = self.panel.paths();
+        let refs = position_roots(
+            visible.iter().map(String::as_str).filter(|id| !primary.iter().any(|p| crate::panel::within(id, p) || crate::panel::within(p, id))),
+        )
+        .into_iter()
+        .map(|id| {
+            let name = self.source.as_ref().and_then(|s| s.assembly.names(id)).and_then(|names| names.last()).map_or(id, String::as_str);
+            (id.to_owned(), name.to_owned())
+        })
+        .collect();
+        self.focus.use_references(refs);
         self.focus.sync_panel(&mut self.panel);
         app.preferences.isolate_others = IsolateShow::Hidden;
         if let Err(error) = context::isolate(app, &visible) {
@@ -2456,6 +2720,12 @@ impl Viewer {
             Some(ViewRequest::Claim(row)) => self.begin_claim(app, row),
             Some(ViewRequest::Locate(path)) => self.locate_part(app, path),
             Some(ViewRequest::Whole) => self.show_all(app),
+            Some(ViewRequest::SwitchGroup) => {
+                self.isolate(app);
+                if self.focus.mode == Mode::Detail && self.display_error.is_none() {
+                    self.fit_selection(app);
+                }
+            }
             Some(ViewRequest::Only) => {
                 self.focus.mode = Mode::Parts;
                 app.preferences.isolate_others = IsolateShow::Hidden;
@@ -2511,6 +2781,7 @@ impl Viewer {
         if !self.panel.counting() && !self.panel.has_selection() {
             self.focus.reset_scope();
         }
+        self.focus.retain_background(&self.panel);
         let paths = self.focus.paths(&self.panel);
         if let Err(error) = context::isolate(app, &paths).and_then(|()| self.focus.refresh(app, &mut self.panel)) {
             self.display_failed(app, error);
@@ -2559,15 +2830,15 @@ impl Viewer {
         let path = picked(app).map(|part| part.path).unwrap_or_default();
         let mut items = self.panel.part_menu(&self.rows, &path);
         self.reference_actions(&path, &mut items);
-        if let Some(key) = rows_of(&self.rows, &path).into_iter().next() {
-            items.push(Item::action(&format!("appearance:{key}"), "配色与标注…", "palette"));
-        }
         items.push(Item::action("normal", "正视此面", "square").key("N"));
         items.push(Item::action("quick.face", "快测此面", "measure"));
         let note = if self.panel.note_exists(app) { "编辑标注" } else { "添加标注" };
         items.push(Item::action("note", note, "pin"));
         items.push(Item::action("occurrence.properties", "属性", "info"));
-        items.push(Item::action("whole", "显示整机", "isolate_off").on_if(self.panel.has_selection() || self.focus.has_hidden()));
+        items.push(
+            Item::action("whole", solidcraft_ui_egui::tr!("viewer.place.clear"), "isolate_off")
+                .on_if(self.panel.has_selection() || self.focus.has_hidden()),
+        );
         let menu = Menu::popup(ctx, Id::unique("part-menu"), MenuAnchor::Point(at), &items, fresh);
         if let Some(rect) = menu.rect {
             app.register_viewer_overlay(rect);
@@ -2591,13 +2862,11 @@ impl Viewer {
             "occurrence.properties" => app.start(&row.id),
             id if id.starts_with("appearance:") => {
                 if let Ok(key) = id["appearance:".len()..].parse::<u32>() {
-                    let changed = match self.rows.iter().find(|r| r.bom_row == key) {
-                        Some(row) if !self.panel.selected().contains_key(&key) => self.panel.select_all_row(row),
-                        _ => false,
-                    };
-                    self.panel.edit_color(key);
+                    let (changed, _) = self.panel.run_part_menu(&self.rows, &path, id);
                     self.update_selection(app, changed);
-                    self.panel.edit_color(key);
+                    if self.panel.selected().contains_key(&key) {
+                        self.panel.edit_color(key)
+                    }
                 }
             }
             id => {
@@ -2612,6 +2881,9 @@ impl Viewer {
     }
 
     pub fn run_row(&mut self, app: &mut SolveApp, ctx: &egui::Context, id: &str) {
+        if self.viewbook.is_renaming() && (matches!(id, "open" | "viewbook" | "bom.change" | "view.load" | "find") || id.starts_with("recent:")) {
+            return app.set_status(solidcraft_ui_egui::tr!("viewer.book.locked").to_owned(), true);
+        }
         if (id == "open" || id.starts_with("recent:")) && self.editing() {
             app.set_status("请先完成点选或标注".to_owned(), true);
             return;
@@ -2624,6 +2896,8 @@ impl Viewer {
                 }
             }
             "viewbook" => {
+                self.viewbook.end_edit();
+                self.book_report = None;
                 self.viewbook_open = !self.viewbook_open;
             }
             "bom.change" => {
@@ -2786,6 +3060,16 @@ impl viewer::Viewer for Viewer {
         self.show_ribbon(app, ui, switcher, rect);
     }
 
+    fn inspector_title(&self) -> Option<&'static str> {
+        self.panel
+            .split
+            .then(|| if self.viewbook_open { solidcraft_ui_egui::tr!("viewer.place.step") } else { solidcraft_ui_egui::tr!("viewer.place.title") })
+    }
+
+    fn inspector(&mut self, app: &mut SolveApp, ui: &mut Ui) {
+        self.inspector_body(app, ui);
+    }
+
     fn panel_title(&self) -> String {
         if let Some(draft) = &self.claim {
             return format!("第 {} 行 · 已选 {} 件", draft.row, draft.paths.len());
@@ -2822,6 +3106,9 @@ impl viewer::Viewer for Viewer {
         }
         if self.focus.choosing() {
             self.reference_panel(app, ui);
+            return;
+        }
+        if !self.panel.counting() && self.station_page(app, ui) {
             return;
         }
         let counting = self.panel.counting();
@@ -2887,12 +3174,6 @@ impl viewer::Viewer for Viewer {
             if !app.viewport.picking_part() && !self.editing() {
                 self.viewport_readout(app, ui, view);
             }
-            if self.viewbook_open && !self.editing() {
-                let progress = self.batch_export.as_ref().map(viewbook::BatchExport::progress);
-                if let Some(action) = self.viewbook.show_drawer(ui.ctx(), app, view, self.viewbook_active, progress) {
-                    self.handle_viewbook_action(app, ui.ctx(), action);
-                }
-            }
         }
         self.part_menu(app, ui.ctx());
         let busy = self.loading.is_some()
@@ -2904,7 +3185,12 @@ impl viewer::Viewer for Viewer {
             || self.editing()
             || self.panel.has_notes()
             || self.focus.has_hidden();
-        self.recent.capture_preview(app, ui, view, busy || !self.shown.is_empty() || self.panel.has_selection());
+        if self.station_previews.pending() {
+            let current = self.snapshot(app).ok();
+            self.station_previews.poll(app, ui, view, current.as_ref());
+        } else {
+            self.recent.capture_preview(app, ui, view, busy || !self.shown.is_empty() || self.panel.has_selection());
+        }
         if !app.is_clean() && !self.panel.counting() {
             if self.panel.count_window(ui.ctx(), &self.rows) {
                 self.isolate(app);
@@ -3432,6 +3718,7 @@ mod tests {
         v.choose([original.1.clone(), original.0.clone()]);
         let view = PathBuf::from("detail.VIEW.JSON");
         assert_eq!(start::Input::of(&view), Ok(start::Input::View));
+        assert_eq!(start::Input::of(std::path::Path::new("fixture.VIEWBOOK.JSON")), Ok(start::Input::Book));
         assert_eq!(start::Input::of(std::path::Path::new("model.step")), Ok(start::Input::Step));
         assert_eq!(start::Input::of(std::path::Path::new("parts.xls")), Ok(start::Input::Bom));
         assert!(start::Input::of(std::path::Path::new("other.json")).is_err());
@@ -3945,7 +4232,7 @@ mod tests {
             assert_eq!(display.inset_offset, Some([24.0, -16.0]));
             v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::CaptureCurrent);
             assert_eq!(v.viewbook.entries().len(), 1);
-            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::Rename { index: 0, name: "工位01".into() });
+            v.handle_viewbook_action(&mut h.app, &h.ctx, viewbook::ViewBookAction::Edit { index: 0, name: "工位01".into(), note: "复核朝向".into() });
             assert_eq!(v.viewbook.entries()[0].name, "工位01");
             v.reset_annotation_positions(&mut h.app);
             assert!(!v.has_locator_offset());
@@ -3983,6 +4270,7 @@ mod tests {
         assert_eq!(reloaded.rows[1].state, BomMatchState::NotFound);
         assert_eq!(reloaded.viewbook.entries().len(), 1);
         assert_eq!(reloaded.viewbook.entries()[0].name, "工位01");
+        assert_eq!(reloaded.viewbook.entries()[0].note, "复核朝向");
         Ok(())
     }
 
@@ -4121,10 +4409,7 @@ mod tests {
         r1.state = BomMatchState::NeedsReview;
         fresh.adopt(
             &mut h.app,
-            import::Materials {
-                source: import::Source { assembly, bom_sha256: Some(bom_sha), bom: None, bom_target: None },
-                rows: vec![r1],
-            },
+            import::Materials { source: import::Source { assembly, bom_sha256: Some(bom_sha), bom: None, bom_target: None }, rows: vec![r1] },
             None,
         );
         assert!(fresh.review_error.is_some());
@@ -4411,11 +4696,7 @@ mod tests {
             // One follow frame must not re-isolate or mute the earlier module.
             let viewer = lab.viewer.clone();
             let raw = egui::RawInput { events: Vec::new(), ..Default::default() };
-            lab.h
-                .ctx
-                .run_ui(raw, |ui| viewer.borrow_mut().follow(&mut lab.h.app, ui.ctx()))
-                .textures_delta
-                .clear();
+            lab.h.ctx.run_ui(raw, |ui| viewer.borrow_mut().follow(&mut lab.h.app, ui.ctx())).textures_delta.clear();
             let mut v = lab.viewer.borrow_mut();
             assert!(v.block_step, "{prior}");
             assert!(v.panel.white_model(), "{prior}");
@@ -4452,6 +4733,11 @@ mod tests {
             assert_eq!(v.panel.selected().len(), 1);
             assert_eq!(v.panel.selected().get(&2), Some(&vec![second.clone()]), "only the current module is selected");
             assert_eq!(v.shown, BTreeSet::from([first.clone(), second.clone()]), "earlier modules stay visible as white");
+            let saved = v.snapshot(&lab.h.app)?;
+            let display = saved.display.ok_or("missing step display")?;
+            assert_eq!(display.scope, sop_model::ViewerScope::Detail);
+            assert_eq!(display.references.iter().map(|r| &r.id).collect::<Vec<_>>(), vec![&first]);
+            assert_eq!(saved.focus.len(), 1);
             assert_eq!(lab.h.app.preferences.isolate_others, IsolateShow::Hidden);
         }
         {
@@ -4471,6 +4757,11 @@ mod tests {
             assert!(!v.block_step);
             assert!(v.panel.white_model());
             assert!(!v.panel.automatic());
+            v.apply_block(&mut lab.h.app, BlockAction::Step(1));
+            v.material_command(&mut lab.h.app, "original");
+            assert!(!v.panel.white_model());
+            assert!(!v.panel.automatic());
+            assert_eq!(v.focus.counts().0, 1);
         }
         Ok(())
     }
@@ -4509,6 +4800,271 @@ mod tests {
             lab.h.app.status.as_ref().is_none_or(|(text, _, _)| !text.contains("物料清单已变更")),
             "a drawing without a list must not claim its list changed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_dock_changes_an_instance_without_moving_the_catalogue() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let mut row = material(4, "A", "紧固件", &[&lab.first, &lab.second]);
+        row.state = BomMatchState::Matched;
+        lab.adopt(vec![row], Some(&"ba".repeat(32)));
+        // Harness starts with a live CAD workspace. Production sets the viewer before mounting the first panel.
+        lab.h.app.disable_panel_runtime().map_err(|e| e.to_string())?;
+        solidcraft_ui_egui::panel_runtime::restore_preferences(&mut lab.h.app, None).map_err(|e| e.to_string())?;
+        let mut at = |width: f64| -> Result<_, String> {
+            let _ = lab.h.call("ui.resize", json!({"width":width,"height":720.}));
+            for _ in 0..6 {
+                solidcraft_ui_egui::scenario::clear_handles();
+                lab.viewer.borrow_mut().follow(&mut lab.h.app, &lab.h.ctx);
+                lab.h.frame();
+            }
+            let get = |name: &str| {
+                solidcraft_ui_egui::scenario::handle_at(name).ok_or_else(|| {
+                    format!(
+                        "missing {name} at {width}, status {:?}, split {}, host {}, home {}, areas {:?}",
+                        lab.h.app.status,
+                        lab.viewer.borrow().panel.split,
+                        lab.h.app.universal_panel_frame().is_some(),
+                        lab.h.app.home.open,
+                        lab.h.app.universal_panel_frame().map(|frame| frame.layout.occlusion.clone())
+                    )
+                })
+            };
+            let check = get("bom-check:4")?;
+            let spot = solidcraft_ui_egui::scenario::handle_at(&format!("install-spot:{}", lab.second));
+            Ok((check, spot))
+        };
+        let (line, slot) = at(1280.)?;
+        assert!(!solidcraft_ui_egui::tr!("viewer.place.title").starts_with("viewer."));
+        assert!(!solidcraft_ui_egui::tr!("viewer.book.check").starts_with("viewer."));
+        let slot = slot.ok_or("missing installation inspector")?;
+        assert!(line.x < 400. && slot.x > 800. && slot.x < 1280.);
+        let (_, narrow) = at(920.)?;
+        assert!(narrow.is_none());
+        let (wide, again) = at(1440.)?;
+        let pos = again.ok_or("inspector did not return")?;
+        assert!((wide.x - line.x).abs() < 3.);
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            lab.h.frame_with(vec![egui::Event::PointerMoved(pos), event]);
+        }
+        lab.h.frames(3);
+        assert_eq!(lab.viewer.borrow().panel.paths(), BTreeSet::from([lab.second.clone()]));
+        assert!(lab.h.app.session.selection.is_empty(), "dock clicks must not pick geometry");
+        let after = solidcraft_ui_egui::scenario::handle_at("bom-check:4").ok_or("row moved out of the panel")?;
+        assert!((after.y - wide.y).abs() < 1.0);
+        let mut viewer = lab.viewer.borrow_mut();
+        viewer.context_command(&mut lab.h.app, "assembly");
+        viewer.context_command(&mut lab.h.app, "parts");
+        assert_eq!(viewer.panel.paths(), BTreeSet::from([lab.second.clone()]));
+        viewer.focus_work(&mut lab.h.app);
+        assert!(viewer.focus.local_inset(&viewer.panel));
+        Ok(())
+    }
+
+    #[test]
+    fn queued_picks_are_resolved_together_and_a_shared_position_needs_one_owner() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let mut a = material(1, "A", "左", &[&lab.first]);
+        let mut b = material(2, "B", "右", &[&lab.second]);
+        a.state = BomMatchState::Matched;
+        b.state = BomMatchState::Matched;
+        lab.adopt(vec![a, b], Some(&"ac".repeat(32)));
+        let mut v = lab.viewer.borrow_mut();
+        let v = &mut *v;
+        v.queued_toggles.push(lab.first.clone());
+        lab.h.app.viewer_toggle = Some(Sel::Occurrence { path: import::path_ids(&lab.second)? });
+        v.follow(&mut lab.h.app, &lab.h.ctx);
+        assert_eq!(v.panel.paths(), BTreeSet::from([lab.first.clone(), lab.second.clone()]));
+        v.show_all(&mut lab.h.app);
+        v.rows.push(material(3, "C", "左", &[&lab.first]));
+        v.resolve_paths(&mut lab.h.app, std::slice::from_ref(&lab.first), PickAction::Add);
+        assert!(v.panel.paths().is_empty());
+        let mut pending = v.box_pending.take().ok_or("owner question")?;
+        assert_eq!(pending.hits[0].rows, [1, 3]);
+        pending.assign(&lab.first, 3);
+        v.commit_hits(&mut lab.h.app, pending);
+        v.resolve_paths(&mut lab.h.app, std::slice::from_ref(&lab.second), PickAction::Add);
+        assert_eq!(v.panel.selected().keys().copied().collect::<Vec<_>>(), [2, 3]);
+        v.show_all(&mut lab.h.app);
+        v.rows = vec![material(1, "A", "柱", &[&lab.first, &lab.second]), material(2, "B", "柱", &[&lab.first, &lab.second])];
+        v.resolve_paths(&mut lab.h.app, &[lab.first.clone(), lab.second.clone()], PickAction::Show);
+        let mut pending = v.box_pending.take().ok_or("two ownership decisions")?;
+        pending.assign(&lab.first, 1);
+        assert_eq!(pending.hits[1].rows, [1, 2]);
+        pending.assign(&lab.second, 2);
+        v.commit_hits(&mut lab.h.app, pending);
+        assert_eq!(v.panel.selected().get(&1), Some(&vec![lab.first.clone()]));
+        assert_eq!(v.panel.selected().get(&2), Some(&vec![lab.second.clone()]));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_returns_to_the_unsaved_selection_camera_and_history_on_finish_cancel_or_failure() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let mut row = material(7, "A", "紧固件", &[&lab.first, &lab.second]);
+        row.state = BomMatchState::Matched;
+        lab.adopt(vec![row], Some(&"ad".repeat(32)));
+        let mut v = lab.viewer.borrow_mut();
+        let v = &mut *v;
+        v.viewport = [1280, 720];
+        v.panel.toggle_row(&v.rows[0]);
+        v.isolate(&mut lab.h.app);
+        let mut shot = v.snapshot(&lab.h.app)?;
+        shot.focus[0].occurrences.truncate(1);
+        v.viewbook.add_entry(Some("安装"), "", shot.clone());
+        v.handle_viewbook_action(&mut lab.h.app, &lab.h.ctx, viewbook::ViewBookAction::Activate(0));
+        assert_eq!(v.panel.paths().len(), 1);
+        v.viewport = [1440, 900];
+        assert!(!v.has_station_edits(&lab.h.app));
+        v.viewport = [1280, 720];
+        v.panel.select_all_row(&v.rows[0]);
+        v.isolate(&mut lab.h.app);
+        lab.h.app.cam.distance *= 1.23;
+        assert!(v.has_station_edits(&lab.h.app));
+        let before = v.snapshot(&lab.h.app)?;
+        for action in ["cancel", "fail", "success"] {
+            let dir = lab.h.dir.join(action);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let batch = viewbook::BatchExport::start(dir, v.viewbook.entries());
+            v.batch_export = Some(batch);
+            v.advance_batch_export(&mut lab.h.app, &lab.h.ctx);
+            assert!(v.picture.is_some());
+            assert_eq!(v.panel.paths().len(), 1);
+            assert!(v.workspace_state(&mut lab.h.app).is_none());
+            if action == "cancel" {
+                v.cancel_picture(&mut lab.h.app);
+            } else {
+                v.end_picture(&mut lab.h.app);
+                let batch = v.batch_export.as_mut().ok_or("batch")?;
+                if action == "fail" {
+                    batch.mark_failed("test")
+                } else {
+                    batch.mark_saved()
+                }
+                v.advance_batch_export(&mut lab.h.app, &lab.h.ctx);
+            }
+            assert!(v.batch_workbench.is_none() && !v.saving_picture());
+            assert_eq!(v.viewbook_active, Some(0));
+            assert_eq!(v.snapshot(&lab.h.app)?, before);
+            assert!(v.panel.can_undo_selection());
+            assert!(v.has_station_edits(&lab.h.app));
+            v.flush_workspace(&mut lab.h.app);
+            let reopened = snapshot::read(&v.workspace_file(&lab.assembly.sha256))?;
+            assert_eq!(reopened.focus, before.focus);
+            assert_eq!(reopened.display, before.display);
+        }
+        let external = lab.h.dir.join("external.view.json");
+        std::fs::write(&external, serde_json::to_vec(&shot).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        v.read_view(&mut lab.h.app, &external);
+        assert_eq!(v.snapshot(&lab.h.app)?, before);
+        v.handle_viewbook_action(&mut lab.h.app, &lab.h.ctx, viewbook::ViewBookAction::LoadExternal(external));
+        assert!(v.viewbook_active.is_none() && v.captured.is_none());
+        assert_eq!(v.panel.paths().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn station_edit_survives_find_after_blur_and_a_failed_save() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        lab.adopt(vec![material(2, "A", "底座", &[&lab.first])], Some(&"ba".repeat(32)));
+        let mut view = lab.viewer.borrow_mut();
+        let v = &mut *view;
+        v.viewport = [1280, 720];
+        v.panel.toggle_row(&v.rows[0]);
+        v.isolate(&mut lab.h.app);
+        let snap = v.snapshot(&lab.h.app)?;
+        v.viewbook.add_entry(Some("底座"), "保留", snap);
+        v.viewbook_open = true;
+        v.viewbook.edit_station_details(0);
+        let key = key_event(Key::F, Modifiers::COMMAND);
+        let _ = lab.h.ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| v.follow(&mut lab.h.app, ui.ctx()));
+        assert!(v.viewbook_open && v.viewbook.is_renaming());
+        let dir = v.viewbooks_dir.clone();
+        v.viewbooks_dir = lab.h.dir.join("blocked");
+        std::fs::write(&v.viewbooks_dir, b"not a directory").map_err(|e| e.to_string())?;
+        let edit = viewbook::ViewBookAction::Edit { index: 0, name: "安装底座".into(), note: "对齐\n再锁紧".into() };
+        v.handle_viewbook_action(&mut lab.h.app, &lab.h.ctx, edit.clone());
+        assert!(v.viewbook.is_renaming());
+        assert_eq!(v.viewbook.entries()[0].note, "保留");
+        v.viewbooks_dir = dir;
+        v.handle_viewbook_action(&mut lab.h.app, &lab.h.ctx, edit);
+        assert!(!v.viewbook.is_renaming());
+        assert_eq!(v.viewbook.entries()[0].note, "对齐\n再锁紧");
+        Ok(())
+    }
+
+    #[test]
+    fn station_book_publishes_a_bound_plan_and_refuses_unsettled_or_stale_entries() -> Result<(), String> {
+        let mut lab = Lab::open()?;
+        let mut row = material(7, "A", "固定件", &[&lab.first, &lab.second]);
+        row.state = BomMatchState::Matched;
+        lab.adopt(vec![row], Some(&"ed".repeat(32)));
+        let mut v = lab.viewer.borrow_mut();
+        let v = &mut *v;
+        v.viewport = [1280, 720];
+        v.panel.toggle_row(&v.rows[0]);
+        v.isolate(&mut lab.h.app);
+        let mut shot = v.snapshot(&lab.h.app)?;
+        shot.camera = sop_model::Camera {
+            eye: [0., -100., 0.],
+            target: [0.; 3],
+            up: [0., 0., 1.],
+            projection: sop_model::Projection::Orthographic,
+            scale: 80.,
+        };
+        shot.focus[0].occurrences.truncate(1);
+        let display = shot.display.as_mut().ok_or("display")?;
+        display.scope = sop_model::ViewerScope::Detail;
+        display.references = vec![lab.assembly.placement(&lab.second)?];
+        assert_eq!(display.others, sop_model::ViewerOthers::Hidden);
+        v.viewbook.add_entry(Some("安装"), "", shot.clone());
+        let path = lab.h.dir.join("fixture.viewbook.json");
+        v.publish_book(&path, false)?;
+        let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let original = std::mem::take(&mut v.viewbook);
+        assert!(v.import_stations(&lab.h.app, &path)? == 1);
+        assert_eq!(v.import_stations(&lab.h.app, &path)?, 0);
+        assert_eq!(original.entries()[0].snapshot, v.viewbook.entries()[0].snapshot);
+        let root: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        assert_eq!(root["entries"][0]["snapshot"]["focus"][0]["row"], 7);
+        assert_eq!(root["entries"][0]["snapshot"]["display"]["references"][0]["id"], lab.second);
+        assert!(v.publish_book(&path, false).is_err());
+        assert!(v.publish_book(&lab.h.dir.join(viewbook::MANIFEST), false).is_err());
+        v.rows[0].state = BomMatchState::NeedsReview;
+        assert!(v.publish_book(&path, true).is_err());
+        v.rows[0].state = BomMatchState::Matched;
+        let saved_path = viewbook::book_path(&v.viewbooks_dir, &lab.assembly.sha256, Some(&"ed".repeat(32)));
+        let saved = std::fs::read(&saved_path).map_err(|e| e.to_string())?;
+        let broken = lab.h.dir.join("invalid.viewbook.json");
+        let mut invalid = root.clone();
+        invalid["entries"][0]["snapshot"]["display"]["sections"] = json!([{"origin":[0,0,0],"normal":[0,0,0]}]);
+        std::fs::write(&broken, invalid.to_string()).map_err(|e| e.to_string())?;
+        assert!(v.import_stations(&lab.h.app, &broken).is_err());
+        assert_eq!(std::fs::read(&saved_path).map_err(|e| e.to_string())?, saved);
+        let legacy = lab.h.dir.join(viewbook::LEGACY_INDEX);
+        std::fs::write(&legacy, b"legacy index").map_err(|e| e.to_string())?;
+        assert!(v.publish_book(&legacy, true).is_err());
+        v.viewport = [0; 2];
+        v.handle_viewbook_action(&mut lab.h.app, &lab.h.ctx, viewbook::ViewBookAction::CaptureCurrent);
+        assert_eq!(v.viewbook.entries().len(), 1);
+        assert_eq!(std::fs::read(&saved_path).map_err(|e| e.to_string())?, saved);
+        v.viewport = [1280, 720];
+        let mut old = shot.clone();
+        old.bom_sha256 = Some("12".repeat(32));
+        v.viewbook.replace_entry(0, old);
+        assert!(v.import_stations(&lab.h.app, &path).is_err());
+        assert_eq!(std::fs::read(&saved_path).map_err(|e| e.to_string())?, saved);
+        assert!(v.publish_book(&path, true).is_err());
+        let mut rolled = shot.clone();
+        rolled.camera.up = [1., 0., 0.];
+        v.viewbook.replace_entry(0, rolled);
+        assert!(v.publish_book(&path, true).is_err());
+        shot.display.as_mut().ok_or("display")?.scope = sop_model::ViewerScope::Assembly;
+        v.viewbook.replace_entry(0, shot);
+        assert!(v.publish_book(&path, true).is_err());
+        assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, data);
         Ok(())
     }
 }

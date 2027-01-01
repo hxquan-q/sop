@@ -524,38 +524,48 @@ impl Panel {
         let at = ui.ctx().content_rect().center();
         let mut close = false;
         let frame = kit::Container::popup_frame(ui.style());
-        let shown = kit::Container::new(ui.ctx(), kit::Surface::Popup).area(Id::unique("bom-summary-editor")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-            frame.show(ui, |ui| {
-                ui.set_width(18.0 * t.space_24);
-                kit::text(ui, &default_title(material), kit::Text::Inline);
-                let (field, submitted) =
-                    kit::note_field(ui, ui.make_persistent_id("summary-editor"), &mut self.labels.summary_text, "物料名称与图号", None, ui.available_width(), 4.0 * t.control_height);
-                if std::mem::take(&mut self.labels.summary_focus) {
-                    field.request_focus();
-                }
-                let valid = check_text(&self.labels.summary_text).is_ok();
-                ui.horizontal(|ui| {
-                    if kit::button(ui, "确定", kit::Button::Enabled(valid)).clicked() || (submitted && valid) {
-                        let text = self.labels.summary_text.trim().to_owned();
-                        if text.is_empty() {
-                            self.labels.titles.remove(&row);
-                        } else {
-                            self.labels.titles.insert(row, text);
+        let shown = kit::Container::new(ui.ctx(), kit::Surface::Popup)
+            .area(Id::unique("bom-summary-editor"))
+            .fixed_pos(at)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_width(18.0 * t.space_24);
+                    kit::text(ui, &default_title(material), kit::Text::Inline);
+                    let (field, submitted) = kit::note_field(
+                        ui,
+                        ui.make_persistent_id("summary-editor"),
+                        &mut self.labels.summary_text,
+                        "物料名称与图号",
+                        None,
+                        ui.available_width(),
+                        4.0 * t.control_height,
+                    );
+                    if std::mem::take(&mut self.labels.summary_focus) {
+                        field.request_focus();
+                    }
+                    let valid = check_text(&self.labels.summary_text).is_ok();
+                    ui.horizontal(|ui| {
+                        if kit::button(ui, "确定", kit::Button::Enabled(valid)).clicked() || (submitted && valid) {
+                            let text = self.labels.summary_text.trim().to_owned();
+                            if text.is_empty() {
+                                self.labels.titles.remove(&row);
+                            } else {
+                                self.labels.titles.insert(row, text);
+                            }
+                            close = true;
                         }
-                        close = true;
-                    }
-                    if kit::button(ui, "取消", kit::Button::Enabled(true)).clicked() {
-                        close = true;
-                    }
+                        if kit::button(ui, "取消", kit::Button::Enabled(true)).clicked() {
+                            close = true;
+                        }
+                    });
                 });
             });
-        });
         app.register_viewer_overlay(shown.response.rect);
         if close || ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
             self.labels.editing_summary = None;
         }
     }
-
 }
 
 #[derive(Default)]
@@ -666,7 +676,7 @@ fn paint(
     }
     let padding = vec2(t.space_10, t.space_6);
     let width = (area.width() * 0.32).min(280.0).max(t.control_height);
-    let mut top = [area.top(), if clean { area.top() } else { area.top().max(view.top() + 4.5 * t.control_height) }];
+    let mut top = [area.top(), if clean { area.top() } else { area.top().max(crate::viewer::below_compass(view)) }];
     let mut bottom = [area.bottom(); 2];
     if let Some(card) = inset {
         let side = usize::from(card.center().x > view.center().x);

@@ -300,6 +300,46 @@ impl Focus {
         self.apply_opacity(app, wanted)
     }
 
+    pub(super) fn retain_background(&mut self, panel: &Panel) {
+        if panel.counting() || self.choosing() || self.references.is_empty() {
+            return;
+        }
+        let primary = panel.paths();
+        self.references.retain(|id, _| !primary.iter().any(|p| crate::panel::within(p, id) || crate::panel::within(id, p)));
+        if self.references.is_empty() && self.mode == Mode::Detail {
+            self.mode = Mode::Parts
+        }
+    }
+
+    pub(super) fn references(&self) -> &BTreeMap<String, String> {
+        &self.references
+    }
+
+    pub(super) fn merge_references(&mut self, refs: BTreeMap<String, String>) {
+        if self.references.is_empty() {
+            self.opacity = 100;
+        }
+        self.references.extend(refs);
+        self.mode = Mode::Detail;
+    }
+
+    pub(super) fn use_references(&mut self, refs: BTreeMap<String, String>) {
+        if !refs.is_empty() {
+            self.opacity = 100
+        }
+        self.references = refs;
+        self.mode = if self.references.is_empty() { Mode::Parts } else { Mode::Detail };
+    }
+
+    pub(super) fn remove_shared(&mut self, refs: &[String]) {
+        for path in refs {
+            self.references.remove(path);
+        }
+        if self.references.is_empty() {
+            self.mode = Mode::Parts
+        }
+    }
+
     pub(super) fn sync_panel(&self, panel: &mut Panel) {
         panel.mute_background(self.mode != Mode::Parts || self.choosing());
         panel.locate_in_assembly(self.mode == Mode::Assembly && !self.choosing());

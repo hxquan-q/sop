@@ -111,6 +111,11 @@ pub trait Viewer {
     /// The dock panel's title and body.
     fn panel_title(&self) -> String;
     fn panel(&mut self, app: &mut SolveApp, ui: &mut Ui);
+    /// A viewer may expose its selection inspector in the opposite dock.
+    fn inspector_title(&self) -> Option<&'static str> {
+        None
+    }
+    fn inspector(&mut self, _app: &mut SolveApp, _ui: &mut Ui) {}
     /// Drawn over the 3D view, in the clean window too. `view` is its part no panel covers.
     fn overlay(&mut self, app: &mut SolveApp, ui: &mut Ui, view: Rect);
 }

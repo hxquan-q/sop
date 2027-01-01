@@ -57,9 +57,7 @@ impl Viewer {
     }
 
     pub(crate) fn locate_selected(&mut self, app: &mut SolveApp) {
-        let visible =
-            picked(app).map(|p| p.path).filter(|path| !self.panel.has_selection() || self.panel.paths().contains(path));
-        if let Some(path) = visible.or_else(|| self.panel.paths().into_iter().next()) {
+        if let Some(path) = self.panel.location_target(picked(app).map(|p| p.path)) {
             self.locate(app, path);
         }
     }
@@ -79,14 +77,7 @@ impl Viewer {
             }
         } else {
             let mut seen = std::collections::BTreeSet::new();
-            self.panel
-                .selected()
-                .values()
-                .flatten()
-                .chain(self.panel.extra_selected().keys())
-                .filter(|id| seen.insert(*id))
-                .cloned()
-                .collect()
+            self.panel.selected().values().flatten().chain(self.panel.extra_selected().keys()).filter(|id| seen.insert(*id)).cloned().collect()
         };
         let index = paths.iter().position(|id| *id == path).unwrap_or_else(|| {
             paths.push(path.clone());
@@ -135,9 +126,12 @@ impl Viewer {
 
     pub(super) fn only_position(&mut self, app: &mut SolveApp) {
         let (Some(pos), Some(row)) = (&self.positions, self.position_owner()) else { return };
-        if self.panel.run_part_menu(&self.rows, &pos.paths[pos.index], &format!("only:{row}")).0 {
+        let Some(owner) = self.rows.iter().find(|r| r.bom_row == row) else { return };
+        if self.panel.keep_at(owner, &pos.paths[pos.index]) {
             self.update_selection(app, true);
-            app.fit_view();
+            if self.display_error.is_none() {
+                self.fit_selection(app)
+            }
         }
     }
 
@@ -176,8 +170,8 @@ impl Viewer {
                     self.step_position(app, true);
                 }
                 ui.separator();
-                let unique = self.panel.paths().len() != 1 && self.position_owner().is_some();
-                if ui.add_enabled_ui(unique, |ui| kit::button(ui, "仅选此处", kit::Button::Small)).inner.clicked() {
+                let unique = self.position_owner().is_some_and(|row| self.panel.selected().get(&row).is_none_or(|paths| paths.len() > 1));
+                if ui.add_enabled_ui(unique, |ui| kit::button(ui, solidcraft_ui_egui::tr!("viewer.place.only"), kit::Button::Small)).inner.clicked() {
                     self.only_position(app);
                 }
                 if kit::button(ui, "返回组合", kit::Button::Small).clicked() {

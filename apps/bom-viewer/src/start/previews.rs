@@ -126,7 +126,7 @@ impl Recent {
     pub(crate) fn capture_preview(&mut self, app: &SolveApp, ui: &Ui, view: Rect, busy: bool) {
         let Some(target) = &mut self.previews.target else { return };
         let ctx = ui.ctx();
-        let Some(frame) = Frame::ready(app, ui, view, busy) else {
+        let Some(frame) = Frame::ready(app, ui, view, busy, false) else {
             target.capture = Capture::Idle;
             return;
         };
@@ -134,7 +134,7 @@ impl Recent {
             return;
         }
         let Some(target) = &mut self.previews.target else { return };
-        match target.capture.poll(ui, frame) {
+        match target.capture.poll(ui, frame, Duration::from_millis(1500)) {
             Poll::Running => return,
             Poll::Done(pixels) => {
                 let step = target.step.clone();
@@ -168,7 +168,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn ready(app: &SolveApp, ui: &Ui, view: Rect, busy: bool) -> Option<Self> {
+    fn ready(app: &SolveApp, ui: &Ui, view: Rect, busy: bool, station: bool) -> Option<Self> {
         let ctx = ui.ctx();
         let session = &app.session;
         let vp = &app.viewport;
@@ -185,10 +185,11 @@ impl Frame {
             || vp.hover.is_some()
             || !vp.hover_bodies.is_empty()
             || !session.selection.is_empty()
-            || session.visibility.before_isolate.is_some()
-            || !session.pending_moves.is_empty()
-            || !session.section.is_empty()
-            || !session.exploded.is_empty()
+            || !station
+                && (session.visibility.before_isolate.is_some()
+                    || !session.pending_moves.is_empty()
+                    || !session.section.is_empty()
+                    || !session.exploded.is_empty())
             || app.dialog.is_some()
             || app.viewer_menu.is_some()
             || vp.context_menu.is_some()
@@ -203,7 +204,7 @@ impl Frame {
             return None;
         }
         if ctx.input(|i| {
-            !i.focused
+            (!station && !i.focused)
                 || i.viewport().visible() == Some(false)
                 || i.viewport().close_requested()
                 || i.pointer.any_down()
@@ -261,13 +262,12 @@ enum Capture {
 }
 
 impl Capture {
-    fn poll(&mut self, ui: &Ui, frame: Frame) -> Poll<ColorImage> {
-        const IDLE: Duration = Duration::from_millis(1500);
+    fn poll(&mut self, ui: &Ui, frame: Frame, idle: Duration) -> Poll<ColorImage> {
         let ctx = ui.ctx();
         let number = ctx.cumulative_frame_nr();
         match self {
             Self::Settling { frame: last, since } if *last == frame => {
-                if let Some(delay) = IDLE.checked_sub(since.elapsed()) {
+                if let Some(delay) = idle.checked_sub(since.elapsed()) {
                     ctx.request_repaint_after(delay);
                     return Poll::Running;
                 }
@@ -313,7 +313,7 @@ impl Capture {
             }
             _ => {
                 *self = Self::Settling { frame, since: Instant::now() };
-                ctx.request_repaint_after(IDLE);
+                ctx.request_repaint_after(idle);
             }
         }
         Poll::Running
@@ -559,4 +559,56 @@ fn decode(bytes: &[u8]) -> Option<(String, Thumbnail)> {
     let digest = std::str::from_utf8(digest).ok()?.to_owned();
     let pixels = ColorImage::from_rgba_premultiplied([WIDTH, HEIGHT], pixels);
     Some((std::str::from_utf8(id).ok()?.to_owned(), Thumbnail { digest, pixels, textures: OnceCell::new() }))
+}
+
+/// Session-local thumbnails. A late screenshot must never become a preview of another step.
+#[derive(Default)]
+pub(crate) struct Stations {
+    images: BTreeMap<String, kit::PreviewTextures>,
+    pending: Option<(String, sop_model::ViewerSnapshot, Capture, Instant)>,
+}
+impl Stations {
+    pub(crate) fn art(&self, id: &str) -> Option<kit::PreviewArt> {
+        self.images.get(id).map(kit::PreviewTextures::art)
+    }
+    pub(crate) fn request(&mut self, id: &str, expected: sop_model::ViewerSnapshot, update: bool) {
+        self.pending = None;
+        if update {
+            self.images.remove(id);
+        }
+        if !self.images.contains_key(id) {
+            self.pending = Some((id.to_owned(), expected, Capture::Idle, Instant::now()));
+        }
+    }
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.images.remove(id);
+        if self.pending.as_ref().is_some_and(|p| p.0 == id) {
+            self.pending = None
+        }
+    }
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(crate) fn poll(&mut self, app: &SolveApp, ui: &Ui, view: Rect, current: Option<&sop_model::ViewerSnapshot>) {
+        let Some((id, snap, capture, started)) = &mut self.pending else { return };
+        if started.elapsed() > Duration::from_secs(6) || current != Some(snap) || app.is_clean() {
+            self.pending = None;
+            return;
+        }
+        let Some(frame) = Frame::ready(app, ui, view, false, true) else {
+            *capture = Capture::Idle;
+            ui.ctx().request_repaint_after(Duration::from_millis(160));
+            return;
+        };
+        match capture.poll(ui, frame, Duration::from_millis(280)) {
+            Poll::Running => return,
+            Poll::Done(picture) => {
+                let image = kit::PreviewImage { picture, shadow: None };
+                self.images.insert(id.clone(), kit::PreviewTextures::load(ui.ctx(), "station-view", image));
+                ui.ctx().request_repaint();
+            }
+            Poll::Failed => {}
+        }
+        self.pending = None;
+    }
 }

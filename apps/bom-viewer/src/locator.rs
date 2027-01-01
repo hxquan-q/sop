@@ -105,7 +105,7 @@ fn locate_card(app: &SolveApp, frame: &Framing, size: egui::Vec2) -> Rect {
     let right = area.right() - size.x;
     let bottom = area.bottom() - size.y;
     let top = area.top().max(frame.top + t.space_8).min(bottom);
-    let compass = if frame.clean { top } else { top.max(area.top() + 4.5 * t.control_height).min(bottom) };
+    let compass = if frame.clean { top } else { top.max(super::below_compass(frame.view)).min(bottom) };
     let corners = [pos2(right, bottom), pos2(left, bottom), pos2(left, top), pos2(right, compass)].map(|at| Rect::from_min_size(at, size));
     let (Some(rect), Ok(world)) = (app.viewport.rect, app.session.world_state()) else {
         return corners[0];

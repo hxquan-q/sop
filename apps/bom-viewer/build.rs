@@ -24,15 +24,16 @@ fn release_commit() -> Result<String, Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // tr! stores the sorted catalogue index. Rebuild it together with the shell's language tables.
+    println!("cargo:rerun-if-changed=../../assets/locales");
+    println!("cargo:rerun-if-changed=../../crates/ui-text/locales");
     println!("cargo:rerun-if-changed=../solidcraft-cli/build_stamp.rs");
     println!("cargo:rerun-if-changed=../solidcraft-cli/evaluation_source.rs");
     // Source archives on the cross-compiler do not include .git.
     println!("cargo:rerun-if-env-changed=BOM_VIEWER_SOURCE_COMMIT");
     let commit = match std::env::var("BOM_VIEWER_SOURCE_COMMIT") {
         Ok(commit) => Some(commit),
-        Err(std::env::VarError::NotPresent)
-            if matches!(std::env::var("PROFILE").as_deref(), Ok("release" | "viewer-release")) =>
-        {
+        Err(std::env::VarError::NotPresent) if matches!(std::env::var("PROFILE").as_deref(), Ok("release" | "viewer-release")) => {
             Some(release_commit()?)
         }
         Err(std::env::VarError::NotPresent) => None,

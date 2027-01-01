@@ -9,10 +9,10 @@ use sop_model::{BomMatchState, ViewerMaterial};
 use super::{Panel, differences, occurrences, placement, position_roots, quantity, selectable, title, within};
 
 #[derive(Default)]
-struct Group {
-    parent: String,
-    name: String,
-    slots: Vec<usize>,
+pub(super) struct Group {
+    pub(super) parent: String,
+    pub(super) name: String,
+    pub(super) slots: Vec<usize>,
     open: bool,
 }
 
@@ -29,11 +29,11 @@ pub(super) struct Counter {
     pub(super) repaint: bool,
 }
 
-fn parent_of(path: &str) -> &str {
+pub(super) fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-fn groups(paths: &[String], names: &BTreeMap<u64, String>) -> Vec<Group> {
+pub(super) fn groups(paths: &[String], names: &BTreeMap<u64, String>) -> Vec<Group> {
     let mut result = Vec::<Group>::new();
     let mut index = BTreeMap::new();
     for (slot, path) in paths.iter().enumerate() {
@@ -55,10 +55,7 @@ fn groups(paths: &[String], names: &BTreeMap<u64, String>) -> Vec<Group> {
 impl Counter {
     fn new(row: &ViewerMaterial, previous: Option<&Vec<String>>, seed: Option<&str>, names: &BTreeMap<u64, String>) -> Self {
         let paths: Vec<_> = occurrences(row).into_iter().map(str::to_owned).collect();
-        let mut chosen = BTreeSet::new();
-        if let Some(partial) = previous.filter(|p| p.len() < paths.len()) {
-            chosen.extend(partial.iter().cloned());
-        }
+        let chosen = previous.into_iter().flatten().cloned().collect();
         let groups = groups(&paths, names);
         let positions = position_roots(paths.iter().map(String::as_str)).len();
         let mut draft =
@@ -273,7 +270,7 @@ impl Panel {
             let paths: Vec<_> = draft.paths.into_iter().filter(|p| draft.chosen.contains(p)).collect();
             if paths.is_empty() {
                 self.remove_row(draft.key);
-            } else {
+            } else if self.selection.get(&draft.key) != Some(&paths) {
                 self.push_history();
                 self.selection.insert(draft.key, paths);
                 self.selected_changed(draft.key);
@@ -397,12 +394,12 @@ mod tests {
         let previous = panel.paths();
         assert_eq!(panel.siblings(&screws, "2/1"), None);
         panel.start_count(&screws, None);
-        assert!(panel.counter.as_ref().is_some_and(|d| d.chosen.is_empty()));
+        assert_eq!(panel.counter.as_ref().map(Counter::selected_positions), Some(3));
         panel.count_pick("2/2");
         panel.finish_count(false);
         assert_eq!(panel.paths(), previous);
         panel.start_count(&screws, Some("2/1"));
-        panel.count_pick("2/2");
+        panel.count_pick("2/3");
         panel.count_pick("2/1");
         panel.finish_count(true);
         assert_eq!(panel.paths(), BTreeSet::from(["2/10".into(), "2/2".into()]));

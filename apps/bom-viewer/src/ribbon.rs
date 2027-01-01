@@ -135,25 +135,35 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                 ],
             },
             Group {
-                name: "显示方式",
+                name: "装配位置",
                 commands: vec![
-                    others("others.hidden", "隐藏", "不显示未选的零件", 10, "eye_off", IsolateShow::Hidden),
-                    others("others.transparent", "半透明", "未选的零件半透明显示", 11, "eye", IsolateShow::Transparent),
-                    others("others.wireframe", "线框显示", "未选的零件只显示棱边", 12, "style_wireframe", IsolateShow::Wireframe),
-                    command("whole", "显示整机", "取消勾选，显示整机", 13, "isolate_off").on_if(whole_enabled(viewer)),
-                    tool("sop_look", "白模", "palette").pressed(panel.white_model()).on_if(idle),
+                    tool("parts", "仅选件", "isolate").on_if(selected && idle).pressed(selected && viewer.focus.mode == Mode::Parts),
+                    tool("detail", "局部关系", "layers").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Detail),
+                    tool("assembly", "整机定位", "model").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Assembly),
+                    tool("focus.work", solidcraft_ui_egui::tr!("viewer.place.focus"), "focus").on_if(selected && idle),
+                    command("whole", solidcraft_ui_egui::tr!("viewer.place.clear"), "取消勾选，显示整机", 13, "isolate_off")
+                        .on_if(whole_enabled(viewer)),
+                    tool("locator", "定位小窗", "focus").on_if(selected && idle).pressed(viewer.focus.local_inset(panel)),
                 ],
             },
             Group {
-                name: "拆解与剖切",
+                name: "标注与分色",
                 commands: vec![
-                    tool("explode", "拆解", "explode").pressed(viewer.explode_open).on_if(idle),
-                    cut("section.x", "剖切 X", "垂直于 X 轴剖开可见零件", 0),
-                    cut("section.y", "剖切 Y", "垂直于 Y 轴剖开可见零件", 1),
-                    cut("section.z", "剖切 Z", "垂直于 Z 轴剖开可见零件", 2),
-                    command("section.clear", "取消剖切", "恢复完整零件", 22, "close").on_if(idle && !app.session.section.is_empty()),
+                    command("auto", "自动分色", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
+                    tool("summaries", "汇总标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
                 ],
             },
+            Group {
+                name: "输出",
+                commands: vec![
+                    command("picture", "保存图片", "保存纯净图片 (Ctrl+Shift+S)", 14, "image").on_if(idle && !viewer.saving_picture()),
+                    command("clean", "只看图形", "只看图形 (F11)", 15, "maximize").on_if(idle),
+                    tool("viewbook", solidcraft_ui_egui::tr!("viewer.place.stations"), "layers").pressed(viewer.viewbook_open).on_if(idle),
+                ],
+            },
+        ]
+    } else if tab == 1 {
+        vec![
             Group {
                 name: "检查",
                 commands: vec![
@@ -162,26 +172,6 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                     Command { tip: "双击零件表面即时测量", ..tool("quick.measure", "即时快测", "measure") }
                         .pressed(app.preferences.quick_measure)
                         .on_if(idle),
-                ],
-            },
-            Group {
-                name: "输出",
-                commands: vec![
-                    command("picture", "保存图片", "保存纯净图片 (Ctrl+Shift+S)", 14, "image").on_if(idle && !viewer.saving_picture()),
-                    command("clean", "只看图形", "只看图形 (F11)", 15, "maximize").on_if(idle),
-                    tool("viewbook", "视图册", "layers").pressed(viewer.viewbook_open).on_if(idle),
-                ],
-            },
-        ]
-    } else if tab == 1 {
-        vec![
-            Group {
-                name: "装配位置",
-                commands: vec![
-                    tool("parts", "仅选件", "isolate").on_if(selected && idle).pressed(selected && viewer.focus.mode == Mode::Parts),
-                    tool("assembly", "整机定位", "model").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Assembly),
-                    tool("detail", "局部关系", "layers").on_if(selected && idle).pressed(viewer.focus.mode == Mode::Detail),
-                    tool("locator", "定位小窗", "focus").on_if(selected && idle).pressed(viewer.focus.local_inset(panel)),
                 ],
             },
             Group {
@@ -205,8 +195,6 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
             Group {
                 name: "标注与分色",
                 commands: vec![
-                    command("auto", "自动分色", "按物料区分颜色", 20, "colored_components").pressed(auto).on_if(idle),
-                    tool("summaries", "汇总标注", "bom").on_if(bom_selected && idle).pressed(panel.summaries_enabled()),
                     tool("note", "单件标注", "pin").on_if(one_part && idle),
                     tool("label.reset", "重置标注位置", "rotate-ccw")
                         .on_if(idle && (panel.has_label_offsets() || viewer.has_locator_offset() || panel.has_notes() || selected)),
@@ -229,6 +217,15 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
             compare.push(tool("view.end_compare", "结束对比", "close"));
         }
         vec![
+            Group {
+                name: "显示方式",
+                commands: vec![
+                    others("others.hidden", "隐藏", "不显示未选的零件", 10, "eye_off", IsolateShow::Hidden),
+                    others("others.transparent", "半透明", "未选的零件半透明显示", 11, "eye", IsolateShow::Transparent),
+                    others("others.wireframe", "线框显示", "未选的零件只显示棱边", 12, "style_wireframe", IsolateShow::Wireframe),
+                    tool("sop_look", "白模", "palette").pressed(panel.white_model()).on_if(idle),
+                ],
+            },
             Group {
                 name: "显示样式",
                 commands: vec![
@@ -253,6 +250,16 @@ fn groups(viewer: &Viewer, app: &SolveApp, tab: usize) -> Vec<Group> {
                     tool("view.level", "摆正", "rotate-ccw"),
                     tool("roll.left", "左转 15°", "rotate-ccw"),
                     tool("roll.right", "右转 15°", "arrow_right"),
+                ],
+            },
+            Group {
+                name: "拆解与剖切",
+                commands: vec![
+                    tool("explode", "拆解", "explode").pressed(viewer.explode_open).on_if(idle),
+                    cut("section.x", "剖切 X", "垂直于 X 轴剖开可见零件", 0),
+                    cut("section.y", "剖切 Y", "垂直于 Y 轴剖开可见零件", 1),
+                    cut("section.z", "剖切 Z", "垂直于 Z 轴剖开可见零件", 2),
+                    command("section.clear", "取消剖切", "恢复完整零件", 22, "close").on_if(idle && !app.session.section.is_empty()),
                 ],
             },
             Group { name: "外观与对比", commands: compare },
@@ -529,6 +536,7 @@ impl Viewer {
         let result = match id {
             "view.locate" => return self.locate_group(app),
             "view.fit" => return self.fit_selection(app),
+            "focus.work" => return self.focus_work(app),
             "normal" => return self.normal_to_selection(app),
             "inspect.measure" => {
                 if measuring(app) {
@@ -680,14 +688,11 @@ mod tests {
             }
         }
         for (tab, expected) in [
-            (0, "view.fit normal others.transparent whole explode section.clear inspect.measure picture clean viewbook"),
-            (
-                1,
-                "parts assembly detail locator box.select view.locate view.return count reference hide-part auto note summaries label.reset view.save view.load",
-            ),
+            (0, "view.fit normal whole picture clean viewbook parts assembly detail locator focus.work auto summaries"),
+            (1, "inspect.measure box.select view.locate view.return count reference hide-part note label.reset view.save view.load"),
             (
                 2,
-                "shaded_with_edges shaded wireframe shaded_with_hidden_edges parallel perspective orbit.free orbit.level view.level roll.left roll.right dark view.compare",
+                "shaded_with_edges shaded wireframe shaded_with_hidden_edges parallel perspective orbit.free orbit.level view.level roll.left roll.right dark view.compare others.transparent explode section.clear",
             ),
         ] {
             for id in expected.split_whitespace() {
@@ -749,8 +754,8 @@ mod tests {
         let mut viewer = Viewer::new(crate::art::Pictures::load(&h.ctx)?);
         viewer.focus.mode = Mode::Assembly;
         h.app.preferences.isolate_others = IsolateShow::Transparent;
-        let groups = groups(&viewer, &h.app, 0);
-        let group = groups.iter().find(|group| group.commands.iter().any(|cmd| cmd.id == "whole")).ok_or("missing isolation group")?;
+        let groups = groups(&viewer, &h.app, 2);
+        let group = groups.iter().find(|group| group.commands.iter().any(|cmd| cmd.id == "others.hidden")).ok_or("missing isolation group")?;
         let menu = rows(group);
         for id in ["others.hidden", "others.transparent", "others.wireframe"] {
             let button = group.commands.iter().find(|cmd| cmd.id == id).ok_or("missing button")?;
@@ -795,7 +800,7 @@ mod tests {
         assert!(h.app.viewport.picking_part());
         assert_eq!(h.app.session.selection, [Sel::Occurrence { path: vec![first] }]);
         for (tab, id) in
-            [(0, "occurrence.properties"), (0, "normal"), (1, "view.locate"), (1, "note"), (1, "reference"), (1, "hide-part"), (1, "count")]
+            [(1, "occurrence.properties"), (0, "normal"), (1, "view.locate"), (1, "note"), (1, "reference"), (1, "hide-part"), (1, "count")]
         {
             let groups = groups(&viewer.borrow(), &h.app, tab);
             let group = groups.iter().find(|g| g.commands.iter().any(|c| c.id == id)).ok_or("missing group")?;
