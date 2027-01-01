@@ -261,6 +261,8 @@ impl Host {
 
 impl eframe::App for Host {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // File drops and startup view books are handled before the shell enters its UI language scope.
+        let _language = solidcraft_ui_text::scope(&self.shell.preferences.language);
         let requested = ctx.input(|i| i.viewport().close_requested());
         let saving = self.viewer.borrow().saving_picture();
         let saved = self.viewer.borrow_mut().poll_picture_write(&mut self.shell, ctx);
