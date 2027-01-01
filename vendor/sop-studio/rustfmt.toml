@@ -1,0 +1,3 @@
+# Match SOP Studio default formatting and keep the shared sources byte-identical.
+max_width = 100
+use_small_heuristics = "Default"

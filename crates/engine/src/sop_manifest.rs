@@ -631,9 +631,6 @@ mod tests {
         let manifest = snapshot(&mut s).unwrap();
         assert_eq!(manifest.warnings.len(), 5);
         assert!(manifest.warnings.iter().all(|w| !w.contains("(+")));
-        assert_eq!(
-            manifest.warnings[4],
-            format!("feature {fid}: solid 'Lid': imported as surfaces: the outer shell is not closed")
-        );
+        assert_eq!(manifest.warnings[4], format!("feature {fid}: solid 'Lid': imported as surfaces: the outer shell is not closed"));
     }
 }
