@@ -915,7 +915,7 @@ impl Camera {
         let pitch = framed.z.atan2(horizontal);
         let base_right = self.from_frame(Vec3::new(yaw.cos(), -yaw.sin(), 0.0));
         let base_up = back.cross(base_right).normalized()?;
-        let roll = right.dot(base_up).atan2(right.dot(base_right));
+        let roll = cad_geom::lean_geom::angle_on(base_right, base_up, Vec3::ZERO, right);
         (yaw.is_finite() && pitch.is_finite() && roll.is_finite()).then_some(Camera { yaw, pitch, roll, ..*self })
     }
     /// Orbit by pixel deltas like [`Camera::orbit`], without its pole limit: sideways turns
@@ -1270,6 +1270,27 @@ mod tests {
         let turned = Camera { frame: Some(f), ..cam }.with_frame(right, back).unwrap();
         let (r2, _, b2) = turned.basis();
         assert!(close(r2, right) && close(b2, back));
+    }
+
+    #[test]
+    fn with_frame_keeps_heading_at_the_poles_and_signed_roll_near_a_half_turn() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        for up in [UpAxis::Z, UpAxis::Y] {
+            let camera = Camera { up, yaw: 7.0, ..Default::default() };
+            for (yaw, pitch, roll) in [
+                (camera.yaw, FRAC_PI_2, 0.4),
+                (camera.yaw, -FRAC_PI_2, -0.4),
+                (-0.4, FRAC_PI_2 - 9e-10, PI - 5e-13),
+                (-0.4, -FRAC_PI_2 + 9e-10, -PI + 5e-13),
+            ] {
+                let (_, screen_up, back) = Camera { yaw, pitch, roll, ..camera }.basis();
+                let restored = camera.with_frame(screen_up.cross(back), back).unwrap();
+                assert!((restored.yaw - yaw).abs() < 1e-14, "{restored:?}");
+                assert!((restored.pitch - pitch).abs() < 1e-14, "{restored:?}");
+                assert!((restored.roll - roll).abs() < 1e-14, "{restored:?}");
+                assert!(restored.basis().1.dist(screen_up) < 1e-14, "{restored:?}");
+            }
+        }
     }
 
     /// A saved frame writes plain zeros, as it did before frames were stored as axes: no "-0.0".
