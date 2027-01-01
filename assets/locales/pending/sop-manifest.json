@@ -2,6 +2,24 @@
   "en": {
     "cmd.sop.manifest": "Occurrence Manifest"
   },
+  "ar": {
+    "cmd.sop.manifest": "قائمة مثيلات التجميع"
+  },
+  "de": {
+    "cmd.sop.manifest": "Liste der Baugruppeninstanzen"
+  },
+  "he": {
+    "cmd.sop.manifest": "רשימת מופעים בהרכבה"
+  },
+  "ja": {
+    "cmd.sop.manifest": "アセンブリのインスタンス一覧"
+  },
+  "ko": {
+    "cmd.sop.manifest": "조립품 인스턴스 목록"
+  },
+  "vi": {
+    "cmd.sop.manifest": "Danh sách thể hiện trong cụm lắp"
+  },
   "zh": {
     "cmd.sop.manifest": "装配实例清单"
   }

@@ -2,6 +2,24 @@
   "en": {
     "cmd.sop.export_preview": "Identified Assembly Preview"
   },
+  "ar": {
+    "cmd.sop.export_preview": "معاينة التجميع بمعرّفات المثيلات"
+  },
+  "de": {
+    "cmd.sop.export_preview": "Baugruppenvorschau mit Instanzkennungen"
+  },
+  "he": {
+    "cmd.sop.export_preview": "תצוגה מקדימה של ההרכבה עם מזהי מופעים"
+  },
+  "ja": {
+    "cmd.sop.export_preview": "インスタンス識別子付きアセンブリプレビュー"
+  },
+  "ko": {
+    "cmd.sop.export_preview": "인스턴스 ID가 포함된 조립품 미리 보기"
+  },
+  "vi": {
+    "cmd.sop.export_preview": "Xem trước cụm lắp có mã định danh từng thể hiện"
+  },
   "zh": {
     "cmd.sop.export_preview": "带实例标识的装配预览"
   }

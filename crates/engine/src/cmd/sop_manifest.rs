@@ -11,6 +11,7 @@ use crate::{Result, Session};
 const CONTRACT: TypedContract<ManifestParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sop.manifest", "Occurrence Manifest", crate::checked!("sop.manifest", run))
+    .icon("list")
     .noundo()
     .contract(&CONTRACT)
     .output(output_schema_for::<Manifest>)

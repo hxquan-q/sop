@@ -2,6 +2,24 @@
   "en": {
     "cmd.sop.render_bundle": "Identified Picture Bundle"
   },
+  "ar": {
+    "cmd.sop.render_bundle": "حزمة صور بمعرّفات المثيلات"
+  },
+  "de": {
+    "cmd.sop.render_bundle": "Bildpaket mit Instanzkennungen"
+  },
+  "he": {
+    "cmd.sop.render_bundle": "חבילת תמונות עם מזהי מופעים"
+  },
+  "ja": {
+    "cmd.sop.render_bundle": "インスタンス識別子付き画像セット"
+  },
+  "ko": {
+    "cmd.sop.render_bundle": "인스턴스 ID가 포함된 이미지 묶음"
+  },
+  "vi": {
+    "cmd.sop.render_bundle": "Bộ ảnh có mã định danh từng thể hiện"
+  },
   "zh": {
     "cmd.sop.render_bundle": "实例识别图包"
   }
