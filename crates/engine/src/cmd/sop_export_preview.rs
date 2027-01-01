@@ -16,6 +16,7 @@ const COMMAND: &str = "sop.export_preview";
 const CONTRACT: TypedContract<PreviewParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(COMMAND, "Identified Assembly Preview", crate::checked!("sop.export_preview", run))
+    .icon("export")
     .noundo()
     .contract(&CONTRACT)
     .output(output_schema_for::<PreviewResult>)

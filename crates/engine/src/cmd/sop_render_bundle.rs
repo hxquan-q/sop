@@ -18,6 +18,7 @@ const CONTRACT: TypedContract<RenderBundleParams> = TypedContract::new();
 const COMMAND: &str = "sop.render_bundle";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(COMMAND, "Identified Picture Bundle", crate::checked!("sop.render_bundle", run))
+    .icon("render_image")
     .noundo()
     .enabled(|_| {
         if crate::capture::has_identified_renderer() {
