@@ -619,7 +619,8 @@ pub fn request_on(method: &str, params: &Value, undo_left: usize, reach: Reach, 
             if asks.is_empty() {
                 Verdict::Run { change }
             } else {
-                Verdict::Ask(format!("batch: {}", asks.into_iter().take(6).collect::<Vec<_>>().join("; ")))
+                // The user approves the whole batch. Keep every destination, one request per line.
+                Verdict::Ask(format!("batch: {}", asks.join("\n")))
             }
         }
         // A picture saved to a file names it.
@@ -786,6 +787,23 @@ mod tests {
             let batch = json!({"commands": [{"command": "sop.manifest"}, {"command": id.to_ascii_uppercase(), "params": params}]});
             assert!(matches!(request("engine.batch", &batch, 5), Verdict::Ask(a) if a.contains(id) && a.contains("drawings")));
             assert_eq!(asking_keys_as("engine.batch", &batch, 5, Reach::AppOnly), [id]);
+        }
+    }
+
+    #[test]
+    fn the_approval_card_keeps_each_output_folder_in_a_batch() {
+        solidcraft_engine_app::install();
+        crate::i18n::install();
+        let english = solidcraft_ui_text::Locale::for_language("en");
+        let id = "sop.export_preview";
+        let dirs = ["first", "second", "a, b", "x; y", "folder (+2)", "case_6", "last"];
+        let steps: Vec<_> = dirs.iter().map(|dir| json!({"command": id, "params": {"out_dir": dir}})).collect();
+        let Verdict::Ask(title) = request("engine.batch", &json!({"commands": steps}), 5) else { panic!("expected approval") };
+        let card = crate::agent_label::card_title(english, &title);
+        let action = crate::agent_label::name_in(english, id);
+        assert_eq!(card.lines().count(), dirs.len(), "{card}");
+        for (line, dir) in card.lines().zip(dirs) {
+            assert!(line.contains(&action) && line.ends_with(dir), "{line}");
         }
     }
 

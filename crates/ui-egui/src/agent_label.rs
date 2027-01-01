@@ -113,12 +113,26 @@ fn batch_of(language: Locale, names: &[String], more: bool) -> String {
 /// `mcp__solidcraft-app__execute`) with each command by its name. Any other title stays as it is.
 pub fn card_title(language: Locale, title: &str) -> String {
     if let Some(rest) = title.strip_prefix("batch: ") {
+        // Approval details contain literal paths. Commas and "(+N)" inside them are not a command summary.
+        if rest.contains(": ") || rest.contains('\n') || rest.contains("; ") {
+            let names = rest.lines().map(|item| request_label(language, item)).collect::<Vec<_>>().join("\n");
+            return tr!(language, "ui.agent_tool.batch_of", names = &names);
+        }
         let (list, more) = match rest.rsplit_once(" (+") {
             Some((list, extra)) if extra.ends_with(')') => (list, true),
             _ => (rest, false),
         };
         let names: Vec<String> = list.split(", ").map(|c| name_in(language, c)).collect();
         return batch_of(language, &names, more || names.len() > BATCH_NAMES);
+    }
+    request_label(language, title)
+}
+
+fn request_label(language: Locale, title: &str) -> String {
+    if let Some((id, details)) = title.split_once(": ")
+        && let Some(command) = solidcraft_engine::find_command(id)
+    {
+        return format!("{} · {details}", language.command(command.id, command.label));
     }
     let one_id = !title.contains(char::is_whitespace) && if is_mcp_name(title) { is_mcp_id(title) } else { title.contains(['.', '_']) };
     if one_id { name_in(language, title) } else { title.to_string() }
