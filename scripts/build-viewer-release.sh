@@ -47,32 +47,5 @@ mkdir -p "$(dirname "$OUT_EXE")"
 cp -f "$RAW_EXE" "$OUT_EXE"
 "$TOOLCHAIN_DIR/usr/bin/x86_64-w64-mingw32-strip" --strip-all "$OUT_EXE"
 
-python3 - "$OUT_EXE" "$SRC_DIR" "$HOME_REAL" "$CARGO_TARGET_DIR" <<'PY'
-import re, sys
-exe, src_dir, home_dir, target_dir = sys.argv[1:5]
-data = open(exe, "rb").read()
-checks = {
-    "src_dir": re.escape(src_dir).encode(),
-    "target_dir": re.escape(target_dir).encode(),
-    "home_dir": re.escape(home_dir).encode(),
-    "bom_viewer_src": rb"apps[/\\]bom-viewer[/\\]src[/\\]",
-    "sop_studio": rb"sop[-_]studio",
-    "sop_ingest": rb"sop[-_]ingest",
-    "crates_rs": rb"(?<![`(:])crates[/\\](?!cadmpeg-codec-)[a-zA-Z0-9_-]+[/\\]src[/\\][^\x00\r\n\"'\s]{1,60}\.rs",
-    "obf_app_id": b"BomDesktop",
-    "obf_viewbooks": b"viewbooks",
-    "obf_sap_label": "SAP新物料编码".encode("utf-8"),
-    "plugins_jit": rb"wasmtime|cranelift|craft_plugin_wasm",
-}
-failed = []
-for name, pat in checks.items():
-    hits = re.findall(pat, data, re.I if name in ("sop_studio", "sop_ingest", "plugins_jit") else 0)
-    print(f"AUDIT {name}: {len(hits)}")
-    if hits:
-        failed.append((name, len(hits), hits[:3]))
-if failed:
-    print("DESENSITIZE_AUDIT_FAILED:", failed, file=sys.stderr)
-    sys.exit(1)
-print("DESENSITIZE_AUDIT_OK")
-PY
+python3 -I "$SRC_DIR/scripts/ci/viewer_release_audit.py" "$OUT_EXE" "$SRC_DIR" "$HOME_REAL" "$CARGO_TARGET_DIR"
 sha256sum "$OUT_EXE"
