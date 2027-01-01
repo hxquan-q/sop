@@ -69,6 +69,24 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes the placement and its new name as parameters",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sop.export_preview",
+            reason: "exports the current assembly and node identities to the supplied directory",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sop.manifest",
+            reason: "returns the assembly manifest and assigns missing definition keys without a selection",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sop.render_bundle",
+            reason: "takes the camera, visible instances and output directory as parameters",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

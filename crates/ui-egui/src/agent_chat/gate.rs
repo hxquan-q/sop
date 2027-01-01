@@ -128,7 +128,7 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "overlay", "filename", "target_path", "output_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "out_dir", "output", "overlay", "filename", "target_path", "output_path"];
 
 /// What "Always allow" remembers for a real `assembly.propagate` (`dry_run` false): not the key
 /// of the dry run, so an answer given for a dry run never covers a run that saves designs.
@@ -516,7 +516,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     // A library write changes files though it names none (only an id).
     let file_command = id.starts_with("file.")
         || id.starts_with("doc.")
-        || matches!(id, "render.export" | "render.start" | "document.close")
+        || matches!(id, "render.export" | "render.start" | "document.close" | "sop.export_preview" | "sop.render_bundle")
         || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.
@@ -775,6 +775,18 @@ mod tests {
         assert_eq!(request("document.revision", &json!({}), 0), Verdict::Run { change: false });
         assert_eq!(exec("engine.describe", json!({"command": "solid.box"})), Verdict::Run { change: false });
         assert_eq!(exec("doc.info", json!({})), Verdict::Run { change: false });
+    }
+
+    #[test]
+    fn sop_exports_ask_for_bare_output_folders_even_in_a_batch() {
+        for id in ["sop.export_preview", "sop.render_bundle"] {
+            let params = json!({"out_dir": "drawings"});
+            assert!(matches!(exec(id, params.clone()), Verdict::Ask(a) if a.contains(id) && a.contains("drawings")));
+            assert_eq!(command_as(id, &params, 5, Reach::OwnFiles), Verdict::Run { change: true });
+            let batch = json!({"commands": [{"command": "sop.manifest"}, {"command": id.to_ascii_uppercase(), "params": params}]});
+            assert!(matches!(request("engine.batch", &batch, 5), Verdict::Ask(a) if a.contains(id) && a.contains("drawings")));
+            assert_eq!(asking_keys_as("engine.batch", &batch, 5, Reach::AppOnly), [id]);
+        }
     }
 
     #[test]
@@ -1499,10 +1511,12 @@ mod tests {
             }
             for reach in [Reach::AppOnly, Reach::OwnFiles] {
                 let verdict = request_as("engine.execute", &json!({"command": id, "params": {}}), 5, reach);
-                let expected = if WINDOW_ONLY.contains(&id) || matches!(id, "settings.profile.export" | "layout.get") {
-                    runs(&verdict)
-                } else {
-                    matches!(verdict, Verdict::Refuse(_))
+                let expected = match (id, reach) {
+                    ("sop.export_preview" | "sop.render_bundle", Reach::AppOnly) => matches!(verdict, Verdict::Ask(_)),
+                    // The manifest can allocate persistent keys in the document. It changes no app settings.
+                    ("sop.manifest" | "sop.export_preview" | "sop.render_bundle", _) => verdict == Verdict::Run { change: true },
+                    _ if WINDOW_ONLY.contains(&id) || matches!(id, "settings.profile.export" | "layout.get") => runs(&verdict),
+                    _ => matches!(verdict, Verdict::Refuse(_)),
                 };
                 assert!(
                     expected,
